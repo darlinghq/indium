@@ -132,17 +132,12 @@ IndiumKit::SwapchainState::~SwapchainState() {
 // drawable
 //
 
-IndiumKit::PrivateDrawable::PrivateDrawable(std::shared_ptr<PrivateLayer> layer, std::shared_ptr<SwapchainState> state, uint32_t swapchainImageIndex, std::shared_ptr<Indium::BinarySemaphore> extraWaitSemaphore):
+IndiumKit::PrivateDrawable::PrivateDrawable(std::shared_ptr<PrivateLayer> layer, std::shared_ptr<SwapchainState> state, uint32_t swapchainImageIndex):
 	Indium::PrivateTexture(std::dynamic_pointer_cast<Indium::PrivateDevice>(layer->device())),
 	_layer(layer),
 	_state(state),
 	_swapchainImageIndex(swapchainImageIndex)
 {
-	if (state->extendedRange.textures.empty()) {
-		_extraWaitSemaphore = extraWaitSemaphore;
-	} else {
-		_acquireSemaphore = extraWaitSemaphore;
-	}
 };
 
 IndiumKit::PrivateDrawable::~PrivateDrawable() {
@@ -246,7 +241,7 @@ void IndiumKit::PrivateDrawable::present() {
 	std::shared_ptr<Indium::BinarySemaphore> sema;
 	if (!_state->extendedRange.textures.empty()) {
 		// The work that rendered the texture signals its timeline; the conversion into the swapchain image comes
-		// after it (and after the image is free), and presenting after the conversion.
+		// after it, and presenting after the conversion. Acquisition already waited for the image.
 		auto texture = std::dynamic_pointer_cast<Indium::PrivateTexture>(_state->extendedRange.textures[_swapchainImageIndex]);
 		uint64_t waitValue = 0, signalValue = 0;
 		std::shared_ptr<Indium::BinarySemaphore> unused;
@@ -254,19 +249,11 @@ void IndiumKit::PrivateDrawable::present() {
 		bool current = _layer->isCurrent(_state);
 		sema = _state->extendedRange.presentSemaphores[_swapchainImageIndex];
 
-		VkSemaphoreSubmitInfo waits[2] {};
-		uint32_t waitCount = 0;
-		waits[waitCount].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-		waits[waitCount].semaphore = timeline.semaphore;
-		waits[waitCount].value = waitValue;
-		waits[waitCount].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-		++waitCount;
-		if (_acquireSemaphore) {
-			waits[waitCount].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-			waits[waitCount].semaphore = _acquireSemaphore->semaphore;
-			waits[waitCount].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-			++waitCount;
-		}
+		VkSemaphoreSubmitInfo wait {};
+		wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+		wait.semaphore = timeline.semaphore;
+		wait.value = waitValue;
+		wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 		VkSemaphoreSubmitInfo signals[2] {};
 		uint32_t signalCount = 0;
 		signals[signalCount].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
@@ -286,8 +273,8 @@ void IndiumKit::PrivateDrawable::present() {
 
 		VkSubmitInfo2 submit {};
 		submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-		submit.waitSemaphoreInfoCount = waitCount;
-		submit.pWaitSemaphoreInfos = waits;
+		submit.waitSemaphoreInfoCount = 1;
+		submit.pWaitSemaphoreInfos = &wait;
 		// a frame of a swapchain that was replaced is dropped; its semaphores still have to be waited for and signaled
 		submit.commandBufferInfoCount = current ? 1 : 0;
 		submit.pCommandBufferInfos = &commands;
@@ -297,7 +284,6 @@ void IndiumKit::PrivateDrawable::present() {
 			std::lock_guard queueLock(privateDevice->graphicsQueueMutex());
 			DynamicVK::vkQueueSubmit2(privateDevice->graphicsQueue(), 1, &submit, VK_NULL_HANDLE);
 		}
-		_acquireSemaphore.reset();
 		if (!current) {
 			sema = nullptr;
 		}
@@ -499,12 +485,11 @@ IndiumKit::PrivateLayer::~PrivateLayer() {
 
 	if (_acquireFence != VK_NULL_HANDLE) {
 		if (_acquirePending) {
-			// the image's semaphore goes back to the device's pool once it has been signaled
+			// let a pending acquisition signal the fence before destroying it
 			DynamicVK::vkWaitForFences(privateDevice->device(), 1, &_acquireFence, VK_TRUE, 1000000000ULL);
 		}
 		DynamicVK::vkDestroyFence(privateDevice->device(), _acquireFence, nullptr);
 	}
-	_acquiredSemaphore.reset();
 	_acquiredState.reset();
 
 	// the swapchains must go before the surface they present to
@@ -986,14 +971,13 @@ std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable(uint6
 			state = _state;
 		}
 
-		auto binarySemaphore = privateDevice->getWrappedBinarySemaphore();
 		uint32_t index;
-		auto result = DynamicVK::vkAcquireNextImageKHR(privateDevice->device(), state->swapchain, remainingNs(), binarySemaphore->semaphore, _acquireFence, &index);
+		auto result = DynamicVK::vkAcquireNextImageKHR(privateDevice->device(), state->swapchain, remainingNs(), VK_NULL_HANDLE, _acquireFence, &index);
 
 		if (result == VK_ERROR_OUT_OF_DATE_KHR) {
 			// The surface changed under the swapchain (a window system reports a new size a little after the
 			// window got it), so make another one for what the surface is now. Nothing was acquired, and
-			// the semaphore was not used.
+			// the fence was not used.
 			markOutdated(state);
 			if (remainingNs() == 0) {
 				return nullptr;
@@ -1012,15 +996,13 @@ std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable(uint6
 
 		_acquirePending = true;
 		_acquiredIndex = index;
-		_acquiredSemaphore = std::move(binarySemaphore);
 		_acquiredState = state;
 	}
 
-	// The presentation engine signals the semaphore when the image is free, and that may be long after the call
+	// The presentation engine signals the fence when the image is free, and that may be long after the call
 	// returned an index (a window that is hidden or minimized gets no frames, so its images are not given back).
-	// Work that waited for the semaphore would never start, its command buffer would never complete, and the
-	// queue behind it would stall. So the image is handed out once it is usable; if it is not within the time
-	// limit, there is no drawable now, and the next call goes on waiting for the same image.
+	// Waiting here avoids stalling the GPU queue and makes a second wait on an acquisition semaphore redundant.
+	// If the fence does not signal within the time limit, the next call keeps waiting for the same image.
 	if (DynamicVK::vkWaitForFences(privateDevice->device(), 1, &_acquireFence, VK_TRUE, remainingNs()) != VK_SUCCESS) {
 		return nullptr;
 	}
@@ -1029,7 +1011,7 @@ std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable(uint6
 
 	auto acquiredState = std::move(_acquiredState);
 	_acquiredState.reset();
-	return std::make_shared<IndiumKit::PrivateDrawable>(shared_from_this(), std::move(acquiredState), _acquiredIndex, std::move(_acquiredSemaphore));
+	return std::make_shared<IndiumKit::PrivateDrawable>(shared_from_this(), std::move(acquiredState), _acquiredIndex);
 };
 
 bool IndiumKit::PrivateLayer::isCurrent(const std::shared_ptr<SwapchainState>& state) {
