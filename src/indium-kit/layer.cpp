@@ -330,6 +330,9 @@ void IndiumKit::PrivateDrawable::present() {
 		info.pNext = waitForDisplay ? &idInfo : nullptr;
 
 		std::lock_guard queueLock(privateDevice->graphicsQueueMutex());
+		// Render completion can retire the command buffer while presentation still waits on its
+		// semaphore. Reacquiring this image and waiting for its acquire fence completes the previous wait.
+		_state->presentWaitSemaphores[_swapchainImageIndex] = sema;
 		result = DynamicVK::vkQueuePresentKHR(privateDevice->graphicsQueue(), &info);
 	} else if (sema) {
 		// The swapchain this image came from has been replaced (the window changed size, or a setting
@@ -344,6 +347,8 @@ void IndiumKit::PrivateDrawable::present() {
 		submit.pWaitDstStageMask = &stage;
 
 		std::lock_guard queueLock(privateDevice->graphicsQueueMutex());
+		// The wait-only submission also needs the semaphore until the retired swapchain is drained.
+		_state->presentWaitSemaphores[_swapchainImageIndex] = sema;
 		DynamicVK::vkQueueSubmit(privateDevice->graphicsQueue(), 1, &submit, VK_NULL_HANDLE);
 	}
 
@@ -901,6 +906,7 @@ std::shared_ptr<IndiumKit::SwapchainState> IndiumKit::PrivateLayer::createSwapch
 	state->images.resize(count);
 	DynamicVK::vkGetSwapchainImagesKHR(privateDevice->device(), state->swapchain, &count, state->images.data());
 	state->images.resize(count);
+	state->presentWaitSemaphores.resize(count);
 
 	for (auto& image: state->images) {
 		VkImageViewCreateInfo viewInfo {};

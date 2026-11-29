@@ -25,6 +25,8 @@ namespace IndiumKit {
 		VkSwapchainKHR swapchain = VK_NULL_HANDLE;
 		std::vector<VkImage> images;
 		std::vector<VkImageView> imageViews;
+		// Replaced only after the same image is reacquired, or released at swapchain destruction.
+		std::vector<std::shared_ptr<Indium::BinarySemaphore>> presentWaitSemaphores;
 		size_t width = 0;
 		size_t height = 0;
 		Indium::PixelFormat pixelFormat = Indium::PixelFormat::BGRA8Unorm;
