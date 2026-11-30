@@ -140,6 +140,8 @@ add_iridium_check(indium-test-air-calls air-calls/air-calls.cpp)
 add_test(NAME air-calls COMMAND indium-test-air-calls)
 add_iridium_check(indium-test-vertex-input-reflection vertex-input-reflection/vertex-input-reflection.cpp)
 add_test(NAME vertex-input-reflection COMMAND indium-test-vertex-input-reflection)
+add_iridium_check(indium-test-dominator-sets dominator-sets/dominator-sets.cpp)
+add_test(NAME dominator-sets COMMAND indium-test-dominator-sets)
 
 # The vertex input plan is plain C++ over the descriptor types: no libLLVM, Vulkan or device needed.
 add_executable(indium-test-vertex-plan vertex-plan/vertex-plan.cpp)
