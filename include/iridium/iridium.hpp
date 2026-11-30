@@ -148,6 +148,9 @@ namespace Iridium {
 		 * (Metal matches them that way), so the fragment function's locations have to be taken from the vertex
 		 * function that it is paired with. Empty when any varying of the function names its location, which is
 		 * what links those.
+		 *
+		 * `type` only tells whether two varyings have the same type: it is the mangled type of the varying's
+		 * `generated(...)` key (`Dv2_f` for float2) when it has one, and otherwise the name the source gave the type.
 		 */
 		struct StageInterfaceField {
 			std::string name;

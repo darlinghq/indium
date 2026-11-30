@@ -4,6 +4,9 @@
 // type (Metal does the same), so the translator records those varyings in FunctionInfo::stageInterface:
 //  - the outputs of a vertex function and the stage-in of a fragment function, in declaration order with the
 //    Location each has, and nothing else: not the position, not a fragment function's color outputs;
+//  - as the type, the mangled one of a `generated(<length><name><type>)` key, which is the form of the key in
+//    libraries Metal's compiler made (the gopro_* cases are the descriptors of GoPro Player's vertexPassthrough and
+//    postRenderFromCube), so that two spellings of one type are one type; air.arg_type_name for a key of another form;
 //  - nothing at all for a function that has a varying with [[user(locnN)]] or [[user(name)]], or one whose
 //    descriptor lacks air.arg_name or air.arg_type_name, because relocating only some of its varyings could put two
 //    of them at one Location.
@@ -32,13 +35,13 @@ struct Case {
 };
 
 // a varying descriptor: `attribute` is its extra key (or empty), after the other keys if `attributeLast`, `named`
-// whether it has air.arg_name (the translator itself needs air.arg_type_name)
-std::string varying(bool vertex, const std::string& attribute, const std::string& varyingName, bool named = true, bool attributeLast = false) {
+// whether it has air.arg_name (the translator itself needs air.arg_type_name, which is `typeName`)
+std::string varying(bool vertex, const std::string& attribute, const std::string& varyingName, bool named = true, bool attributeLast = false, const std::string& typeName = "float4") {
 	std::string result = vertex ? R"(!"air.vertex_output")" : R"(i32 0, !"air.fragment_input")";
 	if (!attribute.empty() && !attributeLast) {
 		result += ", !\"" + attribute + "\"";
 	}
-	result += R"(, !"air.arg_type_name", !"float4")";
+	result += ", !\"air.arg_type_name\", !\"" + typeName + "\"";
 	if (named) {
 		result += ", !\"air.arg_name\", !\"" + varyingName + "\"";
 	}
@@ -166,6 +169,12 @@ int main() {
 		{ "fragment_user_name", false, { varying(false, "", "texcoord"), varying(false, "user(tint)", "tint") }, none },
 		{ "fragment_user_last", false, { varying(false, "", "texcoord"), varying(false, "user(locn1)", "tint", true, true) }, none },
 		{ "fragment_unnamed", false, { varying(false, "", "texcoord"), varying(false, "", "tint", false) }, none },
+		{ "gopro_vertex", true, { varying(true, "generated(8texcoordDv2_f)", "texcoord", true, false, "float2") }, { { "texcoord", "Dv2_f", 0 } } },
+		{ "gopro_fragment", false, { varying(false, "generated(8positionDv2_f)", "position", true, false, "float2"), varying(false, "generated(8texcoordDv2_f)", "texcoord", true, false, "float2") }, { { "position", "Dv2_f", 0 }, { "texcoord", "Dv2_f", 1 } } },
+		// the type is the mangled one however the source spelled it, and a different type stays different
+		{ "vertex_spelled", true, { varying(true, "generated(2uvDv2_f)", "uv", true, false, "vector_float2"), varying(true, "generated(2uvDv3_f)", "uv", true, false, "float3") }, { { "uv", "Dv2_f", 0 }, { "uv", "Dv3_f", 1 } } },
+		// a key that is not <length><name><type> says nothing about the type
+		{ "vertex_other_key", true, { varying(true, "generated(3uvDv2_f)", "uv", true, false, "float2"), varying(true, "generated(4tint)", "tint") }, { { "uv", "float2", 0 }, { "tint", "float4", 1 } } },
 	};
 
 	auto ir = moduleOf(cases);

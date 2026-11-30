@@ -5,7 +5,10 @@
 // the fragment function takes `position` and `texcoord` in that order, so by declaration order `texcoord` would be
 // location 1 and nothing writes it. Pipeline creation has to give it the location the vertex function wrote it at, and
 // the fragment function returns what it reads: the pixel must hold the texcoord. The AIR is written by hand in the
-// form Metal's compiler emits, with no [[user(locnN)]] on the varyings. Prints SKIP and exits 0 without a Vulkan device.
+// form Metal's compiler emits, with no [[user(locnN)]] on the varyings: their key is `generated(<length><name><type>)`
+// with the mangled type (`generated(8texcoordDv2_f)` in GoPro Player's vertexPassthrough), and that type is what is
+// compared. The two functions spell the type differently in air.arg_type_name here, which must not keep them apart.
+// Prints SKIP and exits 0 without a Vulkan device.
 
 #include <indium/indium.hpp>
 
@@ -51,7 +54,7 @@ define %FragmentOut @fragment_main(<4 x float> %position, <4 x float> %texcoord)
 !0 = !{ptr @vertex_main, !1, !4}
 !1 = !{!2, !3}
 !2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
-!3 = !{!"air.vertex_output", !"generated(texcoord)", !"air.arg_type_name", !"float4", !"air.arg_name", !"texcoord"}
+!3 = !{!"air.vertex_output", !"generated(8texcoordDv4_f)", !"air.arg_type_name", !"vector_float4", !"air.arg_name", !"texcoord"}
 !4 = !{!10}
 !10 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}
 
@@ -59,8 +62,8 @@ define %FragmentOut @fragment_main(<4 x float> %position, <4 x float> %texcoord)
 !6 = !{!7}
 !7 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
 !8 = !{!9, !11}
-!9 = !{i32 0, !"air.fragment_input", !"generated(position)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
-!11 = !{i32 1, !"air.fragment_input", !"generated(texcoord)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"texcoord"}
+!9 = !{i32 0, !"air.fragment_input", !"generated(8positionDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!11 = !{i32 1, !"air.fragment_input", !"generated(8texcoordDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"texcoord"}
 )AIR";
 
 void append(std::vector<uint8_t>& out, const void* data, size_t size) {
