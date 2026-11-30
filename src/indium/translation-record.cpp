@@ -16,6 +16,112 @@ using namespace Indium::CacheFiles;
 constexpr char magic[8] = { 'I', 'N', 'D', 'T', 'R', '\0', '\0', '\0' };
 constexpr size_t headerSize = 88;  // magic 8, layout version 4, header size 4, key 32, payload size 8, payload SHA-256 32
 
+// Which values each of Iridium's enumerations has. Every switch names all of its enumerators and is an error
+// (not a warning) when one is missing, so an enumerator added to Iridium stops this from compiling until it is
+// listed here, instead of every record that holds it being refused for good.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch"
+bool known(Iridium::FunctionType value) {
+	switch (value) {
+		case Iridium::FunctionType::Vertex:
+		case Iridium::FunctionType::Fragment:
+		case Iridium::FunctionType::Kernel:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::BindingType value) {
+	switch (value) {
+		case Iridium::BindingType::Buffer:
+		case Iridium::BindingType::Texture:
+		case Iridium::BindingType::Sampler:
+		case Iridium::BindingType::VertexInput:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::TextureAccessType value) {
+	switch (value) {
+		case Iridium::TextureAccessType::Sample:
+		case Iridium::TextureAccessType::Read:
+		case Iridium::TextureAccessType::Write:
+		case Iridium::TextureAccessType::ReadWrite:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::FunctionConstantInfo::Type value) {
+	switch (value) {
+		case Iridium::FunctionConstantInfo::Type::Bool:
+		case Iridium::FunctionConstantInfo::Type::Int:
+		case Iridium::FunctionConstantInfo::Type::UInt:
+		case Iridium::FunctionConstantInfo::Type::Float:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::EmbeddedSampler::AddressMode value) {
+	switch (value) {
+		case Iridium::EmbeddedSampler::AddressMode::ClampToZero:
+		case Iridium::EmbeddedSampler::AddressMode::ClampToEdge:
+		case Iridium::EmbeddedSampler::AddressMode::Repeat:
+		case Iridium::EmbeddedSampler::AddressMode::MirrorRepeat:
+		case Iridium::EmbeddedSampler::AddressMode::ClampToBorderColor:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::EmbeddedSampler::Filter value) {
+	switch (value) {
+		case Iridium::EmbeddedSampler::Filter::Nearest:
+		case Iridium::EmbeddedSampler::Filter::Linear:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::EmbeddedSampler::MipFilter value) {
+	switch (value) {
+		case Iridium::EmbeddedSampler::MipFilter::None:
+		case Iridium::EmbeddedSampler::MipFilter::Nearest:
+		case Iridium::EmbeddedSampler::MipFilter::Linear:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::EmbeddedSampler::CompareFunction value) {
+	switch (value) {
+		case Iridium::EmbeddedSampler::CompareFunction::None:
+		case Iridium::EmbeddedSampler::CompareFunction::Less:
+		case Iridium::EmbeddedSampler::CompareFunction::LessEqual:
+		case Iridium::EmbeddedSampler::CompareFunction::Greater:
+		case Iridium::EmbeddedSampler::CompareFunction::GreaterEqual:
+		case Iridium::EmbeddedSampler::CompareFunction::Equal:
+		case Iridium::EmbeddedSampler::CompareFunction::NotEqual:
+		case Iridium::EmbeddedSampler::CompareFunction::Always:
+		case Iridium::EmbeddedSampler::CompareFunction::Never:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::EmbeddedSampler::BorderColor value) {
+	switch (value) {
+		case Iridium::EmbeddedSampler::BorderColor::TransparentBlack:
+		case Iridium::EmbeddedSampler::BorderColor::OpaqueBlack:
+		case Iridium::EmbeddedSampler::BorderColor::OpaqueWhite:
+			return true;
+	}
+	return false;
+}
+#pragma GCC diagnostic pop
+
 class Writer {
 public:
 	std::vector<uint8_t> bytes;
@@ -77,13 +183,10 @@ public:
 		return _ok ? value : 0;
 	};
 	template<class E>
-	E enumerator(uint8_t lowest, uint8_t highest) {
-		uint8_t value = u8();
-		if (value < lowest || value > highest) {
-			_ok = false;
-			return static_cast<E>(lowest);
-		}
-		return static_cast<E>(value);
+	E enumerator() {
+		auto value = static_cast<E>(u8());
+		_ok = _ok && known(value);
+		return value;
 	};
 
 private:
@@ -214,33 +317,33 @@ constexpr size_t minFunctionBytes = 1 + 4 * 4 + 8 + 1;
 
 void read(Reader& in, Iridium::FunctionConstantInfo& value) {
 	value.name = in.string();
-	value.type = in.enumerator<Iridium::FunctionConstantInfo::Type>(0, 3);
+	value.type = in.enumerator<Iridium::FunctionConstantInfo::Type>();
 	value.index = in.size();
 	value.specializationID = in.u32();
 	value.definedSpecializationID = in.u32();
 }
 
 void read(Reader& in, Iridium::BindingInfo& value) {
-	value.type = in.enumerator<Iridium::BindingType>(0, 3);
+	value.type = in.enumerator<Iridium::BindingType>();
 	value.index = in.size();
 	value.internalIndex = in.size();
-	value.textureAccessType = in.enumerator<Iridium::TextureAccessType>(0, 3);
+	value.textureAccessType = in.enumerator<Iridium::TextureAccessType>();
 	value.embeddedSamplerIndex = in.size();
 	value.texelBuffer = in.boolean();
 }
 
 void read(Reader& in, Iridium::EmbeddedSampler& value) {
 	using S = Iridium::EmbeddedSampler;
-	value.widthAddressMode = in.enumerator<S::AddressMode>(0, 4);
-	value.heightAddressMode = in.enumerator<S::AddressMode>(0, 4);
-	value.depthAddressMode = in.enumerator<S::AddressMode>(0, 4);
-	value.magnificationFilter = in.enumerator<S::Filter>(0, 1);
-	value.minificationFilter = in.enumerator<S::Filter>(0, 1);
-	value.mipmapFilter = in.enumerator<S::MipFilter>(0, 2);
+	value.widthAddressMode = in.enumerator<S::AddressMode>();
+	value.heightAddressMode = in.enumerator<S::AddressMode>();
+	value.depthAddressMode = in.enumerator<S::AddressMode>();
+	value.magnificationFilter = in.enumerator<S::Filter>();
+	value.minificationFilter = in.enumerator<S::Filter>();
+	value.mipmapFilter = in.enumerator<S::MipFilter>();
 	value.usesNormalizedCoordinates = in.boolean();
-	value.compareFunction = in.enumerator<S::CompareFunction>(0, 8);
+	value.compareFunction = in.enumerator<S::CompareFunction>();
 	value.anisotropyLevel = in.u8();
-	value.borderColor = in.enumerator<S::BorderColor>(0, 2);
+	value.borderColor = in.enumerator<S::BorderColor>();
 	value.lodMin = in.f32();
 	value.lodMax = in.f32();
 }
@@ -252,7 +355,7 @@ void read(Reader& in, Iridium::StructMemberInfo& value) {
 }
 
 void read(Reader& in, Iridium::ArgumentInfo& value) {
-	value.type = in.enumerator<Iridium::BindingType>(0, 3);
+	value.type = in.enumerator<Iridium::BindingType>();
 	value.index = in.size();
 	value.name = in.string();
 	value.typeName = in.string();
@@ -273,7 +376,7 @@ void readList(Reader& in, std::vector<T>& list, size_t minimumBytes) {
 }
 
 void read(Reader& in, Iridium::FunctionInfo& value) {
-	value.type = in.enumerator<Iridium::FunctionType>(1, 3);
+	value.type = in.enumerator<Iridium::FunctionType>();
 	readList(in, value.functionConstants, minFunctionConstantBytes);
 	readList(in, value.bindings, minBindingBytes);
 	readList(in, value.embeddedSamplers, minEmbeddedSamplerBytes);
