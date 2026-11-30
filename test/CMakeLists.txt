@@ -90,6 +90,7 @@ add_subdirectory(physical-pointer)
 add_subdirectory(wide-vector-bitcast)
 add_subdirectory(pipeline-bench)
 add_subdirectory(pipeline-cache)
+add_subdirectory(function-resources-snapshots)
 add_subdirectory(quad-functions)
 add_subdirectory(diagnostics)
 

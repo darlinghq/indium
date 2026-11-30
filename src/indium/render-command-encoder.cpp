@@ -677,6 +677,11 @@ bool Indium::PrivateRenderCommandEncoder::updateBindings() {
 	return true;
 };
 
+void Indium::PrivateRenderCommandEncoder::saveFunctionResources() {
+	_savedFunctionResources[0].save(_functionResources[0]);
+	_savedFunctionResources[1].save(_functionResources[1]);
+};
+
 void Indium::PrivateRenderCommandEncoder::noteBindings() {
 	if (!_tracked) {
 		return;
@@ -791,10 +796,8 @@ void Indium::PrivateRenderCommandEncoder::drawPrimitives(PrimitiveType primitive
 	}
 
 	// when we emit a draw call, we save the current function resources so that they stay alive until the command buffer is done.
-	// TODO: do this more efficiently by essentially doing COW: after a draw call, we only save additional references to resources
-	//       if someone tries to overwrite them.
-	_savedFunctionResources.push_back(_functionResources[0]);
-	_savedFunctionResources.push_back(_functionResources[1]);
+	// A draw made with the references of the one before saves nothing (see SavedFunctionResources).
+	saveFunctionResources();
 };
 
 // Metal's MTLDrawPrimitivesIndirectArguments and MTLDrawIndexedPrimitivesIndirectArguments have the field order
@@ -822,8 +825,7 @@ void Indium::PrivateRenderCommandEncoder::drawPrimitives(PrimitiveType primitive
 	}
 
 	// see drawPrimitives() above for why we do this
-	_savedFunctionResources.push_back(_functionResources[0]);
-	_savedFunctionResources.push_back(_functionResources[1]);
+	saveFunctionResources();
 };
 
 void Indium::PrivateRenderCommandEncoder::drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount) {
@@ -1160,8 +1162,7 @@ void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType pr
 	}
 
 	// see drawPrimitives() to know why we do this
-	_savedFunctionResources.push_back(_functionResources[0]);
-	_savedFunctionResources.push_back(_functionResources[1]);
+	saveFunctionResources();
 };
 
 void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset, size_t instanceCount) {
@@ -1194,8 +1195,7 @@ void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType pr
 	}
 
 	// see drawPrimitives() above for why we do this
-	_savedFunctionResources.push_back(_functionResources[0]);
-	_savedFunctionResources.push_back(_functionResources[1]);
+	saveFunctionResources();
 };
 
 void Indium::PrivateRenderCommandEncoder::setDepthStencilState(const std::shared_ptr<DepthStencilState>& state) {
