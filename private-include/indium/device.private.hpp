@@ -304,7 +304,8 @@ namespace Indium {
 		/**
 		 * Whether A8Unorm textures use VK_FORMAT_A8_UNORM_KHR, which a shader can sample, write and render to
 		 * like any other format. Without it (no VK_KHR_maintenance5, or the format lacks a feature) A8Unorm is
-		 * R8 read through a swizzle, which only supports reads.
+		 * R8 read through a swizzle; a render pass writes it by moving the alpha into the red (see
+		 * OutputClamp::alphaToRed), and a shader's write to it is refused.
 		 */
 		bool nativeA8UnormEnabled() const { return _nativeA8Unorm; }
 
