@@ -22,9 +22,9 @@
 
 Indium::RenderCommandEncoder::~RenderCommandEncoder() {};
 
-Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr<PrivateCommandBuffer> commandBuffer, const RenderPassDescriptor& descriptor):
+Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr<PrivateCommandBuffer> commandBuffer, const RenderPassDescriptor& inDescriptor):
 	_privateCommandBuffer(commandBuffer),
-	_descriptor(descriptor),
+	_descriptor(inDescriptor),
 	_privateDevice(commandBuffer->privateDevice()),
 	_descriptorPools(_privateDevice->device())
 {
@@ -33,6 +33,41 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 	auto vkDevice = _privateDevice->device();
 	auto vkCmdBuf = buf->commandBuffer();
 	_tracked = buf->hazardsTracked();
+
+	// An attachment is one level of one slice of its texture (colorAttachments[n].level and .slice), but the
+	// framebuffer takes the image view of the whole texture: all six faces of a cube, every level of a mipmapped
+	// texture, all slices of an array. A pass that renders to face 3 of a cube would render to its first layer, and
+	// one that renders to a level above 0 to level 0. Attach a 2D view of the level and slice instead, unless the
+	// pass renders to every slice of the texture (renderTargetArrayLength > 1) or the attachment is resolved, which
+	// takes no level or slice.
+	auto attachSubresource = [&](auto& attachment, bool resolves) {
+		if (!attachment.texture || resolves) {
+			return;
+		}
+		auto type = attachment.texture->textureType();
+		bool hasSlices = type == TextureType::eCube || type == TextureType::eCubeArray || type == TextureType::e2DArray;
+		bool wholeTexture = attachment.level == 0 && attachment.slice == 0 && attachment.texture->mipmapLevelCount() == 1 &&
+			(!hasSlices || _descriptor.renderTargetArrayLength > 1);
+		if (wholeTexture) {
+			return;
+		}
+		auto viewType = attachment.texture->sampleCount() > 1 ? TextureType::e2DMultisample : TextureType::e2D;
+		if (auto view = attachment.texture->newTextureView(attachment.texture->pixelFormat(), viewType, Range<size_t> { attachment.level, 1 }, Range<size_t> { attachment.slice, 1 })) {
+			attachment.texture = view;
+			attachment.level = 0;
+			attachment.slice = 0;
+		}
+	};
+	for (auto& color: _descriptor.colorAttachments) {
+		attachSubresource(color, color.storeAction == StoreAction::MultisampleResolve || color.storeAction == StoreAction::StoreAndMultisampleResolve);
+	}
+	if (_descriptor.depthAttachment) {
+		attachSubresource(*_descriptor.depthAttachment, false);
+	}
+	if (_descriptor.stencilAttachment) {
+		attachSubresource(*_descriptor.stencilAttachment, false);
+	}
+	const auto& descriptor = _descriptor;
 
 	// A pass may have no color attachments (a depth-only pass) and gaps between them; unused color
 	// attachments stay in the subpass as VK_ATTACHMENT_UNUSED so the pipeline's indices still match.
