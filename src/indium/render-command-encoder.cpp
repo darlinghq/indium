@@ -37,26 +37,33 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 	// An attachment is one level of one slice of its texture (colorAttachments[n].level and .slice), but the
 	// framebuffer takes the image view of the whole texture: all six faces of a cube, every level of a mipmapped
 	// texture, all slices of an array. A pass that renders to face 3 of a cube would render to its first layer, and
-	// one that renders to a level above 0 to level 0. Attach a 2D view of the level and slice instead, unless the
-	// pass renders to every slice of the texture (renderTargetArrayLength > 1) or the attachment is resolved, which
-	// takes no level or slice.
+	// one that renders to a level above 0 to level 0. Attach a view of the level and slice instead. A pass with
+	// renderTargetArrayLength > 1 renders to that many layers, taken to start at the attachment's slice, so its view
+	// is an array view of them; an attachment that is resolved takes no level or slice.
 	auto attachSubresource = [&](auto& attachment, bool resolves) {
 		if (!attachment.texture || resolves) {
 			return;
 		}
 		auto type = attachment.texture->textureType();
 		bool hasSlices = type == TextureType::eCube || type == TextureType::eCubeArray || type == TextureType::e2DArray;
+		size_t slices = hasSlices ? std::dynamic_pointer_cast<PrivateTexture>(attachment.texture)->vulkanArrayLength() : 1;
+		bool layered = hasSlices && _descriptor.renderTargetArrayLength > 1;
+		size_t layers = layered ? std::min(_descriptor.renderTargetArrayLength, slices - std::min(attachment.slice, slices - 1)) : 1;
 		bool wholeTexture = attachment.level == 0 && attachment.slice == 0 && attachment.texture->mipmapLevelCount() == 1 &&
-			(!hasSlices || _descriptor.renderTargetArrayLength > 1);
+			(!hasSlices || (layered && layers == slices));
 		if (wholeTexture) {
 			return;
 		}
-		auto viewType = attachment.texture->sampleCount() > 1 ? TextureType::e2DMultisample : TextureType::e2D;
-		if (auto view = attachment.texture->newTextureView(attachment.texture->pixelFormat(), viewType, Range<size_t> { attachment.level, 1 }, Range<size_t> { attachment.slice, 1 })) {
-			attachment.texture = view;
-			attachment.level = 0;
-			attachment.slice = 0;
+		auto viewType = attachment.texture->sampleCount() > 1
+			? (layered ? TextureType::e2DMultisampleArray : TextureType::e2DMultisample)
+			: (layered ? TextureType::e2DArray : TextureType::e2D);
+		auto view = attachment.texture->newTextureView(attachment.texture->pixelFormat(), viewType, Range<size_t> { attachment.level, 1 }, Range<size_t> { attachment.slice, layers });
+		if (!view) {
+			throw std::runtime_error("The texture of a render pass attachment has no view of its level and slice");
 		}
+		attachment.texture = view;
+		attachment.level = 0;
+		attachment.slice = 0;
 	};
 	for (auto& color: _descriptor.colorAttachments) {
 		attachSubresource(color, color.storeAction == StoreAction::MultisampleResolve || color.storeAction == StoreAction::StoreAndMultisampleResolve);

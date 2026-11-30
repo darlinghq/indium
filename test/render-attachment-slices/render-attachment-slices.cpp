@@ -3,7 +3,9 @@
 // A render pass attachment is one level of one slice of its texture (colorAttachments[n].level and .slice). This
 // clears one face of a cube texture, one level of a mipmapped 2D texture and one slice of a 2D array texture through
 // a color attachment and checks that only that subresource changed: the framebuffer used to take the image view of the
-// whole texture, so the clear went to the first layer, or to level 0. The textures start out all zero. Prints SKIP and
+// whole texture, so the clear went to the first layer, or to level 0. With renderTargetArrayLength set the pass renders
+// to that many layers, from the attachment's slice on, of the attachment's level: the same for a mipmapped texture or a
+// slice above 0, which used to get the view of a single layer. The textures start out all zero. Prints SKIP and
 // exits 0 without a Vulkan device.
 
 #include <indium/indium.hpp>
@@ -63,8 +65,9 @@ int main() {
 		};
 
 		// clears level `level`, slice `slice` of `texture` to red = redFor(index) through a color attachment
-		auto clear = [&](const std::shared_ptr<Indium::Texture>& texture, size_t level, size_t slice, size_t index) {
+		auto clear = [&](const std::shared_ptr<Indium::Texture>& texture, size_t level, size_t slice, size_t index, size_t layers = 0) {
 			Indium::RenderPassDescriptor pass {};
+			pass.renderTargetArrayLength = layers;
 			pass.colorAttachments.resize(1);
 			pass.colorAttachments[0].texture = texture;
 			pass.colorAttachments[0].level = level;
@@ -128,6 +131,58 @@ int main() {
 				onlySliceTwo = onlySliceTwo && red(array, 0, slice) == (slice == 2 ? redFor(2) : 0);
 			}
 			report(onlySliceTwo, "clearing slice 2 of a 2D array changes slice 2 and no other slice");
+		}
+
+		// a pass that renders to several layers: those of the attachment's level from its slice on, and no others
+		{
+			auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, side, side, true);
+			descriptor.textureType = Indium::TextureType::e2DArray;
+			descriptor.arrayLength = 4;
+			descriptor.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
+			auto array = device->newTexture(descriptor);
+			zero(array, descriptor.mipmapLevelCount, 4);
+			clear(array, 1, 1, 1, 2);
+			bool ok = true;
+			for (size_t level = 0; level < descriptor.mipmapLevelCount; ++level) {
+				for (size_t slice = 0; slice < 4; ++slice) {
+					ok = ok && red(array, level, slice) == (level == 1 && (slice == 1 || slice == 2) ? redFor(1) : 0);
+				}
+			}
+			report(ok, "rendering 2 layers from slice 1 of level 1 of a mipmapped array changes those layers of that level only");
+
+			zero(array, descriptor.mipmapLevelCount, 4);
+			clear(array, 0, 0, 2, 4);
+			ok = true;
+			for (size_t slice = 0; slice < 4; ++slice) {
+				ok = ok && red(array, 0, slice) == redFor(2) && red(array, 1, slice) == 0;
+			}
+			report(ok, "rendering 4 layers of level 0 of a mipmapped array changes all four layers and no other level");
+		}
+		{
+			// fewer layers than the texture has, from its first
+			auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, side, side, false);
+			descriptor.textureType = Indium::TextureType::e2DArray;
+			descriptor.arrayLength = 4;
+			descriptor.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
+			auto array = device->newTexture(descriptor);
+			zero(array, 1, 4);
+			clear(array, 0, 0, 3, 2);
+			report(red(array, 0, 0) == redFor(3) && red(array, 0, 1) == redFor(3) && red(array, 0, 2) == 0 && red(array, 0, 3) == 0,
+				"rendering 2 layers of a 4 layer array changes its first two layers");
+		}
+		{
+			auto descriptor = Indium::TextureDescriptor::textureCubeDescriptor(Indium::PixelFormat::RGBA8Unorm, side, true);
+			descriptor.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
+			auto cube = device->newTexture(descriptor);
+			zero(cube, descriptor.mipmapLevelCount, 6);
+			clear(cube, 1, 0, 3, 6);
+			bool ok = true;
+			for (size_t level = 0; level < descriptor.mipmapLevelCount; ++level) {
+				for (size_t face = 0; face < 6; ++face) {
+					ok = ok && red(cube, level, face) == (level == 1 ? redFor(3) : 0);
+				}
+			}
+			report(ok, "rendering all 6 faces of level 1 of a mipmapped cube changes every face of that level only");
 		}
 
 		keepPollingDevice = false;
