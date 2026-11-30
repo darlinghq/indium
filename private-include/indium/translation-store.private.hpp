@@ -33,7 +33,9 @@ namespace Indium {
 	 *
 	 * Files are written to a temporary name and renamed, so a reader sees a whole file or none, and a torn
 	 * write from a crash is caught by the checksum (so there is no fsync). Entries are immutable and
-	 * content-addressed, so concurrent writers of one key write identical bytes and need no lock.
+	 * content-addressed, so concurrent writers of one key write identical bytes and need no lock. The total
+	 * size is kept under a cap by deleting the files least recently used first; one process at a time does
+	 * that, under an advisory lock.
 	 */
 	class TranslationStore {
 	public:
@@ -55,6 +57,7 @@ namespace Indium {
 			uint64_t stored = 0;          // files written
 			uint64_t bytesRead = 0;
 			uint64_t bytesWritten = 0;
+			uint64_t evicted = 0;         // files deleted to stay under the cap
 			uint64_t translateNanos = 0;  // spent translating
 			uint64_t loadNanos = 0;       // spent reading, checking and decoding files
 			uint64_t savedNanos = 0;      // what the files that were read took to translate, minus loadNanos for them
@@ -104,15 +107,18 @@ namespace Indium {
 		std::string _translatorId;
 
 		std::atomic<uint64_t> _memoryHits { 0 }, _diskHits { 0 }, _translations { 0 }, _failures { 0 }, _rejected { 0 }, _stored { 0 };
-		std::atomic<uint64_t> _bytesRead { 0 }, _bytesWritten { 0 };
+		std::atomic<uint64_t> _bytesRead { 0 }, _bytesWritten { 0 }, _evicted { 0 };
 		std::atomic<uint64_t> _translateNanos { 0 }, _loadNanos { 0 }, _savedNanos { 0 };
 
 		std::mutex _mutex;  // guards the members below
 		bool _writable = true;  // false once a write failed: files are still read
 		bool _versionDirectoryMade = false;
+		uint64_t _bytesSinceScan = 0;
+		bool _scanned = false;
 
 		std::shared_ptr<const TranslationCache::Entry> load(const Sha256Digest& key);
 		void store(const Sha256Digest& key, const TranslationCache::Entry& entry, uint64_t translateNanos);
+		void evictIfNeeded();
 		static void logOff(const std::string& reason);
 	};
 };

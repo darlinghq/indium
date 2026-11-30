@@ -3,12 +3,13 @@
 // The translation store, which keeps what Iridium made of a library in the user's cache directory:
 //  - a library is translated once: the second request is answered by memory, and a new process (a
 //    new store over the same directory) reads the file and gets the same module, not a new translation;
-//  - the key follows every input: the AIR bytes (one byte, one byte more, one less) and the translator;
+//  - the key follows every input: the AIR bytes (one byte, one byte more), the translator, and the record layout;
 //    another translator or another library misses, and a library the store has not seen never hits;
 //  - a file that is truncated, flipped, empty, garbage, writable by others, another library's, or a link
 //    is dropped and the library translated again, and the file is valid afterwards;
 //  - the kill switches (INDIUM_PIPELINE_CACHE_DIR=off, INDIUM_TRANSLATION_CACHE_DIR=off, a cap of 0), the
 //    places the store lives, and a directory that cannot be used (one log line, translation still works);
+//  - the cap: the files used least recently are deleted first and the total stays under the cap;
 
 #include <indium/translation-store.private.hpp>
 #include <iridium/iridium.hpp>
@@ -24,6 +25,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace {
@@ -420,6 +422,71 @@ void testUnusableDirectory(const std::string& root) {
 	removeTree(base);
 }
 
+void testEviction(const std::string& root) {
+	auto dir = freshDirectory(root, "evict");
+	size_t count = std::min<size_t>(libraries.size(), 6);
+
+	// the size of each library's file, from an unlimited store
+	std::vector<uint64_t> sizes;
+	{
+		Instance measure(dir);
+		for (size_t i = 0; i < count; ++i) {
+			measure.translate(libraries[i]);
+		}
+		for (size_t i = 0; i < count; ++i) {
+			struct stat info;
+			auto path = measure.store.pathFor(TranslationStore::keyFor("test-translator", libraries[i].bytes.data(), libraries[i].bytes.size()));
+			sizes.push_back(stat(path.c_str(), &info) == 0 ? info.st_size : 0);
+		}
+	}
+	uint64_t all = 0, largest = 0;
+	for (auto size: sizes) {
+		all += size;
+		largest = std::max(largest, size);
+	}
+	report(recordFiles(dir).size() == count && !sizes.empty() && std::count(sizes.begin(), sizes.end(), 0) == 0, "the libraries have a file each");
+
+	// A cap that holds about half of them. The files are dated hour by hour, the first the oldest; then the
+	// first is used again, which makes it the newest, and a store of another translator writes a file, which
+	// makes it scan the directory and make room.
+	uint64_t cap = all / 2 + largest / 4;
+	time_t now = time(nullptr);
+	for (size_t i = 0; i < count; ++i) {
+		Instance probe(dir);
+		auto path = probe.store.pathFor(TranslationStore::keyFor("test-translator", libraries[i].bytes.data(), libraries[i].bytes.size()));
+		struct timeval times[2] = { { now - 3600 * long(count - i), 0 }, { now - 3600 * long(count - i), 0 } };
+		utimes(path.c_str(), times);
+	}
+	{
+		Instance used(dir, "test-translator", cap);
+		used.translate(libraries[0]);
+		report(used.store.stats().diskHits == 1, "the oldest library is used again");
+	}
+	{
+		Instance newer(dir, "newer-translator", cap);
+		newer.translate(libraries[count - 1]);
+		report(newer.store.stats().stored == 1 && newer.store.stats().evicted > 0, "a write that goes past the cap deletes files");
+	}
+	report(totalSize(dir) <= cap, "the files stay under the cap");
+	{
+		Instance check(dir, "test-translator", cap);
+		check.translate(libraries[0]);
+		report(check.store.stats().diskHits == 1, "the file that was used last is still there");
+		check.translate(libraries[1]);
+		report(check.store.stats().diskHits == 1 && check.store.stats().translations == 1, "and the oldest one that was not used was deleted");
+	}
+	report(!hasTemporaryFiles(dir), "no temporary file is left");
+
+	// a record bigger than the cap is not kept
+	auto tiny = freshDirectory(root, "tiny");
+	{
+		Instance store(tiny, "test-translator", 100);
+		report(store.translate(libraries[0]) != nullptr && recordFiles(tiny).empty() && store.store.stats().stored == 0, "a record bigger than the cap is not written");
+	}
+	removeTree(dir);
+	removeTree(tiny);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -450,6 +517,7 @@ int main(int argc, char** argv) {
 	testCorruption(root);
 	testSwitches(root);
 	testUnusableDirectory(root);
+	testEviction(root);
 
 	removeTree(root);
 	Iridium::finit();

@@ -4,11 +4,15 @@
 #include <indium/cache-files.private.hpp>
 #include <translator-id.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -18,6 +22,7 @@ namespace {
 using namespace Indium::CacheFiles;
 
 constexpr char fileSuffix[] = ".indtr";
+constexpr time_t staleTemporaryAge = 60 * 60;
 
 uint64_t nanosSince(std::chrono::steady_clock::time_point start) {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
@@ -216,6 +221,81 @@ void Indium::TranslationStore::store(const Sha256Digest& key, const TranslationC
 	}
 	++_stored;
 	_bytesWritten += bytes.size();
+	_bytesSinceScan += bytes.size();
+	if (!_scanned || _bytesSinceScan >= _maxBytes / 8) {
+		_scanned = true;
+		_bytesSinceScan = 0;
+		evictIfNeeded();
+	}
+};
+
+// Deletes the files used least recently until what is left is 90% of the cap, and the temporary files of
+// writers that died. Files of other translators are in other directories and are ordinary candidates:
+// nothing reads them, so they are the oldest. One process at a time does this.
+void Indium::TranslationStore::evictIfNeeded() {
+	int lockFd = open((_directory + "/.evict.lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (lockFd < 0) {
+		return;
+	}
+	if (flock(lockFd, LOCK_EX | LOCK_NB) != 0) {
+		close(lockFd);
+		return;
+	}
+
+	struct Candidate {
+		std::string path;
+		time_t modified;
+		uint64_t size;
+	};
+	std::vector<Candidate> files;
+	uint64_t total = 0;
+	time_t now = time(nullptr);
+
+	if (DIR* root = opendir(_directory.c_str())) {
+		while (auto versionEntry = readdir(root)) {
+			std::string versionName = versionEntry->d_name;
+			struct stat info;
+			if (versionName[0] == '.' || fstatat(dirfd(root), versionName.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(info.st_mode)) {
+				continue;
+			}
+			std::string versionPath = _directory + "/" + versionName;
+			if (DIR* version = opendir(versionPath.c_str())) {
+				while (auto entry = readdir(version)) {
+					std::string name = entry->d_name;
+					if (fstatat(dirfd(version), name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(info.st_mode)) {
+						continue;
+					}
+					if (name.find(std::string(fileSuffix) + ".tmp.") != std::string::npos) {
+						if (now - info.st_mtime > staleTemporaryAge) {
+							unlinkat(dirfd(version), name.c_str(), 0);
+						}
+					} else if (name.size() > sizeof(fileSuffix) - 1 && name.compare(name.size() - (sizeof(fileSuffix) - 1), std::string::npos, fileSuffix) == 0) {
+						files.push_back({ versionPath + "/" + name, info.st_mtime, static_cast<uint64_t>(info.st_size) });
+						total += info.st_size;
+					}
+				}
+				closedir(version);
+			}
+		}
+		closedir(root);
+	}
+
+	if (total > _maxBytes) {
+		std::sort(files.begin(), files.end(), [](const Candidate& a, const Candidate& b) { return a.modified < b.modified; });
+		uint64_t target = _maxBytes / 10 * 9;
+		for (const auto& file: files) {
+			if (total <= target) {
+				break;
+			}
+			if (unlink(file.path.c_str()) == 0) {
+				total -= file.size;
+				++_evicted;
+			}
+		}
+	}
+
+	flock(lockFd, LOCK_UN);
+	close(lockFd);
 };
 
 Indium::TranslationStore::Stats Indium::TranslationStore::stats() const {
@@ -228,6 +308,7 @@ Indium::TranslationStore::Stats Indium::TranslationStore::stats() const {
 	stats.stored = _stored;
 	stats.bytesRead = _bytesRead;
 	stats.bytesWritten = _bytesWritten;
+	stats.evicted = _evicted;
 	stats.translateNanos = _translateNanos;
 	stats.loadNanos = _loadNanos;
 	stats.savedNanos = _savedNanos;
