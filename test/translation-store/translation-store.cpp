@@ -10,23 +10,31 @@
 //  - the kill switches (INDIUM_PIPELINE_CACHE_DIR=off, INDIUM_TRANSLATION_CACHE_DIR=off, a cap of 0), the
 //    places the store lives, and a directory that cannot be used (one log line, translation still works);
 //  - the cap: the files used least recently are deleted first and the total stays under the cap;
+//  - threads and processes translating the same libraries at the same time all get the same modules and
+//    leave only valid files.
+// The processes are this executable run again with "child" as its first argument.
 
 #include <indium/translation-store.private.hpp>
 #include <iridium/iridium.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <spawn.h>
 #include <sys/stat.h>
-#include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char** environ;
 
 namespace {
 
@@ -487,10 +495,134 @@ void testEviction(const std::string& root) {
 	removeTree(tiny);
 }
 
+void testThreads(const std::string& root) {
+	auto dir = freshDirectory(root, "threads");
+	Instance shared(dir);
+	std::vector<std::string> expected;
+	for (const auto& library: libraries) {
+		Instance reference("");
+		expected.push_back(fingerprint(*reference.translate(library)));
+	}
+	std::atomic<unsigned> wrong { 0 };
+	std::vector<std::thread> threads;
+	for (int t = 0; t < 8; ++t) {
+		threads.emplace_back([&, t] {
+			for (size_t round = 0; round < libraries.size() * 2; ++round) {
+				size_t index = (t + round) % libraries.size();
+				auto entry = shared.translate(libraries[index]);
+				if (!entry || fingerprint(*entry) != expected[index]) {
+					++wrong;
+				}
+			}
+		});
+	}
+	for (auto& thread : threads) {
+		thread.join();
+	}
+	report(wrong == 0, "eight threads get the same modules");
+	report(recordFiles(dir).size() == libraries.size() && !hasTemporaryFiles(dir), "and leave one file per library and no temporary file");
+	Instance again(dir);
+	bool all = true;
+	for (size_t i = 0; i < libraries.size(); ++i) {
+		auto entry = again.translate(libraries[i]);
+		all = all && entry && fingerprint(*entry) == expected[i];
+	}
+	report(all && again.store.stats().diskHits == libraries.size() && again.store.stats().translations == 0, "the files they left are all valid");
+	removeTree(dir);
+}
+
+int runChild(const std::string& dir, uint64_t cap, size_t rounds) {
+	Sha256 all;
+	for (size_t round = 0; round < rounds; ++round) {
+		Instance instance(dir, "test-translator", cap);
+		for (size_t i = 0; i < libraries.size(); ++i) {
+			auto entry = instance.translate(libraries[(i + round) % libraries.size()]);
+			if (!entry) {
+				return 2;
+			}
+			if (round == 0) {
+				auto print = fingerprint(*entry);
+				all.update(print.data(), print.size());
+			}
+		}
+	}
+	std::printf("%s\n", hexOf(all.finish()).c_str());
+	return 0;
+}
+
+void testProcesses(const std::string& self, const std::string& root, const std::vector<std::string>& paths, uint64_t cap, const char* name) {
+	auto dir = freshDirectory(root, name);
+	// the answer of one process, in the order the children use: round 0 starts at library 0
+	std::vector<std::string> prints;
+	{
+		Instance reference("");
+		Sha256 all;
+		for (const auto& library: libraries) {
+			auto print = fingerprint(*reference.translate(library));
+			all.update(print.data(), print.size());
+		}
+		prints.push_back(hexOf(all.finish()));
+	}
+
+	std::vector<pid_t> children;
+	std::vector<std::string> outputs;
+	for (int i = 0; i < 6; ++i) {
+		std::string output = root + "/child-" + std::to_string(i);
+		outputs.push_back(output);
+		std::vector<std::string> args { self, "child", dir, std::to_string(cap), "3" };
+		for (const auto& path: paths) {
+			args.push_back(path);
+		}
+		std::vector<char*> argv;
+		for (auto& arg: args) {
+			argv.push_back(arg.data());
+		}
+		argv.push_back(nullptr);
+		posix_spawn_file_actions_t actions;
+		posix_spawn_file_actions_init(&actions);
+		posix_spawn_file_actions_addopen(&actions, 1, output.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		pid_t pid = 0;
+		if (posix_spawn(&pid, self.c_str(), &actions, nullptr, argv.data(), environ) == 0) {
+			children.push_back(pid);
+		}
+		posix_spawn_file_actions_destroy(&actions);
+	}
+	bool allOk = children.size() == 6;
+	bool same = true;
+	for (size_t i = 0; i < children.size(); ++i) {
+		int status = 0;
+		waitpid(children[i], &status, 0);
+		allOk = allOk && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+		auto text = readAll(outputs[i]);
+		std::string print(text.begin(), text.end());
+		while (!print.empty() && print.back() == '\n') {
+			print.pop_back();
+		}
+		same = same && print == prints[0];
+		unlink(outputs[i].c_str());
+	}
+	report(allOk, std::string("six processes using one directory all finish (") + name + ")");
+	report(same, "and get the same modules as one process alone");
+	report(!hasTemporaryFiles(dir), "and leave no temporary file");
+
+	// every file left is valid for its key: a store over the directory reads or drops each, never fails
+	Instance check(dir, "test-translator", cap);
+	bool valid = true;
+	for (const auto& library: libraries) {
+		valid = valid && check.translate(library) != nullptr;
+	}
+	report(valid && check.store.stats().diskHits + check.store.stats().translations == libraries.size(), "every library is still served");
+	if (cap != TranslationStore::defaultMaxBytes) {
+		report(totalSize(dir) <= cap + cap / 8 + 200000, "the files stay about the cap");
+	}
+	removeTree(dir);
+}
+
 }
 
 int main(int argc, char** argv) {
-	int firstLibrary = 2;
+	bool child = argc >= 6 && std::strcmp(argv[1], "child") == 0;
+	int firstLibrary = child ? 5 : 2;
 	if (argc <= firstLibrary) {
 		std::printf("usage: %s <scratch directory> <library>...\n", argv[0]);
 		return 2;
@@ -499,12 +631,17 @@ int main(int argc, char** argv) {
 		std::printf("no libLLVM\n");
 		return 77;
 	}
+	std::vector<std::string> paths;
 	for (int i = firstLibrary; i < argc; ++i) {
+		paths.push_back(argv[i]);
 		libraries.push_back({ argv[i], readAll(argv[i]) });
 		if (libraries.back().bytes.empty()) {
 			std::printf("cannot read %s\n", argv[i]);
 			return 2;
 		}
+	}
+	if (child) {
+		return runChild(argv[2], std::strtoull(argv[3], nullptr, 10), std::strtoull(argv[4], nullptr, 10));
 	}
 
 	std::string root = argv[1];
@@ -518,6 +655,9 @@ int main(int argc, char** argv) {
 	testSwitches(root);
 	testUnusableDirectory(root);
 	testEviction(root);
+	testThreads(root);
+	testProcesses(argv[0], root, paths, TranslationStore::defaultMaxBytes, "no cap in play");
+	testProcesses(argv[0], root, paths, 40000, "a small cap");
 
 	removeTree(root);
 	Iridium::finit();
