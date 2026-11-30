@@ -288,6 +288,12 @@ void Indium::PrivateCommandBuffer::commit() {
 						privateTexture->precommit(shared_from_this());
 					}
 				}
+			} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
+				for (const auto& texture: computeEncoder->usedTextures()) {
+					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
+						privateTexture->precommit(shared_from_this());
+					}
+				}
 			}
 
 			// TODO: same for other encoders
@@ -457,6 +463,14 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 			for (const auto& tex : blitEncoder->readWriteTextures()) {
 				if (std::find(readWriteTextures.begin(), readWriteTextures.end(), tex) == readWriteTextures.end()) {
 					readWriteTextures.push_back(tex);
+				}
+			}
+		} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
+			// a kernel can write the textures it was given if they were made with ShaderWrite usage
+			for (const auto& tex : computeEncoder->usedTextures()) {
+				auto& textures = (tex->usage() & TextureUsage::ShaderWrite) != TextureUsage::Unknown ? readWriteTextures : readOnlyTextures;
+				if (std::find(textures.begin(), textures.end(), tex) == textures.end()) {
+					textures.push_back(tex);
 				}
 			}
 		}
