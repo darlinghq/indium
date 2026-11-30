@@ -7,7 +7,7 @@
 // to that many layers, from the attachment's slice on, of the attachment's level: the same for a mipmapped texture or a
 // slice above 0, which used to get the view of a single layer. The textures start out all zero.
 // Depth and stencil are one attachment to Vulkan, so a pass whose depth and stencil attachments name different levels
-// or slices of a texture cannot be rendered and must say so, instead of using the depth attachment's for both.
+// or slices of a texture renders both to the depth attachment's, and says so once; two textures are refused.
 // Prints SKIP and exits 0 without a Vulkan device.
 
 #include <indium/indium.hpp>
@@ -19,6 +19,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <unistd.h>
 
 namespace {
 
@@ -35,19 +37,24 @@ constexpr size_t side = 8;
 struct ViewSeen {
 	VkImageViewType type;
 	uint32_t base, count;
+	uint32_t level;
+	VkImageView view;
 };
 std::vector<ViewSeen> viewsSeen;
 std::vector<uint32_t> framebufferLayers;
+std::vector<std::vector<VkImageView>> framebufferAttachments;
 PFN_vkCreateImageView originalCreateImageView;
 PFN_vkCreateFramebuffer originalCreateFramebuffer;
 
 VkResult VKAPI_CALL recordImageView(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* allocator, VkImageView* view) {
-	viewsSeen.push_back({ info->viewType, info->subresourceRange.baseArrayLayer, info->subresourceRange.layerCount });
-	return originalCreateImageView(device, info, allocator, view);
+	auto result = originalCreateImageView(device, info, allocator, view);
+	viewsSeen.push_back({ info->viewType, info->subresourceRange.baseArrayLayer, info->subresourceRange.layerCount, info->subresourceRange.baseMipLevel, *view });
+	return result;
 }
 
 VkResult VKAPI_CALL recordFramebuffer(VkDevice device, const VkFramebufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkFramebuffer* framebuffer) {
 	framebufferLayers.push_back(info->layers);
+	framebufferAttachments.emplace_back(info->pAttachments, info->pAttachments + info->attachmentCount);
 	return originalCreateFramebuffer(device, info, allocator, framebuffer);
 }
 
@@ -253,32 +260,37 @@ int main() {
 			}
 		}
 
-		// depth and stencil of one texture: the same level and slice is a pass, anything else is refused
+		// depth and stencil of one texture: both are rendered to the level and slice the depth attachment names, and a
+		// pass whose stencil attachment names another one says so, once
 		{
 			auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::Depth32Float_Stencil8, side, side, true);
 			descriptor.textureType = Indium::TextureType::e2DArray;
 			descriptor.arrayLength = 4;
 			descriptor.resourceOptions = Indium::ResourceOptions::StorageModePrivate;
 			descriptor.usage = Indium::TextureUsage::RenderTarget;
-			std::shared_ptr<Indium::Texture> depthStencil;
+			std::shared_ptr<Indium::Texture> depthStencil, other;
 			try {
 				depthStencil = device->newTexture(descriptor);
+				other = device->newTexture(descriptor);
 			} catch (const std::runtime_error&) {
 			}
-			if (!depthStencil) {
+			if (!depthStencil || !other) {
 				std::printf("SKIP no combined depth and stencil array textures\n");
 			} else {
-				// whether a pass with these attachments can be begun; `what` is why not
-				auto begins = [&](size_t depthLevel, size_t depthSlice, size_t stencilLevel, size_t stencilSlice, std::string& what) {
+				// begins a pass with these attachments and says whether its framebuffer has one attachment, the view of
+				// level `level` and slice `slice`; `what` is the error if it cannot be begun
+				auto rendersTo = [&](const std::shared_ptr<Indium::Texture>& stencil, size_t depthLevel, size_t depthSlice, size_t stencilLevel, size_t stencilSlice, size_t level, size_t slice, std::string& what) {
 					Indium::RenderPassDescriptor pass {};
 					pass.depthAttachment = Indium::RenderPassDepthAttachmentDescriptor {};
 					pass.depthAttachment->texture = depthStencil;
 					pass.depthAttachment->level = depthLevel;
 					pass.depthAttachment->slice = depthSlice;
 					pass.stencilAttachment = Indium::RenderPassStencilAttachmentDescriptor {};
-					pass.stencilAttachment->texture = depthStencil;
+					pass.stencilAttachment->texture = stencil;
 					pass.stencilAttachment->level = stencilLevel;
 					pass.stencilAttachment->slice = stencilSlice;
+					viewsSeen.clear();
+					framebufferAttachments.clear();
 					auto commandBuffer = queue->commandBuffer();
 					try {
 						auto encoder = commandBuffer->renderCommandEncoder(pass);
@@ -289,25 +301,53 @@ int main() {
 					}
 					commandBuffer->commit();
 					commandBuffer->waitUntilCompleted();
-					return true;
+					if (framebufferAttachments.size() != 1 || framebufferAttachments[0].size() != 1) {
+						return false;
+					}
+					for (const auto& seen: viewsSeen) {
+						if (seen.view == framebufferAttachments[0][0]) {
+							return seen.type == VK_IMAGE_VIEW_TYPE_2D && seen.level == level && seen.base == slice && seen.count == 1;
+						}
+					}
+					return false;
 				};
+
+				// what the passes write to stderr
+				std::fflush(stderr);
+				int savedStderr = dup(STDERR_FILENO);
+				std::FILE* captured = std::tmpfile();
+				dup2(fileno(captured), STDERR_FILENO);
+
 				std::string what;
-				viewsSeen.clear();
-				bool same = begins(1, 2, 1, 2, what);
-				bool view = false;
-				for (const auto& seen: viewsSeen) {
-					view = view || (seen.type == VK_IMAGE_VIEW_TYPE_2D && seen.base == 2 && seen.count == 1);
+				bool same = rendersTo(depthStencil, 1, 2, 1, 2, 1, 2, what);
+				bool slices = rendersTo(depthStencil, 0, 1, 0, 2, 0, 1, what);
+				bool levels = rendersTo(depthStencil, 0, 1, 1, 1, 0, 1, what);
+				// what an application does that sets the slice of the depth attachment only
+				bool depthOnly = rendersTo(depthStencil, 0, 3, 0, 0, 0, 3, what);
+				bool first = rendersTo(depthStencil, 0, 0, 0, 3, 0, 0, what);
+				bool separate = rendersTo(other, 0, 1, 0, 1, 0, 1, what);
+
+				std::fflush(stderr);
+				dup2(savedStderr, STDERR_FILENO);
+				close(savedStderr);
+				std::string log(static_cast<size_t>(std::ftell(captured)), 0);
+				std::rewind(captured);
+				log.resize(std::fread(log.data(), 1, log.size(), captured));
+				std::fclose(captured);
+				size_t warnings = 0;
+				const std::string warning = "both are rendered to the depth attachment's";
+				for (size_t at = log.find(warning); at != std::string::npos; at = log.find(warning, at + 1)) {
+					++warnings;
 				}
-				report(same && view, "depth and stencil of the same level and slice render to a view of that slice");
-				bool slices = begins(0, 1, 0, 2, what);
-				report(!slices && what.find("same level and slice") != std::string::npos, "depth and stencil of different slices are refused");
-				what.clear();
-				bool levels = begins(0, 1, 1, 1, what);
-				report(!levels && what.find("same level and slice") != std::string::npos, "depth and stencil of different levels are refused");
-				what.clear();
-				// the whole first slice against a view of another one
-				bool first = begins(0, 0, 0, 3, what);
-				report(!first && what.find("same level and slice") != std::string::npos, "and so is slice 0 against another slice");
+
+				report(same, "depth and stencil of the same level and slice render to a view of that slice");
+				report(slices, "with a stencil attachment of another slice, the pass renders to the depth attachment's slice");
+				report(levels, "with one of another level, to the depth attachment's level");
+				report(depthOnly, "with the slice set on the depth attachment only, to that slice");
+				report(first, "with the slice set on the stencil attachment only, to slice 0");
+				report(warnings == 1 && log.find("level 0, slice 1 and its stencil attachment at level 0, slice 2") != std::string::npos,
+					"the four passes that differ are warned about once, with the levels and slices of the first");
+				report(!separate && what.find("Separate depth and stencil textures") != std::string::npos, "depth and stencil of two textures are refused");
 			}
 		}
 
