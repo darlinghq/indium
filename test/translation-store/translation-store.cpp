@@ -263,6 +263,23 @@ void testHitAndMiss(const std::string& root) {
 	}
 }
 
+void testStatsLine(const std::string& root) {
+	auto dir = freshDirectory(root, "stats");
+	{
+		Instance first(dir);
+		first.translate(libraries[0]);
+		first.translate(libraries[0]);
+		auto line = first.store.statsLine();
+		report(line.find("1 memory hits, 0 disk hits, 1 translated") != std::string::npos && line.find("wrote") != std::string::npos, "the statistics line counts a translation and a memory hit");
+	}
+	Instance second(dir);
+	second.translate(libraries[0]);
+	auto line = second.store.statsLine();
+	report(line.find("0 memory hits, 1 disk hits, 0 translated") != std::string::npos && line.find("saved") != std::string::npos, "and a disk hit");
+	Instance off("");
+	report(off.store.statsLine().find("disk cache off") != std::string::npos, "and says when the disk cache is off");
+}
+
 void testKey(const Library& library) {
 	const auto& bytes = library.bytes;
 	auto base = TranslationStore::keyFor("t", bytes.data(), bytes.size());
@@ -374,6 +391,7 @@ void testSwitches(const std::string& root) {
 	report(directoryFor({ { "HOME", "/h" }, { "INDIUM_TRANSLATION_CACHE_MAX_MB", "0" } }).maxBytes == 0, "a cap of 0 is kept");
 	std::string log = captureStderr([&] { report(directoryFor({ { "HOME", "/h" }, { "INDIUM_TRANSLATION_CACHE_MAX_MB", "lots" } }).maxBytes == TranslationStore::defaultMaxBytes, "a cap that is not a number is the default"); }, root + "/stderr");
 	report(countOccurrences(log, "INDIUM_TRANSLATION_CACHE_MAX_MB") == 1, "and is reported once");
+	report(!directoryFor({ { "HOME", "/h" } }).logStats && directoryFor({ { "HOME", "/h" }, { "INDIUM_CACHE_STATS", "1" } }).logStats && !directoryFor({ { "HOME", "/h" }, { "INDIUM_CACHE_STATS", "0" } }).logStats, "INDIUM_CACHE_STATS=1 asks for statistics");
 
 	for (const auto& [name, value]: saved) {
 		if (value == "\x01") {
@@ -650,6 +668,7 @@ int main(int argc, char** argv) {
 	chmod(root.c_str(), 0700);
 
 	testKey(libraries[0]);
+	testStatsLine(root);
 	testHitAndMiss(root);
 	testCorruption(root);
 	testSwitches(root);

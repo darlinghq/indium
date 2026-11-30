@@ -433,6 +433,13 @@ void testDirectCache(Indium::PrivateDevice& device) {
 		removeTree(elsewhere);
 	}
 
+	{
+		auto totals = Indium::PipelineCache::totals();
+		report(totals.loaded >= 1 && totals.loadedBytes >= 32 && totals.rejected >= 2 && totals.written >= 1 && totals.writtenBytes >= 32, "the process totals count what the caches loaded, rejected and wrote");
+		auto line = Indium::PipelineCache::statsLine();
+		report(line.find("pipeline cache") != std::string::npos && line.find("rejected") != std::string::npos, "and are printed as one line");
+	}
+
 	removeTree(directory);
 }
 

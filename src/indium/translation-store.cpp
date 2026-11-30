@@ -2,6 +2,7 @@
 
 #include <indium/translation-store.private.hpp>
 #include <indium/cache-files.private.hpp>
+#include <indium/pipeline-cache.private.hpp>
 #include <translator-id.hpp>
 
 #include <algorithm>
@@ -36,6 +37,18 @@ Indium::Sha256Digest deriveKey(const std::string& translatorId, const Indium::Sh
 	return hash.finish();
 }
 
+std::string formatMillis(uint64_t nanos) {
+	char buffer[32];
+	snprintf(buffer, sizeof(buffer), "%.1f ms", nanos / 1e6);
+	return buffer;
+}
+
+std::string formatBytes(uint64_t bytes) {
+	char buffer[32];
+	snprintf(buffer, sizeof(buffer), "%.1f KiB", bytes / 1024.0);
+	return buffer;
+}
+
 bool isOff(const char* value) {
 	return !value[0] || strcmp(value, "off") == 0;
 }
@@ -64,6 +77,9 @@ Indium::TranslationStore::Options Indium::TranslationStore::defaultOptions() {
 			fprintf(stderr, "indium: INDIUM_TRANSLATION_CACHE_MAX_MB=%s is not a number of MiB; using %llu\n", cap, (unsigned long long)(defaultMaxBytes >> 20));
 		}
 	}
+	if (auto stats = getenv("INDIUM_CACHE_STATS")) {
+		options.logStats = !isOff(stats) && strcmp(stats, "0") != 0;
+	}
 
 	auto pipelines = getenv("INDIUM_PIPELINE_CACHE_DIR");
 	auto own = getenv("INDIUM_TRANSLATION_CACHE_DIR");
@@ -81,7 +97,13 @@ Indium::TranslationStore::Options Indium::TranslationStore::defaultOptions() {
 };
 
 Indium::TranslationStore& Indium::TranslationStore::shared() {
-	static auto* store = new TranslationStore(defaultOptions(), TranslationCache::shared());
+	static auto* store = [] {
+		auto* made = new TranslationStore(defaultOptions(), TranslationCache::shared());
+		if (made->_logStats) {
+			std::atexit([] { fprintf(stderr, "%s\n%s\n", shared().statsLine().c_str(), PipelineCache::statsLine().c_str()); });
+		}
+		return made;
+	}();
 	return *store;
 };
 
@@ -89,7 +111,8 @@ Indium::TranslationStore::TranslationStore(const Options& options, TranslationCa
 	_memory(memory),
 	_directory(options.directory),
 	_maxBytes(options.maxBytes),
-	_translatorId(options.translatorId)
+	_translatorId(options.translatorId),
+	_logStats(options.logStats)
 {
 	if (_maxBytes == 0) {
 		_directory.clear();
@@ -313,4 +336,20 @@ Indium::TranslationStore::Stats Indium::TranslationStore::stats() const {
 	stats.loadNanos = _loadNanos;
 	stats.savedNanos = _savedNanos;
 	return stats;
+};
+
+std::string Indium::TranslationStore::statsLine() const {
+	auto stats = this->stats();
+	std::string line = "indium: translation cache: " + std::to_string(stats.memoryHits) + " memory hits, " + std::to_string(stats.diskHits) + " disk hits, " +
+		std::to_string(stats.translations) + " translated in " + formatMillis(stats.translateNanos);
+	if (stats.failures) {
+		line += " (" + std::to_string(stats.failures) + " failed)";
+	}
+	if (persistent() || stats.stored || stats.bytesRead) {
+		line += "; disk: read " + formatBytes(stats.bytesRead) + " in " + formatMillis(stats.loadNanos) + ", wrote " + formatBytes(stats.bytesWritten) + " in " +
+			std::to_string(stats.stored) + " files, " + std::to_string(stats.rejected) + " rejected, " + std::to_string(stats.evicted) + " evicted, about " + formatMillis(stats.savedNanos) + " saved";
+	} else {
+		line += "; disk cache off";
+	}
+	return line;
 };

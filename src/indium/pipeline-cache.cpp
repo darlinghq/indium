@@ -33,6 +33,17 @@ constexpr time_t staleCacheAge = 30 * 24 * 60 * 60;
 
 using namespace Indium::CacheFiles;
 
+// what every cache of the process loaded and wrote
+std::mutex& totalsMutex() {
+	static auto* mutex = new std::mutex;
+	return *mutex;
+}
+
+Indium::PipelineCache::Totals& totalsRef() {
+	static auto* totals = new Indium::PipelineCache::Totals;
+	return *totals;
+}
+
 // All the registered caches are flushed when the process exits, for applications that never release their device.
 std::mutex& registryMutex() {
 	static auto* mutex = new std::mutex;
@@ -214,7 +225,14 @@ Indium::PipelineCache::PipelineCache(VkDevice device, const PipelineCacheIdentit
 			_cache = VK_NULL_HANDLE;
 		}
 	}
+	if (_loadStatus == LoadStatus::Rejected) {
+		std::scoped_lock lock(totalsMutex());
+		++totalsRef().rejected;
+	}
 	if (_loadStatus == LoadStatus::Loaded) {
+		std::scoped_lock lock(totalsMutex());
+		++totalsRef().loaded;
+		totalsRef().loadedBytes += blob.size();
 		_loadedBytes = blob.size();
 		_diskDigest = Sha256::of(blob.data(), blob.size());
 		_haveDiskDigest = true;
@@ -332,6 +350,9 @@ bool Indium::PipelineCache::saveLocked() {
 		_diskDigest = Sha256::of(blob.data(), blob.size());
 		_haveDiskDigest = true;
 		written = true;
+		std::scoped_lock totalsLock(totalsMutex());
+		++totalsRef().written;
+		totalsRef().writtenBytes += bytes.size();
 	} while (false);
 
 	flock(lockFd, LOCK_UN);
@@ -375,4 +396,18 @@ void Indium::PipelineCache::removeStaleFiles() {
 		}
 	}
 	closedir(dir);
+};
+
+Indium::PipelineCache::Totals Indium::PipelineCache::totals() {
+	std::scoped_lock lock(totalsMutex());
+	return totalsRef();
+};
+
+std::string Indium::PipelineCache::statsLine() {
+	auto totals = PipelineCache::totals();
+	char buffer[160];
+	snprintf(buffer, sizeof(buffer), "indium: pipeline cache: %llu files loaded (%.1f KiB), %llu rejected, %llu written (%.1f KiB)",
+		(unsigned long long)totals.loaded, totals.loadedBytes / 1024.0, (unsigned long long)totals.rejected,
+		(unsigned long long)totals.written, totals.writtenBytes / 1024.0);
+	return buffer;
 };

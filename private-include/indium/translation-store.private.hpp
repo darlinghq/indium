@@ -46,6 +46,8 @@ namespace Indium {
 			uint64_t maxBytes = defaultMaxBytes;
 			/** Identifies the translator that produced the entries (see above). */
 			std::string translatorId;
+			/** Log a line of statistics to stderr when the process exits (the shared store only). */
+			bool logStats = false;
 		};
 
 		struct Stats {
@@ -78,6 +80,7 @@ namespace Indium {
 		 *  - else the directory is "translations" next to the pipeline cache's own ("pipelines"), which is
 		 *    inside INDIUM_PIPELINE_CACHE_DIR when that names a directory, else under the user's cache directory;
 		 *  - INDIUM_TRANSLATION_CACHE_MAX_MB is the cap in MiB (0 turns the store off);
+		 *  - INDIUM_CACHE_STATS=1 prints a line of statistics at exit.
 		 */
 		static Options defaultOptions();
 
@@ -96,6 +99,9 @@ namespace Indium {
 		bool persistent() const { return !_directory.empty(); };
 		Stats stats() const;
 
+		/** The statistics as the line printed at exit. */
+		std::string statsLine() const;
+
 		/** The id of the translator this binary was built with. */
 		static std::string builtInTranslatorId();
 
@@ -105,6 +111,7 @@ namespace Indium {
 		std::string _versionDirectory;  // files of this translator are in here
 		uint64_t _maxBytes;
 		std::string _translatorId;
+		bool _logStats;
 
 		std::atomic<uint64_t> _memoryHits { 0 }, _diskHits { 0 }, _translations { 0 }, _failures { 0 }, _rejected { 0 }, _stored { 0 };
 		std::atomic<uint64_t> _bytesRead { 0 }, _bytesWritten { 0 }, _evicted { 0 };
