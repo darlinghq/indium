@@ -615,7 +615,7 @@ static uint32_t airInterfaceLocation(LLVMValueRef descriptor, uint32_t fallback)
 }
 
 // The name and type of a varying from its AIR descriptor, which is how Metal pairs a vertex output with a fragment
-// input that names no location. Returns false for a descriptor with an explicit [[user(locnN)]] or one that lacks them.
+// input that names no location. Returns false for a descriptor with an explicit [[user(...)]] or one that lacks them.
 static bool airVaryingNameAndType(LLVMValueRef descriptor, std::string& name, std::string& type, bool& explicitLocation) {
 	std::vector<LLVMValueRef> operands(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
 	DynamicLLVM::LLVMGetMDNodeOperands(descriptor, operands.data());
@@ -625,7 +625,9 @@ static bool airVaryingNameAndType(LLVMValueRef descriptor, std::string& name, st
 			continue;
 		}
 		auto key = llvmMDStringToStringView(operands[i]);
-		if (key.size() > 9 && key.substr(0, 9) == "user(locn") {
+		// user(locnN) names a location and user(name) a pairing name other than air.arg_name; either way the
+		// name-based pairing here would not match what Metal does, so the function keeps its locations
+		if (key.size() > 5 && key.substr(0, 5) == "user(") {
 			explicitLocation = true;
 		}
 		if ((key == "air.arg_name" || key == "air.arg_type_name") && DynamicLLVM::LLVMIsAMDString(operands[i + 1])) {
