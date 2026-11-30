@@ -78,7 +78,8 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 
 	// A pass may have no color attachments (a depth-only pass) and gaps between them; unused color
 	// attachments stay in the subpass as VK_ATTACHMENT_UNUSED so the pipeline's indices still match.
-	// Depth and stencil share one Vulkan attachment, so when both are given they must be the same image.
+	// Depth and stencil share one Vulkan attachment, so when both are given they must be the same image, and the
+	// same level and slice of it (each has a view of its own by now, which starts at the level and slice it names).
 	auto depthStencilTexture = descriptor.depthAttachment ? descriptor.depthAttachment->texture :
 		(descriptor.stencilAttachment ? descriptor.stencilAttachment->texture : nullptr);
 	if (descriptor.depthAttachment && descriptor.stencilAttachment && descriptor.depthAttachment->texture != descriptor.stencilAttachment->texture) {
@@ -86,6 +87,9 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 		auto stencilImage = std::dynamic_pointer_cast<PrivateTexture>(descriptor.stencilAttachment->texture);
 		if (!depthImage || !stencilImage || depthImage->image() != stencilImage->image()) {
 			throw std::runtime_error("Separate depth and stencil textures are unsupported");
+		}
+		if (depthImage->imageBaseLevel() != stencilImage->imageBaseLevel() || depthImage->imageBaseLayer() != stencilImage->imageBaseLayer()) {
+			throw std::runtime_error("The depth and stencil attachments of a render pass must be the same level and slice of their texture");
 		}
 	}
 

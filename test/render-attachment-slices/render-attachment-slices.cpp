@@ -5,14 +5,18 @@
 // a color attachment and checks that only that subresource changed: the framebuffer used to take the image view of the
 // whole texture, so the clear went to the first layer, or to level 0. With renderTargetArrayLength set the pass renders
 // to that many layers, from the attachment's slice on, of the attachment's level: the same for a mipmapped texture or a
-// slice above 0, which used to get the view of a single layer. The textures start out all zero. Prints SKIP and
-// exits 0 without a Vulkan device.
+// slice above 0, which used to get the view of a single layer. The textures start out all zero.
+// Depth and stencil are one attachment to Vulkan, so a pass whose depth and stencil attachments name different levels
+// or slices of a texture cannot be rendered and must say so, instead of using the depth attachment's for both.
+// Prints SKIP and exits 0 without a Vulkan device.
 
 #include <indium/indium.hpp>
 #include <indium/dynamic-vk.hpp>
 
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -246,6 +250,64 @@ int main() {
 				}
 				report(view && framebufferLayers.size() == 1 && framebufferLayers[0] == 2,
 					"rendering 2 layers from slice 1 of a multisample array attaches an array view of those layers");
+			}
+		}
+
+		// depth and stencil of one texture: the same level and slice is a pass, anything else is refused
+		{
+			auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::Depth32Float_Stencil8, side, side, true);
+			descriptor.textureType = Indium::TextureType::e2DArray;
+			descriptor.arrayLength = 4;
+			descriptor.resourceOptions = Indium::ResourceOptions::StorageModePrivate;
+			descriptor.usage = Indium::TextureUsage::RenderTarget;
+			std::shared_ptr<Indium::Texture> depthStencil;
+			try {
+				depthStencil = device->newTexture(descriptor);
+			} catch (const std::runtime_error&) {
+			}
+			if (!depthStencil) {
+				std::printf("SKIP no combined depth and stencil array textures\n");
+			} else {
+				// whether a pass with these attachments can be begun; `what` is why not
+				auto begins = [&](size_t depthLevel, size_t depthSlice, size_t stencilLevel, size_t stencilSlice, std::string& what) {
+					Indium::RenderPassDescriptor pass {};
+					pass.depthAttachment = Indium::RenderPassDepthAttachmentDescriptor {};
+					pass.depthAttachment->texture = depthStencil;
+					pass.depthAttachment->level = depthLevel;
+					pass.depthAttachment->slice = depthSlice;
+					pass.stencilAttachment = Indium::RenderPassStencilAttachmentDescriptor {};
+					pass.stencilAttachment->texture = depthStencil;
+					pass.stencilAttachment->level = stencilLevel;
+					pass.stencilAttachment->slice = stencilSlice;
+					auto commandBuffer = queue->commandBuffer();
+					try {
+						auto encoder = commandBuffer->renderCommandEncoder(pass);
+						encoder->endEncoding();
+					} catch (const std::runtime_error& e) {
+						what = e.what();
+						return false;
+					}
+					commandBuffer->commit();
+					commandBuffer->waitUntilCompleted();
+					return true;
+				};
+				std::string what;
+				viewsSeen.clear();
+				bool same = begins(1, 2, 1, 2, what);
+				bool view = false;
+				for (const auto& seen: viewsSeen) {
+					view = view || (seen.type == VK_IMAGE_VIEW_TYPE_2D && seen.base == 2 && seen.count == 1);
+				}
+				report(same && view, "depth and stencil of the same level and slice render to a view of that slice");
+				bool slices = begins(0, 1, 0, 2, what);
+				report(!slices && what.find("same level and slice") != std::string::npos, "depth and stencil of different slices are refused");
+				what.clear();
+				bool levels = begins(0, 1, 1, 1, what);
+				report(!levels && what.find("same level and slice") != std::string::npos, "depth and stencil of different levels are refused");
+				what.clear();
+				// the whole first slice against a view of another one
+				bool first = begins(0, 0, 0, 3, what);
+				report(!first && what.find("same level and slice") != std::string::npos, "and so is slice 0 against another slice");
 			}
 		}
 
