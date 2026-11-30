@@ -1,0 +1,235 @@
+// Copyright (C) 2026 Lubos Dolezel
+
+#include <indium/translation-store.private.hpp>
+#include <indium/cache-files.private.hpp>
+#include <translator-id.hpp>
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+namespace {
+
+using namespace Indium::CacheFiles;
+
+constexpr char fileSuffix[] = ".indtr";
+
+uint64_t nanosSince(std::chrono::steady_clock::time_point start) {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+Indium::Sha256Digest deriveKey(const std::string& translatorId, const Indium::Sha256Digest& dataDigest) {
+	// the digest has a fixed size, so the id and the digest cannot trade bytes
+	Indium::Sha256 hash;
+	hash.update(translatorId.data(), translatorId.size());
+	hash.update(dataDigest.data(), dataDigest.size());
+	return hash.finish();
+}
+
+bool isOff(const char* value) {
+	return !value[0] || strcmp(value, "off") == 0;
+}
+
+}
+
+std::string Indium::TranslationStore::builtInTranslatorId() {
+	// the sources and LLVM version are in the id; the host the translator was compiled for is not
+	uint16_t order = 1;
+	return std::string(INDIUM_TRANSLATOR_ID) + "-" + std::to_string(sizeof(void*) * 8) + (*reinterpret_cast<uint8_t*>(&order) == 1 ? "le" : "be");
+};
+
+Indium::Sha256Digest Indium::TranslationStore::keyFor(const std::string& translatorId, const void* data, size_t length) {
+	return deriveKey(translatorId, Sha256::of(data, length));
+};
+
+Indium::TranslationStore::Options Indium::TranslationStore::defaultOptions() {
+	Options options;
+	options.translatorId = builtInTranslatorId();
+	if (auto cap = getenv("INDIUM_TRANSLATION_CACHE_MAX_MB")) {
+		char* end = nullptr;
+		unsigned long long megabytes = strtoull(cap, &end, 10);
+		if (cap[0] && !*end && megabytes <= (1ull << 40)) {
+			options.maxBytes = megabytes << 20;
+		} else {
+			fprintf(stderr, "indium: INDIUM_TRANSLATION_CACHE_MAX_MB=%s is not a number of MiB; using %llu\n", cap, (unsigned long long)(defaultMaxBytes >> 20));
+		}
+	}
+
+	auto pipelines = getenv("INDIUM_PIPELINE_CACHE_DIR");
+	auto own = getenv("INDIUM_TRANSLATION_CACHE_DIR");
+	if (pipelines && isOff(pipelines)) {
+		return options;
+	}
+	if (own) {
+		options.directory = isOff(own) ? "" : own;
+	} else if (pipelines) {
+		options.directory = std::string(pipelines) + "/translations";
+	} else if (auto root = userCacheRoot(); !root.empty()) {
+		options.directory = root + "/translations";
+	}
+	return options;
+};
+
+Indium::TranslationStore& Indium::TranslationStore::shared() {
+	static auto* store = new TranslationStore(defaultOptions(), TranslationCache::shared());
+	return *store;
+};
+
+Indium::TranslationStore::TranslationStore(const Options& options, TranslationCache& memory):
+	_memory(memory),
+	_directory(options.directory),
+	_maxBytes(options.maxBytes),
+	_translatorId(options.translatorId)
+{
+	if (_maxBytes == 0) {
+		_directory.clear();
+	}
+	if (_directory.empty()) {
+		return;
+	}
+	if (!makeDirectories(_directory) || !directoryIsPrivate(_directory)) {
+		logOff("the directory " + _directory + " cannot be created or is not private to this user");
+		_directory.clear();
+		return;
+	}
+	auto id = Sha256::of(_translatorId.data(), _translatorId.size());
+	_versionDirectory = _directory + "/v" + std::to_string(TranslationRecord::layoutVersion) + "-" + hex(id.data(), 8);
+};
+
+void Indium::TranslationStore::logOff(const std::string& reason) {
+	fprintf(stderr, "indium: translated libraries are not cached on disk: %s\n", reason.c_str());
+};
+
+std::string Indium::TranslationStore::pathFor(const Sha256Digest& key) const {
+	if (_versionDirectory.empty() || _directory.empty()) {
+		return "";
+	}
+	return _versionDirectory + "/" + hex(key.data(), key.size()) + fileSuffix;
+};
+
+std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore::translate(const void* data, size_t length) {
+	auto memoryKey = Sha256::of(data, length);
+	if (auto found = _memory.find(memoryKey)) {
+		++_memoryHits;
+		return found;
+	}
+
+	auto key = deriveKey(_translatorId, memoryKey);
+	if (auto loaded = load(key)) {
+		return _memory.insert(memoryKey, loaded);
+	}
+
+	// Iridium shares one LLVM context between translations, which two threads translating at once corrupt
+	static std::mutex translationMutex;
+	auto start = std::chrono::steady_clock::now();
+	size_t translatedSize = 0;
+	auto fresh = std::make_shared<TranslationCache::Entry>();
+	void* translatedData = nullptr;
+	{
+		std::scoped_lock lock(translationMutex);
+		translatedData = Iridium::translate(data, length, translatedSize, fresh->outputInfo);
+	}
+
+	// translate() returns nullptr on failure, and a failed translation reports a zero output size, so
+	// there is no module to hand PrivateLibrary: it would call vkCreateShaderModule with a null pointer
+	// and abort() there, a crash a long way from the translation that failed. Failures are not cached.
+	if (!translatedData) {
+		++_failures;
+		return nullptr;
+	}
+	fresh->spirv.assign(static_cast<const uint8_t*>(translatedData), static_cast<const uint8_t*>(translatedData) + translatedSize);
+	free(translatedData);
+	uint64_t nanos = nanosSince(start);
+	++_translations;
+	_translateNanos += nanos;
+
+	store(key, *fresh, nanos);
+	return _memory.insert(memoryKey, fresh);
+};
+
+std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore::load(const Sha256Digest& key) {
+	auto path = pathFor(key);
+	if (path.empty()) {
+		return nullptr;
+	}
+	auto start = std::chrono::steady_clock::now();
+
+	std::vector<uint8_t> bytes;
+	auto result = readPrivateFile(path, 1, _maxBytes, bytes);
+	if (result == ReadResult::Missing) {
+		return nullptr;
+	}
+	auto entry = std::make_shared<TranslationCache::Entry>();
+	uint64_t translateNanos = 0;
+	if (result != ReadResult::Ok || !TranslationRecord::decode(key, bytes.data(), bytes.size(), *entry, translateNanos)) {
+		unlink(path.c_str());
+		++_rejected;
+		return nullptr;
+	}
+	// a file in use is not the next one to be evicted
+	utimes(path.c_str(), nullptr);
+
+	uint64_t loadNanos = nanosSince(start);
+	++_diskHits;
+	_bytesRead += bytes.size();
+	_loadNanos += loadNanos;
+	_savedNanos += translateNanos > loadNanos ? translateNanos - loadNanos : 0;
+	return entry;
+};
+
+void Indium::TranslationStore::store(const Sha256Digest& key, const TranslationCache::Entry& entry, uint64_t translateNanos) {
+	if (_directory.empty()) {
+		return;
+	}
+	auto bytes = TranslationRecord::encode(key, entry, translateNanos);
+	if (bytes.size() > _maxBytes) {
+		return;
+	}
+
+	std::scoped_lock lock(_mutex);
+	if (!_writable) {
+		return;
+	}
+	auto path = pathFor(key);
+	bool written = false;
+	// the directory is made on first use, and again if somebody removed it meanwhile
+	for (int attempt = 0; attempt < 2 && !written; ++attempt) {
+		if (!_versionDirectoryMade || attempt > 0) {
+			if (!makeDirectories(_versionDirectory)) {
+				_writable = false;
+				logOff("cannot create " + _versionDirectory);
+				return;
+			}
+			_versionDirectoryMade = true;
+		}
+		written = writeFileAtomically(path, bytes.data(), bytes.size());
+	}
+	if (!written) {
+		_writable = false;
+		logOff("cannot write " + path);
+		return;
+	}
+	++_stored;
+	_bytesWritten += bytes.size();
+};
+
+Indium::TranslationStore::Stats Indium::TranslationStore::stats() const {
+	Stats stats;
+	stats.memoryHits = _memoryHits;
+	stats.diskHits = _diskHits;
+	stats.translations = _translations;
+	stats.failures = _failures;
+	stats.rejected = _rejected;
+	stats.stored = _stored;
+	stats.bytesRead = _bytesRead;
+	stats.bytesWritten = _bytesWritten;
+	stats.translateNanos = _translateNanos;
+	stats.loadNanos = _loadNanos;
+	stats.savedNanos = _savedNanos;
+	return stats;
+};

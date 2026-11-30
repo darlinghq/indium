@@ -83,6 +83,7 @@ set(indium_sources
 	src/indium/texture-upload.cpp
 	src/indium/translation-cache.cpp
 	src/indium/translation-record.cpp
+	src/indium/translation-store.cpp
 )
 
 set(iridium_sources
