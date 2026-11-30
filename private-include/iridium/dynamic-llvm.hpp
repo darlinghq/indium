@@ -140,6 +140,9 @@ namespace Iridium {
 			_macro(LLVMIsConditional) \
 			_macro(LLVMIsPackedStruct) \
 			_macro(LLVMParseBitcode2) \
+			_macro(LLVMParseBitcodeInContext2) \
+			_macro(LLVMContextCreate) \
+			_macro(LLVMContextDispose) \
 			_macro(LLVMPrintModuleToString) \
 			_macro(LLVMRunPasses) \
 			_macro(LLVMSetTarget) \

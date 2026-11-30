@@ -31,6 +31,8 @@ namespace Indium {
 		static TranslationCache& shared();
 
 		std::shared_ptr<const Entry> find(const Sha256Digest& key);
+		/** Like find, for a second look at what was just missed: it counts neither a hit nor a miss. */
+		std::shared_ptr<const Entry> peek(const Sha256Digest& key);
 		std::shared_ptr<const Entry> insert(const Sha256Digest& key, std::shared_ptr<const Entry> entry);
 
 		size_t hits() const;

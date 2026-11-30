@@ -141,7 +141,8 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 		throw std::runtime_error("Failed to create LLVM memory buffer");
 	}
 
-	if (DynamicLLVM::LLVMParseBitcode2(_bitcodeBuffer.get(), &moduleRef)) {
+	_context = LLVMSupport::Context(DynamicLLVM::LLVMContextCreate(), DynamicLLVM::LLVMContextDispose);
+	if (DynamicLLVM::LLVMParseBitcodeInContext2(_context.get(), _bitcodeBuffer.get(), &moduleRef)) {
 		throw std::runtime_error("Failed to parse LLVM bitcode");
 	}
 

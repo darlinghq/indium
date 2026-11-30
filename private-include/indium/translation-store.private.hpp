@@ -123,6 +123,16 @@ namespace Indium {
 		uint64_t _bytesSinceScan = 0;
 		bool _scanned = false;
 
+		// an flock on the key's lock file, held while the library is translated
+		struct FileLock {
+			int fd = -1;
+			FileLock() = default;
+			FileLock(FileLock&& other): fd(other.fd) { other.fd = -1; }
+			~FileLock();
+		};
+		FileLock lockFile(const Sha256Digest& key);
+		bool ensureVersionDirectory(bool again = false);  // with _mutex held
+
 		std::shared_ptr<const TranslationCache::Entry> load(const Sha256Digest& key);
 		void store(const Sha256Digest& key, const TranslationCache::Entry& entry, uint64_t translateNanos);
 		void evictIfNeeded();

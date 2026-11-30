@@ -6,10 +6,13 @@
 #include <translator-id.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -48,6 +51,53 @@ std::string formatBytes(uint64_t bytes) {
 	snprintf(buffer, sizeof(buffer), "%.1f KiB", bytes / 1024.0);
 	return buffer;
 }
+
+// The translations of this process that are under way, one lock per key
+class InFlightTable {
+public:
+	void enter(const Indium::Sha256Digest& key) {
+		Slot* slot;
+		{
+			std::scoped_lock lock(_mutex);
+			slot = &_slots[key];
+			++slot->users;
+		}
+		slot->mutex.lock();
+	}
+
+	void leave(const Indium::Sha256Digest& key) {
+		std::scoped_lock lock(_mutex);
+		auto found = _slots.find(key);
+		found->second.mutex.unlock();
+		if (--found->second.users == 0) {
+			_slots.erase(found);
+		}
+	}
+
+private:
+	struct Slot {
+		std::mutex mutex;
+		int users = 0;
+	};
+	std::mutex _mutex;
+	std::map<Indium::Sha256Digest, Slot> _slots;  // nodes do not move, so a waiter can hold its slot's mutex
+};
+
+InFlightTable& inFlightTable() {
+	static auto* table = new InFlightTable;
+	return *table;
+}
+
+class InFlight {
+public:
+	explicit InFlight(const Indium::Sha256Digest& key): _key(key) { inFlightTable().enter(key); }
+	~InFlight() { inFlightTable().leave(_key); }
+	InFlight(const InFlight&) = delete;
+	InFlight& operator=(const InFlight&) = delete;
+
+private:
+	Indium::Sha256Digest _key;
+};
 
 bool isOff(const char* value) {
 	return !value[0] || strcmp(value, "off") == 0;
@@ -129,6 +179,16 @@ Indium::TranslationStore::TranslationStore(const Options& options, TranslationCa
 	_versionDirectory = _directory + "/v" + std::to_string(TranslationRecord::layoutVersion) + "-" + hex(id.data(), 8);
 };
 
+bool Indium::TranslationStore::ensureVersionDirectory(bool again) {
+	if (!_versionDirectoryMade || again) {
+		if (!makeDirectories(_versionDirectory)) {
+			return false;
+		}
+		_versionDirectoryMade = true;
+	}
+	return true;
+};
+
 void Indium::TranslationStore::logOff(const std::string& reason) {
 	fprintf(stderr, "indium: translated libraries are not cached on disk: %s\n", reason.c_str());
 };
@@ -152,16 +212,23 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore:
 		return _memory.insert(memoryKey, loaded);
 	}
 
-	// Iridium shares one LLVM context between translations, which two threads translating at once corrupt
-	static std::mutex translationMutex;
+	// One translation of a library at a time, across threads and across processes, so that N requests for a
+	// library that nobody has translated cost one translation (minutes, for some libraries), not N: whoever
+	// comes second waits, then finds the first one's result.
+	InFlight inFlight(key);
+	FileLock fileLock = lockFile(key);
+	if (auto found = _memory.peek(memoryKey)) {
+		++_memoryHits;
+		return found;
+	}
+	if (auto loaded = load(key)) {
+		return _memory.insert(memoryKey, loaded);
+	}
+
 	auto start = std::chrono::steady_clock::now();
 	size_t translatedSize = 0;
 	auto fresh = std::make_shared<TranslationCache::Entry>();
-	void* translatedData = nullptr;
-	{
-		std::scoped_lock lock(translationMutex);
-		translatedData = Iridium::translate(data, length, translatedSize, fresh->outputInfo);
-	}
+	void* translatedData = Iridium::translate(data, length, translatedSize, fresh->outputInfo);
 
 	// translate() returns nullptr on failure, and a failed translation reports a zero output size, so
 	// there is no module to hand PrivateLibrary: it would call vkCreateShaderModule with a null pointer
@@ -178,6 +245,34 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore:
 
 	store(key, *fresh, nanos);
 	return _memory.insert(memoryKey, fresh);
+};
+
+Indium::TranslationStore::FileLock Indium::TranslationStore::lockFile(const Sha256Digest& key) {
+	FileLock lock;
+	if (_directory.empty()) {
+		return lock;
+	}
+	{
+		std::scoped_lock guard(_mutex);
+		if (!_writable || !ensureVersionDirectory()) {
+			return lock;
+		}
+	}
+	int fd = open((pathFor(key) + ".lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd >= 0) {
+		// released when the process dies, so a crashed translator cannot hold the others up
+		while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {
+		}
+		lock.fd = fd;
+	}
+	return lock;
+};
+
+Indium::TranslationStore::FileLock::~FileLock() {
+	if (fd >= 0) {
+		flock(fd, LOCK_UN);
+		close(fd);
+	}
 };
 
 std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore::load(const Sha256Digest& key) {
@@ -227,13 +322,10 @@ void Indium::TranslationStore::store(const Sha256Digest& key, const TranslationC
 	bool written = false;
 	// the directory is made on first use, and again if somebody removed it meanwhile
 	for (int attempt = 0; attempt < 2 && !written; ++attempt) {
-		if (!_versionDirectoryMade || attempt > 0) {
-			if (!makeDirectories(_versionDirectory)) {
-				_writable = false;
-				logOff("cannot create " + _versionDirectory);
-				return;
-			}
-			_versionDirectoryMade = true;
+		if (!ensureVersionDirectory(attempt > 0)) {
+			_writable = false;
+			logOff("cannot create " + _versionDirectory);
+			return;
 		}
 		written = writeFileAtomically(path, bytes.data(), bytes.size());
 	}
@@ -288,7 +380,7 @@ void Indium::TranslationStore::evictIfNeeded() {
 					if (fstatat(dirfd(version), name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(info.st_mode)) {
 						continue;
 					}
-					if (name.find(std::string(fileSuffix) + ".tmp.") != std::string::npos) {
+					if (name.find(std::string(fileSuffix) + ".tmp.") != std::string::npos || (name.size() > 5 && name.compare(name.size() - 5, 5, ".lock") == 0)) {
 						if (now - info.st_mtime > staleTemporaryAge) {
 							unlinkat(dirfd(version), name.c_str(), 0);
 						}

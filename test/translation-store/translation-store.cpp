@@ -538,6 +538,7 @@ void testThreads(const std::string& root) {
 		thread.join();
 	}
 	report(wrong == 0, "eight threads get the same modules");
+	report(shared.store.stats().translations == libraries.size(), "and each library was translated once, not once per thread");
 	report(recordFiles(dir).size() == libraries.size() && !hasTemporaryFiles(dir), "and leave one file per library and no temporary file");
 	Instance again(dir);
 	bool all = true;
@@ -549,8 +550,52 @@ void testThreads(const std::string& root) {
 	removeTree(dir);
 }
 
+// Without a disk store the threads still share the in-memory cache, and still translate a library once.
+void testThreadsWithoutDisk() {
+	Instance shared("");
+	std::vector<std::thread> threads;
+	for (int t = 0; t < 8; ++t) {
+		threads.emplace_back([&] { shared.translate(libraries[0]); });
+	}
+	for (auto& thread: threads) {
+		thread.join();
+	}
+	report(shared.store.stats().translations == 1, "eight threads asking for one library without a disk store translate it once");
+}
+
+// Translations that really run at the same time: every thread has a store of its own with nothing cached,
+// so each request goes to Iridium.
+void testParallelTranslation() {
+	std::vector<std::string> expected;
+	for (const auto& library: libraries) {
+		Instance reference("");
+		expected.push_back(fingerprint(*reference.translate(library)));
+	}
+	std::atomic<unsigned> wrong { 0 };
+	std::vector<std::thread> threads;
+	for (int t = 0; t < 8; ++t) {
+		threads.emplace_back([&, t] {
+			for (int round = 0; round < 6; ++round) {
+				for (size_t i = 0; i < libraries.size(); ++i) {
+					size_t index = (i + t) % libraries.size();
+					Instance own("");
+					auto entry = own.translate(libraries[index]);
+					if (!entry || fingerprint(*entry) != expected[index]) {
+						++wrong;
+					}
+				}
+			}
+		});
+	}
+	for (auto& thread: threads) {
+		thread.join();
+	}
+	report(wrong == 0, "eight threads translating at the same time get the right modules");
+}
+
 int runChild(const std::string& dir, uint64_t cap, size_t rounds) {
 	Sha256 all;
+	uint64_t translations = 0;
 	for (size_t round = 0; round < rounds; ++round) {
 		Instance instance(dir, "test-translator", cap);
 		for (size_t i = 0; i < libraries.size(); ++i) {
@@ -563,8 +608,9 @@ int runChild(const std::string& dir, uint64_t cap, size_t rounds) {
 				all.update(print.data(), print.size());
 			}
 		}
+		translations += instance.store.stats().translations;
 	}
-	std::printf("%s\n", hexOf(all.finish()).c_str());
+	std::printf("%s %llu\n", hexOf(all.finish()).c_str(), (unsigned long long)translations);
 	return 0;
 }
 
@@ -607,20 +653,25 @@ void testProcesses(const std::string& self, const std::string& root, const std::
 	}
 	bool allOk = children.size() == 6;
 	bool same = true;
+	uint64_t translations = 0;
 	for (size_t i = 0; i < children.size(); ++i) {
 		int status = 0;
 		waitpid(children[i], &status, 0);
 		allOk = allOk && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 		auto text = readAll(outputs[i]);
-		std::string print(text.begin(), text.end());
-		while (!print.empty() && print.back() == '\n') {
-			print.pop_back();
+		std::string line(text.begin(), text.end());
+		auto space = line.find(' ');
+		same = same && line.substr(0, space) == prints[0];
+		if (space != std::string::npos) {
+			translations += std::strtoull(line.c_str() + space + 1, nullptr, 10);
 		}
-		same = same && print == prints[0];
 		unlink(outputs[i].c_str());
 	}
 	report(allOk, std::string("six processes using one directory all finish (") + name + ")");
 	report(same, "and get the same modules as one process alone");
+	if (cap == TranslationStore::defaultMaxBytes) {
+		report(translations == libraries.size(), "and the library each of them needed first was translated once in all, not once per process");
+	}
 	report(!hasTemporaryFiles(dir), "and leave no temporary file");
 
 	// every file left is valid for its key: a store over the directory reads or drops each, never fails
@@ -675,6 +726,8 @@ int main(int argc, char** argv) {
 	testUnusableDirectory(root);
 	testEviction(root);
 	testThreads(root);
+	testThreadsWithoutDisk();
+	testParallelTranslation();
 	testProcesses(argv[0], root, paths, TranslationStore::defaultMaxBytes, "no cap in play");
 	testProcesses(argv[0], root, paths, 40000, "a small cap");
 
