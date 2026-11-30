@@ -7,6 +7,8 @@
 //    another translator or another library misses, and a library the store has not seen never hits;
 //  - a file that is truncated, flipped, empty, garbage, writable by others, another library's, or a link
 //    is dropped and the library translated again, and the file is valid afterwards;
+//  - the kill switches (INDIUM_PIPELINE_CACHE_DIR=off, INDIUM_TRANSLATION_CACHE_DIR=off, a cap of 0), the
+//    places the store lives, and a directory that cannot be used (one log line, translation still works);
 
 #include <indium/translation-store.private.hpp>
 #include <iridium/iridium.hpp>
@@ -317,6 +319,107 @@ void testCorruption(const std::string& root) {
 	}
 }
 
+void testSwitches(const std::string& root) {
+	auto dir = freshDirectory(root, "switch");
+	{
+		Instance off("");
+		size_t filesBefore = recordFiles(root).size();
+		auto a = off.translate(libraries[0]);
+		report(a != nullptr && !off.store.persistent() && off.store.stats().translations == 1 && recordFiles(root).size() == filesBefore, "without a directory the library is translated and nothing is written");
+		off.translate(libraries[0]);
+		report(off.store.stats().memoryHits == 1, "the memory cache still serves repeats");
+	}
+	{
+		Instance zero(dir, "t", 0);
+		report(!zero.store.persistent() && zero.translate(libraries[0]) != nullptr && recordFiles(dir).empty() && !exists(dir), "a cap of zero turns the disk store off");
+	}
+
+	const char* names[] = { "INDIUM_PIPELINE_CACHE_DIR", "INDIUM_TRANSLATION_CACHE_DIR", "INDIUM_TRANSLATION_CACHE_MAX_MB", "INDIUM_CACHE_STATS", "XDG_CACHE_HOME", "HOME" };
+	std::vector<std::pair<std::string, std::string>> saved;
+	for (auto name: names) {
+		saved.emplace_back(name, getenv(name) ? getenv(name) : "\x01");
+		unsetenv(name);
+	}
+	auto directoryFor = [&](std::initializer_list<std::pair<const char*, const char*>> env) {
+		for (auto name: names) {
+			unsetenv(name);
+		}
+		for (const auto& [name, value]: env) {
+			setenv(name, value, 1);
+		}
+		return TranslationStore::defaultOptions();
+	};
+
+	report(directoryFor({ { "INDIUM_PIPELINE_CACHE_DIR", "off" } }).directory.empty(), "INDIUM_PIPELINE_CACHE_DIR=off turns the store off");
+	report(directoryFor({ { "INDIUM_PIPELINE_CACHE_DIR", "" } }).directory.empty(), "so does an empty value");
+	report(directoryFor({ { "INDIUM_PIPELINE_CACHE_DIR", "off" }, { "INDIUM_TRANSLATION_CACHE_DIR", "/x/y" } }).directory.empty(), "and it wins over a directory for the store");
+	report(directoryFor({ { "INDIUM_TRANSLATION_CACHE_DIR", "off" }, { "HOME", "/h" } }).directory.empty(), "INDIUM_TRANSLATION_CACHE_DIR=off turns the store off alone");
+	report(directoryFor({ { "INDIUM_TRANSLATION_CACHE_DIR", "/x/y" } }).directory == "/x/y", "INDIUM_TRANSLATION_CACHE_DIR names the directory");
+	report(directoryFor({ { "INDIUM_PIPELINE_CACHE_DIR", "/p" } }).directory == "/p/translations", "the directory of the pipeline cache holds a translations directory");
+	report(directoryFor({ { "XDG_CACHE_HOME", "/xdg" }, { "HOME", "/h" } }).directory == "/xdg/org.darlinghq.indium/translations", "else XDG_CACHE_HOME");
+	report(directoryFor({ { "HOME", "/h" } }).directory == "/h/.cache/org.darlinghq.indium/translations", "else ~/.cache");
+	report(directoryFor({}).directory.empty(), "with no home there is no directory");
+	report(directoryFor({ { "HOME", "/h" } }).maxBytes == TranslationStore::defaultMaxBytes, "the default cap is 512 MiB");
+	report(directoryFor({ { "HOME", "/h" }, { "INDIUM_TRANSLATION_CACHE_MAX_MB", "7" } }).maxBytes == 7u << 20, "the cap can be set in MiB");
+	report(directoryFor({ { "HOME", "/h" }, { "INDIUM_TRANSLATION_CACHE_MAX_MB", "0" } }).maxBytes == 0, "a cap of 0 is kept");
+	std::string log = captureStderr([&] { report(directoryFor({ { "HOME", "/h" }, { "INDIUM_TRANSLATION_CACHE_MAX_MB", "lots" } }).maxBytes == TranslationStore::defaultMaxBytes, "a cap that is not a number is the default"); }, root + "/stderr");
+	report(countOccurrences(log, "INDIUM_TRANSLATION_CACHE_MAX_MB") == 1, "and is reported once");
+
+	for (const auto& [name, value]: saved) {
+		if (value == "\x01") {
+			unsetenv(name.c_str());
+		} else {
+			setenv(name.c_str(), value.c_str(), 1);
+		}
+	}
+}
+
+void testUnusableDirectory(const std::string& root) {
+	if (geteuid() == 0) {
+		std::printf("SKIP unusable directories (running as root)\n");
+		return;
+	}
+	auto base = freshDirectory(root, "unusable");
+	mkdir(base.c_str(), 0700);
+
+	// a parent that cannot be written to
+	auto readOnly = base + "/readonly";
+	mkdir(readOnly.c_str(), 0500);
+	std::string log = captureStderr([&] {
+		Instance store(readOnly + "/cache/translations");
+		report(!store.store.persistent(), "a directory that cannot be made turns the disk store off");
+		report(store.translate(libraries[0]) != nullptr && store.translate(libraries[1]) != nullptr, "and libraries are still translated");
+	}, root + "/stderr");
+	report(countOccurrences(log, "not cached on disk") == 1, "with one line in the log");
+
+	// a directory others can write to
+	auto open = base + "/open";
+	mkdir(open.c_str(), 0700);
+	chmod(open.c_str(), 0777);
+	log = captureStderr([&] {
+		Instance store(open);
+		report(!store.store.persistent() && store.translate(libraries[0]) != nullptr && recordFiles(open).empty(), "a directory others can write to is not used");
+	}, root + "/stderr");
+	report(countOccurrences(log, "not cached on disk") == 1, "with one line in the log");
+
+	// the directory turns read-only after the store was made: nothing more is written, files are still read
+	auto late = base + "/late";
+	Instance seed(late);
+	seed.translate(libraries[0]);
+	auto records = recordFiles(late);
+	std::string versionDirectory = records[0].substr(0, records[0].rfind('/'));
+	chmod(versionDirectory.c_str(), 0500);
+	log = captureStderr([&] {
+		Instance store(late);
+		report(store.translate(libraries[0]) != nullptr && store.store.stats().diskHits == 1, "files of a read-only directory are still read");
+		report(store.translate(libraries[1]) != nullptr && store.translate(libraries[2]) != nullptr, "and other libraries are translated");
+		report(store.store.stats().stored == 0, "without writing");
+	}, root + "/stderr");
+	report(countOccurrences(log, "not cached on disk") == 1, "with one line in the log, not one per library");
+	chmod(versionDirectory.c_str(), 0700);
+	removeTree(base);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -345,6 +448,8 @@ int main(int argc, char** argv) {
 	testKey(libraries[0]);
 	testHitAndMiss(root);
 	testCorruption(root);
+	testSwitches(root);
+	testUnusableDirectory(root);
 
 	removeTree(root);
 	Iridium::finit();
