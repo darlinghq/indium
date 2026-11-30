@@ -614,54 +614,37 @@ static uint32_t airInterfaceLocation(LLVMValueRef descriptor, uint32_t fallback)
 	return fallback;
 }
 
-// The type in `generated(<length><name><type>)`, the key Metal's compiler gives a varying that names no location:
-// the member's name and its type as the Itanium ABI mangles it (`generated(8texcoordDv2_f)` for `float2 texcoord`).
-// Empty for a key of another form.
-static std::string_view airGeneratedVaryingType(std::string_view key, std::string_view name) {
-	constexpr std::string_view prefix = "generated(";
-	if (key.size() <= prefix.size() || key.substr(0, prefix.size()) != prefix || key.back() != ')') {
-		return {};
-	}
-	auto body = key.substr(prefix.size(), key.size() - prefix.size() - 1);
-	auto length = std::to_string(name.size());
-	if (name.empty() || body.substr(0, length.size()) != length || body.substr(length.size(), name.size()) != name) {
-		return {};
-	}
-	return body.substr(length.size() + name.size());
-}
-
-// The name and type of a varying from its AIR descriptor, which is how Metal pairs a vertex output with a fragment
-// input that names no location. The type is the mangled one of the generated(...) key when the descriptor has it,
-// because that is the type itself, while air.arg_type_name is how the source spelled it (a typedef and what it names
-// are one type); without the key it is air.arg_type_name.
-// Returns false for a descriptor with an explicit [[user(...)]] or one that lacks them.
-static bool airVaryingNameAndType(LLVMValueRef descriptor, std::string& name, std::string& type, bool& explicitLocation) {
+// The name and type of a varying that Metal pairs by them, from its AIR descriptor: one whose key is
+// `generated(<length><name><type>)`, which is what Metal's compiler gives a member with no [[user(...)]], with the
+// member's name and its type as the Itanium ABI mangles it (`generated(8texcoordDv2_f)` for `float2 texcoord`). That
+// is the type itself, while air.arg_type_name is only how the source spelled it.
+// Returns false for every other descriptor: one with user(...), with a key of another form or without air.arg_name.
+static bool airGeneratedVarying(LLVMValueRef descriptor, std::string& name, std::string& type) {
 	std::vector<LLVMValueRef> operands(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
 	DynamicLLVM::LLVMGetMDNodeOperands(descriptor, operands.data());
-	bool haveName = false, haveType = false;
+	constexpr std::string_view prefix = "generated(";
 	std::string_view generated;
 	for (size_t i = 0; i < operands.size(); ++i) {
 		if (!operands[i] || !DynamicLLVM::LLVMIsAMDString(operands[i])) {
 			continue;
 		}
 		auto key = llvmMDStringToStringView(operands[i]);
-		if (key.substr(0, 10) == "generated(") {
-			generated = key;
+		if (key.substr(0, 5) == "user(") {
+			return false;
 		}
-		// user(locnN) names a location and user(name) a pairing name other than air.arg_name; either way the
-		// name-based pairing here would not match what Metal does, so the function keeps its locations
-		if (key.size() > 5 && key.substr(0, 5) == "user(") {
-			explicitLocation = true;
+		if (key.size() > prefix.size() && key.substr(0, prefix.size()) == prefix && key.back() == ')') {
+			generated = key.substr(prefix.size(), key.size() - prefix.size() - 1);
 		}
-		if ((key == "air.arg_name" || key == "air.arg_type_name") && i + 1 < operands.size() && DynamicLLVM::LLVMIsAMDString(operands[i + 1])) {
-			(key == "air.arg_name" ? name : type) = std::string(llvmMDStringToStringView(operands[i + 1]));
-			(key == "air.arg_name" ? haveName : haveType) = true;
+		if (key == "air.arg_name" && i + 1 < operands.size() && DynamicLLVM::LLVMIsAMDString(operands[i + 1])) {
+			name = std::string(llvmMDStringToStringView(operands[i + 1]));
 		}
 	}
-	if (auto mangled = airGeneratedVaryingType(generated, name); haveName && !mangled.empty()) {
-		type = std::string(mangled);
+	auto length = std::to_string(name.size());
+	if (name.empty() || generated.substr(0, length.size()) != length || generated.substr(length.size(), name.size()) != name) {
+		return false;
 	}
-	return haveName && haveType;
+	type = std::string(generated.substr(length.size() + name.size()));
+	return !type.empty();
 }
 
 static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& builder, LLVMValueRef llvmValue) {
@@ -3433,12 +3416,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	};
 
 	// the varyings of this function, for pairing it with the other stage (see FunctionInfo::stageInterface)
-	bool stageInterfaceExplicit = false;
+	bool stageInterfacePositional = false;
 	auto recordVarying = [&](LLVMValueRef descriptor, uint32_t location) {
 		std::string name, type;
-		bool explicitLocation = false;
-		if (!airVaryingNameAndType(descriptor, name, type, explicitLocation) || explicitLocation) {
-			stageInterfaceExplicit = true;
+		if (!airGeneratedVarying(descriptor, name, type)) {
+			stageInterfacePositional = true;
 			return;
 		}
 		funcInfo.stageInterface.push_back({ name, type, location });
@@ -3917,9 +3899,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		}
 	}
 
-	// A varying that names its location or that the descriptor does not name cannot be paired by name; relocating only
-	// the others could put two of them at one location, so a function with such a varying keeps all of its locations.
-	if (stageInterfaceExplicit) {
+	// Varyings are paired by name and type only when every one of the function has the generated key that says both.
+	// With any other (a user(...) attribute, a key of another form, an output such as the point size) the function
+	// keeps the locations it has: relocating only some could put two at one location, and what is not known to be
+	// paired by name stays paired by position, as it was before there was any pairing.
+	if (stageInterfacePositional) {
 		funcInfo.stageInterface.clear();
 	}
 

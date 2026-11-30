@@ -4,12 +4,13 @@
 // type (Metal does the same), so the translator records those varyings in FunctionInfo::stageInterface:
 //  - the outputs of a vertex function and the stage-in of a fragment function, in declaration order with the
 //    Location each has, and nothing else: not the position, not a fragment function's color outputs;
-//  - as the type, the mangled one of a `generated(<length><name><type>)` key, which is the form of the key in
-//    libraries Metal's compiler made (the gopro_* cases are the descriptors of GoPro Player's vertexPassthrough and
-//    postRenderFromCube), so that two spellings of one type are one type; air.arg_type_name for a key of another form;
-//  - nothing at all for a function that has a varying with [[user(locnN)]] or [[user(name)]], or one whose
-//    descriptor lacks air.arg_name or air.arg_type_name, because relocating only some of its varyings could put two
-//    of them at one Location.
+//  - with the name and the mangled type of the `generated(<length><name><type>)` key Metal's compiler gives such a
+//    varying (the gopro_* cases are the descriptors of GoPro Player's vertexPassthrough and postRenderFromCube), so
+//    that two spellings of one type are one type;
+//  - nothing at all for a function with any other varying: [[user(locnN)]] or [[user(name)]], no key, a key of
+//    another form, no air.arg_name, a point size output. Such a function keeps its locations and is paired by
+//    position, because relocating only some of its varyings could put two of them at one Location, and because
+//    air.arg_type_name alone is a spelling, not a type.
 // The AIR is written by hand in the form Metal's compiler emits, with only the descriptors a case is about.
 
 #include "../../src/iridium/air.cpp"
@@ -34,21 +35,26 @@ struct Case {
 	std::vector<Field> expected;
 };
 
-// a varying descriptor: `attribute` is its extra key (or empty), after the other keys if `attributeLast`, `named`
-// whether it has air.arg_name (the translator itself needs air.arg_type_name, which is `typeName`)
-std::string varying(bool vertex, const std::string& attribute, const std::string& varyingName, bool named = true, bool attributeLast = false, const std::string& typeName = "float4") {
+// a varying descriptor: `key` is its extra key (or empty), after the other keys if `keyLast`, `named` whether it has
+// air.arg_name (the translator itself needs air.arg_type_name, which is `typeName`)
+std::string varying(bool vertex, const std::string& key, const std::string& varyingName, bool named = true, bool keyLast = false, const std::string& typeName = "float4") {
 	std::string result = vertex ? R"(!"air.vertex_output")" : R"(i32 0, !"air.fragment_input")";
-	if (!attribute.empty() && !attributeLast) {
-		result += ", !\"" + attribute + "\"";
+	if (!key.empty() && !keyLast) {
+		result += ", !\"" + key + "\"";
 	}
 	result += ", !\"air.arg_type_name\", !\"" + typeName + "\"";
 	if (named) {
 		result += ", !\"air.arg_name\", !\"" + varyingName + "\"";
 	}
-	if (!attribute.empty() && attributeLast) {
-		result += ", !\"" + attribute + "\"";
+	if (!key.empty() && keyLast) {
+		result += ", !\"" + key + "\"";
 	}
 	return result;
+}
+
+// the varying `float4 name` with the key Metal's compiler generates for it
+std::string generated(bool vertex, const std::string& name) {
+	return varying(vertex, "generated(" + std::to_string(name.size()) + name + "Dv4_f)", name);
 }
 
 // the AIR of every case, as one module
@@ -159,22 +165,27 @@ int main() {
 
 	const std::vector<Field> none;
 	const std::vector<Case> cases {
-		{ "vertex_paired", true, { varying(true, "generated(texcoord)", "texcoord"), varying(true, "", "tint") }, { { "texcoord", "float4", 0 }, { "tint", "float4", 1 } } },
-		{ "vertex_locn", true, { varying(true, "", "texcoord"), varying(true, "user(locn3)", "tint") }, none },
-		{ "vertex_user_name", true, { varying(true, "", "texcoord"), varying(true, "user(tint)", "tint") }, none },
-		{ "vertex_user_last", true, { varying(true, "", "texcoord"), varying(true, "user(locn3)", "tint", true, true) }, none },
-		{ "vertex_unnamed", true, { varying(true, "", "texcoord"), varying(true, "", "tint", false) }, none },
-		{ "fragment_paired", false, { varying(false, "generated(position)", "position"), varying(false, "", "texcoord") }, { { "position", "float4", 0 }, { "texcoord", "float4", 1 } } },
-		{ "fragment_locn", false, { varying(false, "", "texcoord"), varying(false, "user(locn1)", "tint") }, none },
-		{ "fragment_user_name", false, { varying(false, "", "texcoord"), varying(false, "user(tint)", "tint") }, none },
-		{ "fragment_user_last", false, { varying(false, "", "texcoord"), varying(false, "user(locn1)", "tint", true, true) }, none },
-		{ "fragment_unnamed", false, { varying(false, "", "texcoord"), varying(false, "", "tint", false) }, none },
+		{ "vertex_paired", true, { generated(true, "texcoord"), generated(true, "tint") }, { { "texcoord", "Dv4_f", 0 }, { "tint", "Dv4_f", 1 } } },
+		{ "vertex_locn", true, { generated(true, "texcoord"), varying(true, "user(locn3)", "tint") }, none },
+		{ "vertex_user_name", true, { generated(true, "texcoord"), varying(true, "user(tint)", "tint") }, none },
+		{ "vertex_user_last", true, { generated(true, "texcoord"), varying(true, "user(locn3)", "tint", true, true) }, none },
+		{ "vertex_unnamed", true, { generated(true, "texcoord"), varying(true, "generated(4tintDv4_f)", "tint", false) }, none },
+		{ "vertex_no_key", true, { generated(true, "texcoord"), varying(true, "", "tint") }, none },
+		{ "vertex_point_size", true, { generated(true, "texcoord"), R"(!"air.point_size", !"air.arg_type_name", !"float", !"air.arg_name", !"size")" }, none },
+		{ "fragment_paired", false, { generated(false, "position"), generated(false, "texcoord") }, { { "position", "Dv4_f", 0 }, { "texcoord", "Dv4_f", 1 } } },
+		{ "fragment_locn", false, { generated(false, "texcoord"), varying(false, "user(locn1)", "tint") }, none },
+		{ "fragment_user_name", false, { generated(false, "texcoord"), varying(false, "user(tint)", "tint") }, none },
+		{ "fragment_user_last", false, { generated(false, "texcoord"), varying(false, "user(locn1)", "tint", true, true) }, none },
+		{ "fragment_unnamed", false, { generated(false, "texcoord"), varying(false, "generated(4tintDv4_f)", "tint", false) }, none },
+		{ "fragment_no_key", false, { generated(false, "texcoord"), varying(false, "", "tint") }, none },
 		{ "gopro_vertex", true, { varying(true, "generated(8texcoordDv2_f)", "texcoord", true, false, "float2") }, { { "texcoord", "Dv2_f", 0 } } },
 		{ "gopro_fragment", false, { varying(false, "generated(8positionDv2_f)", "position", true, false, "float2"), varying(false, "generated(8texcoordDv2_f)", "texcoord", true, false, "float2") }, { { "position", "Dv2_f", 0 }, { "texcoord", "Dv2_f", 1 } } },
 		// the type is the mangled one however the source spelled it, and a different type stays different
 		{ "vertex_spelled", true, { varying(true, "generated(2uvDv2_f)", "uv", true, false, "vector_float2"), varying(true, "generated(2uvDv3_f)", "uv", true, false, "float3") }, { { "uv", "Dv2_f", 0 }, { "uv", "Dv3_f", 1 } } },
-		// a key that is not <length><name><type> says nothing about the type
-		{ "vertex_other_key", true, { varying(true, "generated(3uvDv2_f)", "uv", true, false, "float2"), varying(true, "generated(4tint)", "tint") }, { { "uv", "float2", 0 }, { "tint", "float4", 1 } } },
+		// a key that is not <length><name><type> is not one the pairing can go by
+		{ "vertex_wrong_length", true, { generated(true, "texcoord"), varying(true, "generated(3uvDv2_f)", "uv", true, false, "float2") }, none },
+		{ "vertex_no_type", true, { generated(true, "texcoord"), varying(true, "generated(4tint)", "tint") }, none },
+		{ "vertex_placeholder", true, { generated(true, "texcoord"), varying(true, "generated(__air_placeholder__)", "tint") }, none },
 	};
 
 	auto ir = moduleOf(cases);

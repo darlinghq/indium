@@ -144,13 +144,15 @@ namespace Iridium {
 
 		/**
 		 * The varyings that link a vertex function to a fragment function: for a vertex function its outputs, for
-		 * a fragment function its inputs. A varying with no explicit [[user(locnN)]] is linked by its name and type
-		 * (Metal matches them that way), so the fragment function's locations have to be taken from the vertex
-		 * function that it is paired with. Empty when any varying of the function names its location, which is
-		 * what links those.
+		 * a fragment function its inputs. Metal links a varying with no [[user(...)]] attribute by its name and type,
+		 * so the fragment function's locations have to be taken from the vertex function that it is paired with.
 		 *
-		 * `type` only tells whether two varyings have the same type: it is the mangled type of the varying's
-		 * `generated(...)` key (`Dv2_f` for float2) when it has one, and otherwise the name the source gave the type.
+		 * Empty unless every varying of the function has the key Metal's compiler generates for such a member,
+		 * `generated(<length><name><type>)`: a function with any other varying ([[user(locnN)]], [[user(name)]], a
+		 * key of another form, a point size output) keeps its locations and is paired by position.
+		 *
+		 * `name` is the member's name and `type` the mangled type of that key (`Dv2_f` for float2), which only
+		 * tells whether two varyings have the same type.
 		 */
 		struct StageInterfaceField {
 			std::string name;

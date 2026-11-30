@@ -1,13 +1,17 @@
 // Copyright (C) 2026 Darling Developers
 //
 // A fragment function input that names no location is paired with the vertex function's output of the same name
-// and type, wherever either is declared (Metal does the same). Here the vertex function writes `texcoord` only, and
-// the fragment function takes `position` and `texcoord` in that order, so by declaration order `texcoord` would be
-// location 1 and nothing writes it. Pipeline creation has to give it the location the vertex function wrote it at, and
-// the fragment function returns what it reads: the pixel must hold the texcoord. The AIR is written by hand in the
-// form Metal's compiler emits, with no [[user(locnN)]] on the varyings: their key is `generated(<length><name><type>)`
-// with the mangled type (`generated(8texcoordDv2_f)` in GoPro Player's vertexPassthrough), and that type is what is
-// compared. The two functions spell the type differently in air.arg_type_name here, which must not keep them apart.
+// and type, wherever either is declared (Metal does the same). In the first library the vertex function writes
+// `texcoord` only, and the fragment function takes `position` and `texcoord` in that order, so by declaration order
+// `texcoord` would be location 1 and nothing writes it. Pipeline creation has to give it the location the vertex
+// function wrote it at, and the fragment function returns what it reads: the pixel must hold the texcoord. The AIR is
+// written by hand in the form Metal's compiler emits, with no [[user(locnN)]] on the varyings: their key is
+// `generated(<length><name><type>)` with the mangled type (`generated(8texcoordDv2_f)` in GoPro Player's
+// vertexPassthrough), and that type is what is compared. The two functions spell the type differently in
+// air.arg_type_name, which must not keep them apart.
+//
+// In the second library the varyings have no such key. Those are paired by position as they always were, whatever
+// their names and type names are: the one input reads the one output.
 // Prints SKIP and exits 0 without a Vulkan device.
 
 #include <indium/indium.hpp>
@@ -25,7 +29,7 @@
 
 namespace {
 
-const char* const ir = R"AIR(
+const char* const vertexFunction = R"AIR(
 target triple = "air64-apple-macosx10.15.0"
 
 %VertexOut = type { <4 x float>, <4 x float> }
@@ -43,27 +47,42 @@ define %VertexOut @vertex_main(i32 %vid) {
   ret %VertexOut %r1
 }
 
-define %FragmentOut @fragment_main(<4 x float> %position, <4 x float> %texcoord) {
-  %r = insertvalue %FragmentOut undef, <4 x float> %texcoord, 0
-  ret %FragmentOut %r
-}
-
 !air.vertex = !{!0}
 !air.fragment = !{!5}
 
 !0 = !{ptr @vertex_main, !1, !4}
 !1 = !{!2, !3}
 !2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
-!3 = !{!"air.vertex_output", !"generated(8texcoordDv4_f)", !"air.arg_type_name", !"vector_float4", !"air.arg_name", !"texcoord"}
 !4 = !{!10}
 !10 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}
-
 !5 = !{ptr @fragment_main, !6, !8}
 !6 = !{!7}
 !7 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+)AIR";
+
+// paired by name and type: the fragment function's second input is the vertex function's only output
+const char* const byName = R"AIR(
+define %FragmentOut @fragment_main(<4 x float> %position, <4 x float> %texcoord) {
+  %r = insertvalue %FragmentOut undef, <4 x float> %texcoord, 0
+  ret %FragmentOut %r
+}
+
+!3 = !{!"air.vertex_output", !"generated(8texcoordDv4_f)", !"air.arg_type_name", !"vector_float4", !"air.arg_name", !"texcoord"}
 !8 = !{!9, !11}
 !9 = !{i32 0, !"air.fragment_input", !"generated(8positionDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
 !11 = !{i32 1, !"air.fragment_input", !"generated(8texcoordDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"texcoord"}
+)AIR";
+
+// paired by position: no generated key, and a type name that differs
+const char* const byPosition = R"AIR(
+define %FragmentOut @fragment_main(<4 x float> %uv) {
+  %r = insertvalue %FragmentOut undef, <4 x float> %uv, 0
+  ret %FragmentOut %r
+}
+
+!3 = !{!"air.vertex_output", !"air.arg_type_name", !"vector_float4", !"air.arg_name", !"uv"}
+!8 = !{!9}
+!9 = !{i32 0, !"air.fragment_input", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"uv"}
 )AIR";
 
 void append(std::vector<uint8_t>& out, const void* data, size_t size) {
@@ -133,22 +152,6 @@ int main() {
 			return 0;
 		}
 
-		LLVMContextRef context = LLVMContextCreate();
-		LLVMMemoryBufferRef source = LLVMCreateMemoryBufferWithMemoryRangeCopy(ir, std::strlen(ir), "stage-pairing");
-		LLVMModuleRef module = nullptr;
-		char* error = nullptr;
-		if (LLVMParseIRInContext(context, source, &module, &error)) {
-			std::printf("FAIL cannot parse the AIR: %s\n", error);
-			return 1;
-		}
-		LLVMMemoryBufferRef bitcodeBuffer = LLVMWriteBitcodeToMemoryBuffer(module);
-		auto bitcodeStart = reinterpret_cast<const uint8_t*>(LLVMGetBufferStart(bitcodeBuffer));
-		std::vector<uint8_t> bitcode(bitcodeStart, bitcodeStart + LLVMGetBufferSize(bitcodeBuffer));
-		LLVMDisposeMemoryBuffer(bitcodeBuffer);
-		LLVMDisposeModule(module);
-		LLVMContextDispose(context);
-		auto bytes = makeLibrary(bitcode, { { "vertex_main", 0 }, { "fragment_main", 1 } });
-
 		auto device = Indium::createSystemDefaultDevice();
 		bool keepPollingDevice = true;
 		std::thread devicePollingThread([&]() {
@@ -158,11 +161,32 @@ int main() {
 		});
 		auto queue = device->newCommandQueue();
 
-		auto library = device->newLibrary(bytes.data(), bytes.size());
-		if (!library) {
-			std::printf("FAIL the library does not load\n");
-			failures = 1;
-		} else {
+		// draws a triangle over the target with the vertex function and this fragment function, and checks the pixel
+		auto draws = [&](const char* fragmentFunction, const char* what) {
+			auto ir = std::string(vertexFunction) + fragmentFunction;
+			LLVMContextRef context = LLVMContextCreate();
+			LLVMMemoryBufferRef source = LLVMCreateMemoryBufferWithMemoryRangeCopy(ir.data(), ir.size(), "stage-pairing");
+			LLVMModuleRef module = nullptr;
+			char* error = nullptr;
+			if (LLVMParseIRInContext(context, source, &module, &error)) {
+				std::printf("FAIL cannot parse the AIR: %s\n", error);
+				++failures;
+				return;
+			}
+			LLVMMemoryBufferRef bitcodeBuffer = LLVMWriteBitcodeToMemoryBuffer(module);
+			auto bitcodeStart = reinterpret_cast<const uint8_t*>(LLVMGetBufferStart(bitcodeBuffer));
+			std::vector<uint8_t> bitcode(bitcodeStart, bitcodeStart + LLVMGetBufferSize(bitcodeBuffer));
+			LLVMDisposeMemoryBuffer(bitcodeBuffer);
+			LLVMDisposeModule(module);
+			LLVMContextDispose(context);
+			auto bytes = makeLibrary(bitcode, { { "vertex_main", 0 }, { "fragment_main", 1 } });
+
+			auto library = device->newLibrary(bytes.data(), bytes.size());
+			if (!library) {
+				std::printf("FAIL the library does not load\n");
+				++failures;
+				return;
+			}
 			Indium::RenderPipelineDescriptor descriptor {};
 			descriptor.vertexFunction = library->newFunction("vertex_main");
 			descriptor.fragmentFunction = library->newFunction("fragment_main");
@@ -196,9 +220,11 @@ int main() {
 			for (int i = 0; i < 4; ++i) {
 				ok = ok && std::abs(int(pixel[i]) - expected[i]) <= 1;
 			}
-			std::printf("%s the fragment function reads the texcoord the vertex function wrote: %d %d %d %d\n", ok ? "PASS" : "FAIL", pixel[0], pixel[1], pixel[2], pixel[3]);
+			std::printf("%s %s: %d %d %d %d\n", ok ? "PASS" : "FAIL", what, pixel[0], pixel[1], pixel[2], pixel[3]);
 			failures += !ok;
-		}
+		};
+		draws(byName, "the fragment function reads the texcoord the vertex function wrote, which it declares second");
+		draws(byPosition, "without generated keys the one input reads the one output, whatever the type is called");
 
 		keepPollingDevice = false;
 		device->wakeupEventLoop();
