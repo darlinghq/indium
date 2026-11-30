@@ -3889,6 +3889,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		}
 	}
 
+	// A varying that names its location or that the descriptor does not name cannot be paired by name; relocating only
+	// the others could put two of them at one location, so a function with such a varying keeps all of its locations.
+	if (stageInterfaceExplicit) {
+		funcInfo.stageInterface.clear();
+	}
+
 	// now look for textures and assign bindings for them
 	for (size_t i = 0; i < parameterOperands.size(); ++i) {
 		auto& parameterOperand = parameterOperands[i];
