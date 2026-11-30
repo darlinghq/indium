@@ -614,6 +614,28 @@ static uint32_t airInterfaceLocation(LLVMValueRef descriptor, uint32_t fallback)
 	return fallback;
 }
 
+// The name and type of a varying from its AIR descriptor, which is how Metal pairs a vertex output with a fragment
+// input that names no location. Returns false for a descriptor with an explicit [[user(locnN)]] or one that lacks them.
+static bool airVaryingNameAndType(LLVMValueRef descriptor, std::string& name, std::string& type, bool& explicitLocation) {
+	std::vector<LLVMValueRef> operands(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
+	DynamicLLVM::LLVMGetMDNodeOperands(descriptor, operands.data());
+	bool haveName = false, haveType = false;
+	for (size_t i = 0; i + 1 < operands.size(); ++i) {
+		if (!operands[i] || !DynamicLLVM::LLVMIsAMDString(operands[i])) {
+			continue;
+		}
+		auto key = llvmMDStringToStringView(operands[i]);
+		if (key.size() > 9 && key.substr(0, 9) == "user(locn") {
+			explicitLocation = true;
+		}
+		if ((key == "air.arg_name" || key == "air.arg_type_name") && DynamicLLVM::LLVMIsAMDString(operands[i + 1])) {
+			(key == "air.arg_name" ? name : type) = std::string(llvmMDStringToStringView(operands[i + 1]));
+			(key == "air.arg_name" ? haveName : haveType) = true;
+		}
+	}
+	return haveName && haveType;
+}
+
 static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& builder, LLVMValueRef llvmValue) {
 	using namespace Iridium::SPIRV;
 
@@ -3382,6 +3404,18 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		});
 	};
 
+	// the varyings of this function, for pairing it with the other stage (see FunctionInfo::stageInterface)
+	bool stageInterfaceExplicit = false;
+	auto recordVarying = [&](LLVMValueRef descriptor, uint32_t location) {
+		std::string name, type;
+		bool explicitLocation = false;
+		if (!airVaryingNameAndType(descriptor, name, type, explicitLocation) || explicitLocation) {
+			stageInterfaceExplicit = true;
+			return;
+		}
+		funcInfo.stageInterface.push_back({ name, type, location });
+	};
+
 	if (DynamicLLVM::LLVMGetTypeKind(funcRetType) == LLVMStructTypeKind) {
 		// analyze return value and mark special values (like the position)
 		uint32_t location = 0;
@@ -3399,6 +3433,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
 				auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
 				builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(returnValueOperand, location) } });
+				if (funcInfo.type == FunctionType::Vertex) {
+					recordVarying(returnValueOperand, airInterfaceLocation(returnValueOperand, location));
+				}
 				++location;
 				_outputValueIDs.push_back(var);
 				builder.referenceGlobalVariable(var);
@@ -3416,6 +3453,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
 			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { returnValueOperands.empty() ? 0 : airInterfaceLocation(returnValueOperands[0], 0) } });
+			if (!returnValueOperands.empty() && funcInfo.type == FunctionType::Vertex) {
+				recordVarying(returnValueOperands[0], airInterfaceLocation(returnValueOperands[0], 0));
+			}
 			_outputValueIDs.push_back(var);
 			builder.referenceGlobalVariable(var);
 		}
@@ -3684,6 +3724,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto load = builder.encodeLoad(type, var);
 
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(parameterOperand, paramLocation) } });
+			recordVarying(parameterOperand, airInterfaceLocation(parameterOperand, paramLocation));
 			++paramLocation;
 
 			builder.referenceGlobalVariable(var);

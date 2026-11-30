@@ -142,6 +142,20 @@ namespace Iridium {
 		std::vector<EmbeddedSampler> embeddedSamplers;
 		std::vector<ArgumentInfo> arguments;
 
+		/**
+		 * The varyings that link a vertex function to a fragment function: for a vertex function its outputs, for
+		 * a fragment function its inputs. A varying with no explicit [[user(locnN)]] is linked by its name and type
+		 * (Metal matches them that way), so the fragment function's locations have to be taken from the vertex
+		 * function that it is paired with. Empty when any varying of the function names its location, which is
+		 * what links those.
+		 */
+		struct StageInterfaceField {
+			std::string name;
+			std::string type;
+			uint32_t location = 0;
+		};
+		std::vector<StageInterfaceField> stageInterface;
+
 		/** For a kernel: the most threads a threadgroup may have, as the module declares it, or 0 when it declares none. */
 		size_t maxTotalThreadsPerThreadgroup = 0;
 

@@ -127,6 +127,19 @@ namespace {
 
 			functionInfo.stageInRegionSpecializationIDs = info.stageInRegionSpecializationIDs;
 
+			{
+				std::unordered_set<std::string> interfaceNames;
+				bool distinct = true;
+				for (const auto& field: info.stageInterface) {
+					distinct = distinct && interfaceNames.insert(field.name).second;
+				}
+				if (distinct) {
+					for (const auto& field: info.stageInterface) {
+						functionInfo.stageInterface.push_back(Indium::StageInterfaceField { field.name, field.type, field.location });
+					}
+				}
+			}
+
 			for (const auto& constant: info.functionConstants) {
 				Indium::FunctionConstantInfo converted;
 				converted.name = constant.name;
