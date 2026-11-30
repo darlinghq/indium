@@ -45,7 +45,7 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 			return;
 		}
 		auto type = attachment.texture->textureType();
-		bool hasSlices = type == TextureType::eCube || type == TextureType::eCubeArray || type == TextureType::e2DArray;
+		bool hasSlices = type == TextureType::eCube || type == TextureType::eCubeArray || type == TextureType::e2DArray || type == TextureType::e2DMultisampleArray;
 		size_t slices = hasSlices ? std::dynamic_pointer_cast<PrivateTexture>(attachment.texture)->vulkanArrayLength() : 1;
 		bool layered = hasSlices && _descriptor.renderTargetArrayLength > 1;
 		size_t layers = layered ? std::min(_descriptor.renderTargetArrayLength, slices - std::min(attachment.slice, slices - 1)) : 1;

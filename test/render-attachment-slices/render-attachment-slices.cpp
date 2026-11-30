@@ -9,6 +9,7 @@
 // exits 0 without a Vulkan device.
 
 #include <indium/indium.hpp>
+#include <indium/dynamic-vk.hpp>
 
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,26 @@ void report(bool ok, const char* what) {
 }
 
 constexpr size_t side = 8;
+
+// what the views and framebuffers made while a pass is begun look like
+struct ViewSeen {
+	VkImageViewType type;
+	uint32_t base, count;
+};
+std::vector<ViewSeen> viewsSeen;
+std::vector<uint32_t> framebufferLayers;
+PFN_vkCreateImageView originalCreateImageView;
+PFN_vkCreateFramebuffer originalCreateFramebuffer;
+
+VkResult VKAPI_CALL recordImageView(VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* allocator, VkImageView* view) {
+	viewsSeen.push_back({ info->viewType, info->subresourceRange.baseArrayLayer, info->subresourceRange.layerCount });
+	return originalCreateImageView(device, info, allocator, view);
+}
+
+VkResult VKAPI_CALL recordFramebuffer(VkDevice device, const VkFramebufferCreateInfo* info, const VkAllocationCallbacks* allocator, VkFramebuffer* framebuffer) {
+	framebufferLayers.push_back(info->layers);
+	return originalCreateFramebuffer(device, info, allocator, framebuffer);
+}
 
 // the red byte that clearing to `index` writes: each subresource gets its own value, 32, 64, ...
 uint8_t redFor(size_t index) {
@@ -45,6 +66,13 @@ int main() {
 		}
 
 		auto device = Indium::createSystemDefaultDevice();
+		if (!Indium::DynamicVK::vkCreateImageView.resolve() || !Indium::DynamicVK::vkCreateFramebuffer.resolve()) {
+			return 3;
+		}
+		originalCreateImageView = reinterpret_cast<PFN_vkCreateImageView>(Indium::DynamicVK::vkCreateImageView.pointer);
+		Indium::DynamicVK::vkCreateImageView.pointer = reinterpret_cast<void*>(recordImageView);
+		originalCreateFramebuffer = reinterpret_cast<PFN_vkCreateFramebuffer>(Indium::DynamicVK::vkCreateFramebuffer.pointer);
+		Indium::DynamicVK::vkCreateFramebuffer.pointer = reinterpret_cast<void*>(recordFramebuffer);
 		bool keepPollingDevice = true;
 		std::thread devicePollingThread([&]() {
 			while (keepPollingDevice) {
@@ -184,6 +212,45 @@ int main() {
 			}
 			report(ok, "rendering all 6 faces of level 1 of a mipmapped cube changes every face of that level only");
 		}
+
+		// a multisample array has no texels to read back from the host, so look at what the pass was given: a framebuffer of
+		// 2 layers over a view of layers 1 and 2
+		{
+			auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, side, side, false);
+			descriptor.textureType = Indium::TextureType::e2DMultisampleArray;
+			descriptor.sampleCount = 4;
+			descriptor.arrayLength = 4;
+			descriptor.resourceOptions = Indium::ResourceOptions::StorageModePrivate;
+			descriptor.usage = Indium::TextureUsage::RenderTarget;
+			auto multisample = device->newTexture(descriptor);
+			if (!multisample) {
+				std::printf("SKIP no multisample array textures\n");
+			} else {
+				Indium::RenderPassDescriptor pass {};
+				pass.renderTargetArrayLength = 2;
+				pass.colorAttachments.resize(1);
+				pass.colorAttachments[0].texture = multisample;
+				pass.colorAttachments[0].slice = 1;
+				pass.colorAttachments[0].loadAction = Indium::LoadAction::Clear;
+				pass.colorAttachments[0].storeAction = Indium::StoreAction::Store;
+				viewsSeen.clear();
+				framebufferLayers.clear();
+				auto commandBuffer = queue->commandBuffer();
+				auto encoder = commandBuffer->renderCommandEncoder(pass);
+				encoder->endEncoding();
+				commandBuffer->commit();
+				commandBuffer->waitUntilCompleted();
+				bool view = false;
+				for (const auto& seen: viewsSeen) {
+					view = view || (seen.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY && seen.base == 1 && seen.count == 2);
+				}
+				report(view && framebufferLayers.size() == 1 && framebufferLayers[0] == 2,
+					"rendering 2 layers from slice 1 of a multisample array attaches an array view of those layers");
+			}
+		}
+
+		Indium::DynamicVK::vkCreateImageView.pointer = reinterpret_cast<void*>(originalCreateImageView);
+		Indium::DynamicVK::vkCreateFramebuffer.pointer = reinterpret_cast<void*>(originalCreateFramebuffer);
 
 		keepPollingDevice = false;
 		device->wakeupEventLoop();
