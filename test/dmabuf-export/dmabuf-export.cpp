@@ -161,6 +161,7 @@ const char* formatName(VkFormat format) {
 		case VK_FORMAT_B8G8R8A8_UNORM: return "B8G8R8A8";
 		case VK_FORMAT_R8G8B8A8_UNORM: return "R8G8B8A8";
 		case VK_FORMAT_R16G16B16A16_SFLOAT: return "R16G16B16A16F";
+		case VK_FORMAT_R8G8B8A8_SRGB: return "R8G8B8A8_sRGB";
 		default: return "?";
 	}
 }
@@ -221,12 +222,12 @@ int main() {
 			std::printf("INFO reason: %s\n", why.c_str());
 		}
 
-		const VkFormat formats[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT };
-		const uint32_t expectedFourcc[] = { 0x34325241 /* AR24 */, 0x34324241 /* AB24 */, 0x48344241 /* AB4H */ };
-		const uint32_t bytesPerPixel[] = { 4, 4, 8 };
+		const VkFormat formats[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8G8B8A8_SRGB };
+		const uint32_t expectedFourcc[] = { 0x34325241 /* AR24 */, 0x34324241 /* AB24 */, 0x48344241 /* AB4H */, 0x34324241 };
+		const uint32_t bytesPerPixel[] = { 4, 4, 8, 4 };
 		const uint32_t sizes[][2] = { { 1, 1 }, { 61, 23 }, { 1280, 720 } };
 
-		for (size_t f = 0; f < 3; ++f) {
+		for (size_t f = 0; f < 4; ++f) {
 			for (const auto& size: sizes) {
 				char name[128];
 				std::snprintf(name, sizeof(name), "%s %ux%u", formatName(formats[f]), size[0], size[1]);
