@@ -288,12 +288,6 @@ void Indium::PrivateCommandBuffer::commit() {
 						privateTexture->precommit(shared_from_this());
 					}
 				}
-			} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
-				for (const auto& texture: computeEncoder->usedTextures()) {
-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
-						privateTexture->precommit(shared_from_this());
-					}
-				}
 			}
 
 			// TODO: same for other encoders
