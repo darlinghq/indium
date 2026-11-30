@@ -620,7 +620,7 @@ static bool airVaryingNameAndType(LLVMValueRef descriptor, std::string& name, st
 	std::vector<LLVMValueRef> operands(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
 	DynamicLLVM::LLVMGetMDNodeOperands(descriptor, operands.data());
 	bool haveName = false, haveType = false;
-	for (size_t i = 0; i + 1 < operands.size(); ++i) {
+	for (size_t i = 0; i < operands.size(); ++i) {
 		if (!operands[i] || !DynamicLLVM::LLVMIsAMDString(operands[i])) {
 			continue;
 		}
@@ -630,7 +630,7 @@ static bool airVaryingNameAndType(LLVMValueRef descriptor, std::string& name, st
 		if (key.size() > 5 && key.substr(0, 5) == "user(") {
 			explicitLocation = true;
 		}
-		if ((key == "air.arg_name" || key == "air.arg_type_name") && DynamicLLVM::LLVMIsAMDString(operands[i + 1])) {
+		if ((key == "air.arg_name" || key == "air.arg_type_name") && i + 1 < operands.size() && DynamicLLVM::LLVMIsAMDString(operands[i + 1])) {
 			(key == "air.arg_name" ? name : type) = std::string(llvmMDStringToStringView(operands[i + 1]));
 			(key == "air.arg_name" ? haveName : haveType) = true;
 		}

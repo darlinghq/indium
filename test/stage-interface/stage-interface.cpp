@@ -31,16 +31,19 @@ struct Case {
 	std::vector<Field> expected;
 };
 
-// a varying descriptor: `attribute` is its extra key (or empty), `named` whether it has air.arg_name (the translator
-// itself needs air.arg_type_name)
-std::string varying(bool vertex, const std::string& attribute, const std::string& varyingName, bool named = true) {
+// a varying descriptor: `attribute` is its extra key (or empty), after the other keys if `attributeLast`, `named`
+// whether it has air.arg_name (the translator itself needs air.arg_type_name)
+std::string varying(bool vertex, const std::string& attribute, const std::string& varyingName, bool named = true, bool attributeLast = false) {
 	std::string result = vertex ? R"(!"air.vertex_output")" : R"(i32 0, !"air.fragment_input")";
-	if (!attribute.empty()) {
+	if (!attribute.empty() && !attributeLast) {
 		result += ", !\"" + attribute + "\"";
 	}
 	result += R"(, !"air.arg_type_name", !"float4")";
 	if (named) {
 		result += ", !\"air.arg_name\", !\"" + varyingName + "\"";
+	}
+	if (!attribute.empty() && attributeLast) {
+		result += ", !\"" + attribute + "\"";
 	}
 	return result;
 }
@@ -156,10 +159,12 @@ int main() {
 		{ "vertex_paired", true, { varying(true, "generated(texcoord)", "texcoord"), varying(true, "", "tint") }, { { "texcoord", "float4", 0 }, { "tint", "float4", 1 } } },
 		{ "vertex_locn", true, { varying(true, "", "texcoord"), varying(true, "user(locn3)", "tint") }, none },
 		{ "vertex_user_name", true, { varying(true, "", "texcoord"), varying(true, "user(tint)", "tint") }, none },
+		{ "vertex_user_last", true, { varying(true, "", "texcoord"), varying(true, "user(locn3)", "tint", true, true) }, none },
 		{ "vertex_unnamed", true, { varying(true, "", "texcoord"), varying(true, "", "tint", false) }, none },
 		{ "fragment_paired", false, { varying(false, "generated(position)", "position"), varying(false, "", "texcoord") }, { { "position", "float4", 0 }, { "texcoord", "float4", 1 } } },
 		{ "fragment_locn", false, { varying(false, "", "texcoord"), varying(false, "user(locn1)", "tint") }, none },
 		{ "fragment_user_name", false, { varying(false, "", "texcoord"), varying(false, "user(tint)", "tint") }, none },
+		{ "fragment_user_last", false, { varying(false, "", "texcoord"), varying(false, "user(locn1)", "tint", true, true) }, none },
 		{ "fragment_unnamed", false, { varying(false, "", "texcoord"), varying(false, "", "tint", false) }, none },
 	};
 
