@@ -91,6 +91,7 @@ add_subdirectory(wide-vector-bitcast)
 add_subdirectory(pipeline-bench)
 add_subdirectory(pipeline-cache)
 add_subdirectory(translation-record)
+add_subdirectory(translation-store)
 add_subdirectory(quad-functions)
 add_subdirectory(diagnostics)
 
