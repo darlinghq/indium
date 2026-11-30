@@ -69,6 +69,7 @@ namespace IndiumKit {
 
 		virtual VkImageLayout imageLayout() override;
 		virtual void present() override;
+		virtual bool isPresentable() const override { return true; }
 
 		virtual Indium::TextureType textureType() const override;
 		virtual Indium::PixelFormat pixelFormat() const override;

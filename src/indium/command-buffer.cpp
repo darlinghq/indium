@@ -508,7 +508,7 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 		// Only textures something else presents consume the presentation semaphore. Signaling
 		// one that is never waited on would leave it signaled when it is reused.
 		std::shared_ptr<BinarySemaphore> sema;
-		if (!std::dynamic_pointer_cast<ConcreteTexture>(privateTexture)) {
+		if (privateTexture->isPresentable()) {
 			sema = _privateDevice->getWrappedBinarySemaphore(privateTexture->needsExportablePresentationSemaphore());
 			privateTexture->beginUpdatingPresentationSemaphore(sema);
 		}

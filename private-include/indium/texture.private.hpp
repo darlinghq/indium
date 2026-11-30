@@ -153,6 +153,12 @@ namespace Indium {
 		virtual bool needsExportablePresentationSemaphore() const;
 
 		/**
+		 * Whether something presents the texture (a drawable), which waits for the presentation semaphore a command
+		 * that writes it signals (see synchronizePresentation()). No other texture is given one.
+		 */
+		virtual bool isPresentable() const { return false; }
+
+		/**
 		 * Whether the image is a copy of the rows of a buffer that is kept equal to the buffer by copies around the
 		 * encoders that use it (BufferBacking::shadow). The command buffer records the copies, outside of any render pass.
 		 */
@@ -257,6 +263,7 @@ namespace Indium {
 
 		virtual void precommit(std::shared_ptr<Indium::PrivateCommandBuffer> cmdbuf) override;
 		virtual bool needsExportablePresentationSemaphore() const override;
+		virtual bool isPresentable() const override { return _original->isPresentable(); }
 	};
 
 	/**
