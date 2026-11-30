@@ -68,14 +68,20 @@ for correctness: anything that fails validation is deleted and made again.
 `confstr(_CS_DARWIN_USER_CACHE_DIR)`, on Darwin, so inside a Darling prefix the
 cache lives in that prefix).
 
-The translator id (`INDIUM_TRANSLATOR_ID`) is a SHA-256 made at build time of
-Iridium's sources and headers, of the record encoder and of the LLVM version,
-plus the host's word size and byte order. Entries of another build are never
-read; they are the oldest files and leave through the size cap. A change to
-what a record holds (a field added to Iridium's `FunctionInfo`, say) must
-raise `TranslationRecord::layoutVersion` and extend `translation-record.cpp`;
-the encoder binds each struct's members by name, so it stops compiling until
-that is done.
+The translator id is libiridium's own (`Iridium::translatorId()`): a SHA-256 made
+at build time of Iridium's sources and headers, the LLVM it was built against
+and the compiler flags, then the version of the libLLVM it loaded; libindium
+adds the id of its record encoder and the host's word size and byte order.
+Entries of another build are never read; they are the oldest files and leave
+through the size cap. A change to what a record holds (a field added to
+Iridium's `FunctionInfo`, say) must raise `TranslationRecord::layoutVersion`
+and extend `translation-record.cpp`; the encoder binds each struct's members
+by name and checks each enumeration with a `-Wswitch` error, so it stops
+compiling until that is done.
+
+A library that nobody has translated is translated once however many threads
+and processes ask for it at the same time (an in-process lock and an `flock`
+on `<key>.indtr.lock`); the others wait and read the result.
 
 | Variable | Effect |
 | --- | --- |
