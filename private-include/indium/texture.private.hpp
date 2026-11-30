@@ -153,16 +153,6 @@ namespace Indium {
 		virtual bool needsExportablePresentationSemaphore() const;
 
 		/**
-		 * Whether something presents the texture (a drawable), which waits for the presentation semaphore a command
-		 * that writes it signals (see synchronizePresentation()). No other texture is given one.
-		 *
-		 * A texture class that indium does not know is taken to be one: drawables are implemented outside of indium
-		 * (IndiumKit, QuartzCore), and one that got no semaphore would be shown before its rendering is done. The
-		 * textures that indium makes itself, which nothing presents, say no.
-		 */
-		virtual bool isPresentable() const { return true; }
-
-		/**
 		 * Whether the image is a copy of the rows of a buffer that is kept equal to the buffer by copies around the
 		 * encoders that use it (BufferBacking::shadow). The command buffer records the copies, outside of any render pass.
 		 */
@@ -179,6 +169,19 @@ namespace Indium {
 		// both; without these, every other subclass of PrivateTexture stays abstract.
 		virtual void getBytes(Indium::Region region, size_t mipmapLevel, void* bytes, size_t bytesPerRow) override;
 		virtual void getBytes(Indium::Region region, size_t mipmapLevel, size_t slice, void* bytes, size_t bytesPerRow, size_t bytesPerImage) override;
+
+		/**
+		 * Whether something presents the texture (a drawable), which waits for the presentation semaphore a command
+		 * that writes it signals (see synchronizePresentation()). No other texture is given one.
+		 *
+		 * A texture class that indium does not know is taken to be one: drawables are implemented outside of indium
+		 * (IndiumKit, QuartzCore), and one that got no semaphore would be shown before its rendering is done. The
+		 * textures that indium makes itself, which nothing presents, say no.
+		 *
+		 * Declared last so that it is the last entry of the class's virtual table and no other virtual moves: code
+		 * that was built against the class without it still calls every other one correctly.
+		 */
+		virtual bool isPresentable() const { return true; }
 	};
 
 	class TextureView: public PrivateTexture {
