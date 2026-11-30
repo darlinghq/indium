@@ -288,6 +288,13 @@ void Indium::PrivateCommandBuffer::commit() {
 						privateTexture->precommit(shared_from_this());
 					}
 				}
+			} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
+				// a drawable that a kernel wrote has the same work to do as one that was rendered to
+				for (const auto& texture: computeEncoder->usedTextures()) {
+					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
+						privateTexture->precommit(shared_from_this());
+					}
+				}
 			}
 
 			// TODO: same for other encoders
