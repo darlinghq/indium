@@ -1,0 +1,140 @@
+// Copyright (C) 2026 Darling Developers
+//
+// A render pass attachment is one level of one slice of its texture (colorAttachments[n].level and .slice). This
+// clears one face of a cube texture, one level of a mipmapped 2D texture and one slice of a 2D array texture through
+// a color attachment and checks that only that subresource changed: the framebuffer used to take the image view of the
+// whole texture, so the clear went to the first layer, or to level 0. The textures start out all zero. Prints SKIP and
+// exits 0 without a Vulkan device.
+
+#include <indium/indium.hpp>
+
+#include <cstdint>
+#include <cstdio>
+#include <thread>
+#include <vector>
+
+namespace {
+
+unsigned failures = 0;
+
+void report(bool ok, const char* what) {
+	std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
+	failures += !ok;
+}
+
+constexpr size_t side = 8;
+
+// the red byte that clearing to `index` writes: each subresource gets its own value, 32, 64, ...
+uint8_t redFor(size_t index) {
+	return static_cast<uint8_t>((index + 1) * 32);
+}
+
+}
+
+int main() {
+	Indium::init(nullptr, 0, false);
+
+	{
+		auto all = Indium::copyAllDevices();
+		if (all.empty()) {
+			std::printf("SKIP no device\n");
+			Indium::finit();
+			return 0;
+		}
+
+		auto device = Indium::createSystemDefaultDevice();
+		bool keepPollingDevice = true;
+		std::thread devicePollingThread([&]() {
+			while (keepPollingDevice) {
+				device->pollEvents(UINT64_MAX);
+			}
+		});
+		auto queue = device->newCommandQueue();
+
+		// fills every level and slice of `texture` with zero
+		auto zero = [&](const std::shared_ptr<Indium::Texture>& texture, size_t levels, size_t slices) {
+			for (size_t level = 0; level < levels; ++level) {
+				size_t extent = std::max<size_t>(side >> level, 1);
+				std::vector<uint8_t> zeros(extent * extent * 4, 0);
+				for (size_t slice = 0; slice < slices; ++slice) {
+					texture->replaceRegion(Indium::Region::make2D(0, 0, extent, extent), level, slice, zeros.data(), extent * 4, extent * extent * 4);
+				}
+			}
+		};
+
+		// clears level `level`, slice `slice` of `texture` to red = redFor(index) through a color attachment
+		auto clear = [&](const std::shared_ptr<Indium::Texture>& texture, size_t level, size_t slice, size_t index) {
+			Indium::RenderPassDescriptor pass {};
+			pass.colorAttachments.resize(1);
+			pass.colorAttachments[0].texture = texture;
+			pass.colorAttachments[0].level = level;
+			pass.colorAttachments[0].slice = slice;
+			pass.colorAttachments[0].loadAction = Indium::LoadAction::Clear;
+			pass.colorAttachments[0].storeAction = Indium::StoreAction::Store;
+			pass.colorAttachments[0].clearColor = Indium::ClearColor(redFor(index) / 255.0, 0, 0, 1);
+			auto commandBuffer = queue->commandBuffer();
+			auto encoder = commandBuffer->renderCommandEncoder(pass);
+			encoder->endEncoding();
+			commandBuffer->commit();
+			commandBuffer->waitUntilCompleted();
+		};
+
+		// the red byte of the middle texel of one level and slice
+		auto red = [&](const std::shared_ptr<Indium::Texture>& texture, size_t level, size_t slice) {
+			size_t extent = std::max<size_t>(side >> level, 1);
+			std::vector<uint8_t> texels(extent * extent * 4, 0xEE);
+			texture->getBytes(Indium::Region::make2D(0, 0, extent, extent), level, slice, texels.data(), extent * 4, extent * extent * 4);
+			return texels[((extent / 2) * extent + extent / 2) * 4];
+		};
+
+		// each face of a cube
+		{
+			auto descriptor = Indium::TextureDescriptor::textureCubeDescriptor(Indium::PixelFormat::RGBA8Unorm, side, false);
+			descriptor.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
+			auto cube = device->newTexture(descriptor);
+			zero(cube, 1, 6);
+			clear(cube, 0, 3, 3);
+			bool onlyFaceThree = true;
+			for (size_t face = 0; face < 6; ++face) {
+				onlyFaceThree = onlyFaceThree && red(cube, 0, face) == (face == 3 ? redFor(3) : 0);
+			}
+			report(onlyFaceThree, "clearing face 3 of a cube changes face 3 and no other face");
+			clear(cube, 0, 5, 5);
+			report(red(cube, 0, 5) == redFor(5) && red(cube, 0, 3) == redFor(3) && red(cube, 0, 0) == 0, "clearing face 5 changes face 5 only");
+		}
+
+		// a level above 0 of a mipmapped 2D texture
+		{
+			auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, side, side, true);
+			descriptor.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
+			auto texture = device->newTexture(descriptor);
+			zero(texture, descriptor.mipmapLevelCount, 1);
+			clear(texture, 2, 0, 1);
+			report(red(texture, 2, 0) == redFor(1) && red(texture, 0, 0) == 0 && red(texture, 1, 0) == 0 && red(texture, 3, 0) == 0,
+				"clearing level 2 of a mipmapped texture changes level 2 and no other level");
+		}
+
+		// a slice of a 2D array texture
+		{
+			auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, side, side, false);
+			descriptor.textureType = Indium::TextureType::e2DArray;
+			descriptor.arrayLength = 4;
+			descriptor.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
+			auto array = device->newTexture(descriptor);
+			zero(array, 1, 4);
+			clear(array, 0, 2, 2);
+			bool onlySliceTwo = true;
+			for (size_t slice = 0; slice < 4; ++slice) {
+				onlySliceTwo = onlySliceTwo && red(array, 0, slice) == (slice == 2 ? redFor(2) : 0);
+			}
+			report(onlySliceTwo, "clearing slice 2 of a 2D array changes slice 2 and no other slice");
+		}
+
+		keepPollingDevice = false;
+		device->wakeupEventLoop();
+		devicePollingThread.join();
+	}
+
+	Indium::finit();
+	return failures ? 1 : 0;
+}
