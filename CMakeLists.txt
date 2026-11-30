@@ -91,6 +91,23 @@ set(iridium_sources
 	src/iridium/spirv.cpp
 )
 
+# The identity of the translator, for the translation store (cmake/translator-id.cmake)
+file(GLOB indium_translator_inputs CONFIGURE_DEPENDS
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/iridium/*.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/private-include/iridium/*.hpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/include/iridium/*.hpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/indium/translation-record.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/private-include/indium/translation-record.private.hpp"
+)
+set(indium_translator_id_header "${CMAKE_CURRENT_BINARY_DIR}/generated/translator-id.hpp")
+add_custom_command(
+	OUTPUT "${indium_translator_id_header}"
+	COMMAND "${CMAKE_COMMAND}" "-DINPUTS=${indium_translator_inputs}" "-DLLVM_VERSION=${LLVM_PACKAGE_VERSION}" "-DOUTPUT=${indium_translator_id_header}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/translator-id.cmake"
+	DEPENDS ${indium_translator_inputs} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/translator-id.cmake"
+	VERBATIM
+)
+list(APPEND indium_sources "${indium_translator_id_header}")
+
 if (DARLING)
 	set(DYLIB_INSTALL_NAME "/usr/lib/darling/libindium.dylib")
 	add_darling_library(indium ${indium_sources})
@@ -161,6 +178,7 @@ target_include_directories(indium_kit_private INTERFACE
 target_include_directories(indium PRIVATE
 	${Vulkan_INCLUDE_DIRS}
 	private-include
+	"${CMAKE_CURRENT_BINARY_DIR}/generated"
 )
 
 target_include_directories(indium_kit PRIVATE

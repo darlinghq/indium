@@ -182,3 +182,7 @@ add_subdirectory(viewport-origin)
 add_subdirectory(counters)
 add_subdirectory(framebuffer-fetch)
 add_subdirectory(float-controls-library)
+
+# the identity of the translator that the translation store keys its files by
+add_test(NAME translator-id COMMAND "${CMAKE_COMMAND}" "-DSCRIPT=${INDIUM_ROOT}/cmake/translator-id.cmake" "-DWORKDIR=${CMAKE_CURRENT_BINARY_DIR}/translator-id-work"
+	"-DREAL_HEADER=${CMAKE_BINARY_DIR}/generated/translator-id.hpp" -P "${CMAKE_CURRENT_SOURCE_DIR}/translator-id/check.cmake")
