@@ -50,6 +50,7 @@ endif()
 set(indium_sources
 	src/indium/blit-command-encoder.cpp
 	src/indium/buffer.cpp
+	src/indium/cache-files.cpp
 	src/indium/command-buffer.cpp
 	src/indium/command-encoder.cpp
 	src/indium/command-queue.cpp
