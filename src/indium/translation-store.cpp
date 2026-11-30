@@ -3,7 +3,7 @@
 #include <indium/translation-store.private.hpp>
 #include <indium/cache-files.private.hpp>
 #include <indium/pipeline-cache.private.hpp>
-#include <translator-id.hpp>
+#include <record-id.hpp>
 
 #include <algorithm>
 #include <cerrno>
@@ -106,9 +106,10 @@ bool isOff(const char* value) {
 }
 
 std::string Indium::TranslationStore::builtInTranslatorId() {
-	// the sources and LLVM version are in the id; the host the translator was compiled for is not
+	// libiridium's own id (its sources, flags and LLVM, built and loaded), the record encoder's, and the host's
+	// word size and byte order
 	uint16_t order = 1;
-	return std::string(INDIUM_TRANSLATOR_ID) + "-" + std::to_string(sizeof(void*) * 8) + (*reinterpret_cast<uint8_t*>(&order) == 1 ? "le" : "be");
+	return Iridium::translatorId() + "+" + INDIUM_RECORD_ID + "-" + std::to_string(sizeof(void*) * 8) + (*reinterpret_cast<uint8_t*>(&order) == 1 ? "le" : "be");
 };
 
 Indium::Sha256Digest Indium::TranslationStore::keyFor(const std::string& translatorId, const void* data, size_t length) {

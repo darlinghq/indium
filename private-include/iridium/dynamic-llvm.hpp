@@ -16,6 +16,9 @@ namespace Iridium {
 		bool init();
 		void finit();
 
+		/** "major.minor.patch" of the libLLVM that init() loaded, or "unloaded". */
+		std::string loadedVersion();
+
 		void* resolveSymbol(const char* name);
 
 		struct DynamicFunctionBase {

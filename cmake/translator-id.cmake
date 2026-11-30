@@ -1,17 +1,18 @@
-# Writes a header that defines INDIUM_TRANSLATOR_ID, the identity of the AIR to SPIR-V translator: a SHA-256 of
-# the sources that decide what Iridium returns (and of the code that stores it) and of the LLVM version it
-# reads AIR with. The translation store keys what it keeps by it, so entries never outlive the translator that
-# made them. Run at build time (cmake -P) so the id follows the sources, not the last configure.
+# Writes a header that defines a macro (INDIUM_TRANSLATOR_ID for libiridium, INDIUM_RECORD_ID for libindium's
+# record encoder) as a SHA-256 of the files that decide what the library produces, of the LLVM version it was
+# built against and of the flags it was built with. The translation store keys what it keeps by them, so entries
+# never outlive the code that made them. Run at build time (cmake -P) so the id follows the sources, not the
+# last configure.
 #
-#   -DINPUTS=<;-list of files> -DLLVM_VERSION=<version> -DOUTPUT=<header>
-set(combined "LLVM ${LLVM_VERSION}\n")
+#   -DINPUTS=<;-list of files> -DLLVM_VERSION=<version> -DFLAGS=<text> -DMACRO=<name> -DOUTPUT=<header>
+set(combined "LLVM ${LLVM_VERSION}\nflags ${FLAGS}\n")
 foreach(input IN LISTS INPUTS)
 	file(SHA256 "${input}" digest)
 	get_filename_component(name "${input}" NAME)
 	string(APPEND combined "${name} ${digest}\n")
 endforeach()
 string(SHA256 id "${combined}")
-set(text "#pragma once\n#define INDIUM_TRANSLATOR_ID \"${id}\"\n")
+set(text "#pragma once\n#define ${MACRO} \"${id}\"\n")
 if (EXISTS "${OUTPUT}")
 	file(READ "${OUTPUT}" existing)
 endif()

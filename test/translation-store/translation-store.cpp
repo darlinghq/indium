@@ -296,8 +296,13 @@ void testKey(const Library& library) {
 	// the length and the id cannot trade bytes
 	auto split1 = TranslationStore::keyFor("ab", "c", 1), split2 = TranslationStore::keyFor("a", "bc", 2);
 	report(split1 != split2, "the translator and the AIR do not run into each other");
+	// libiridium's id, the record encoder's id and the host's word size and byte order
 	auto builtIn = TranslationStore::builtInTranslatorId();
-	report(builtIn.size() > 64 && builtIn.find_first_not_of("0123456789abcdef") == 64 && (builtIn.substr(64) == "-64le" || builtIn.substr(64) == "-32le" || builtIn.substr(64) == "-64be" || builtIn.substr(64) == "-32be"), "the built-in translator id is a SHA-256 and the host's word size and byte order");
+	auto plus = builtIn.find('+');
+	report(plus != std::string::npos && builtIn.find("-llvm") != std::string::npos && builtIn.find("-llvm") < plus && builtIn.find_first_of("0123456789", builtIn.find("-llvm") + 5) == builtIn.find("-llvm") + 5 && builtIn.find("-llvmunloaded") == std::string::npos && builtIn.find_first_not_of("0123456789abcdef") == 64 &&
+		builtIn.find_first_not_of("0123456789abcdef", plus + 1) == plus + 65 && (builtIn.substr(plus + 65) == "-64le" || builtIn.substr(plus + 65) == "-32le" || builtIn.substr(plus + 65) == "-64be" || builtIn.substr(plus + 65) == "-32be"),
+		"the built-in translator id has libiridium's id and LLVM version, the record encoder's id, and the host's word size and byte order");
+	report(Iridium::translatorId() == builtIn.substr(0, plus), "and libiridium is where the first part comes from");
 }
 
 void testCorruption(const std::string& root) {
@@ -593,6 +598,26 @@ void testParallelTranslation() {
 	report(wrong == 0, "eight threads translating at the same time get the right modules");
 }
 
+// The store of the process (what newLibrary uses) keys on the built-in translator id: a file another id made
+// is not read, and its own file is named by the built-in id.
+void testSharedStore(const std::string& root) {
+	auto dir = freshDirectory(root, "shared");
+	unsetenv("INDIUM_PIPELINE_CACHE_DIR");
+	setenv("INDIUM_TRANSLATION_CACHE_DIR", dir.c_str(), 1);
+	{
+		Instance foreign(dir, "another-translator");
+		foreign.translate(libraries[0]);
+	}
+	auto& shared = TranslationStore::shared();
+	auto entry = shared.translate(libraries[0].bytes.data(), libraries[0].bytes.size());
+	report(entry != nullptr && shared.stats().translations == 1 && shared.stats().diskHits == 0, "the store of the process does not read a file made under another translator id");
+	Instance builtIn(dir, TranslationStore::builtInTranslatorId());
+	auto path = builtIn.store.pathFor(TranslationStore::keyFor(TranslationStore::builtInTranslatorId(), libraries[0].bytes.data(), libraries[0].bytes.size()));
+	report(exists(path), "and writes under the built-in translator id");
+	unsetenv("INDIUM_TRANSLATION_CACHE_DIR");
+	removeTree(dir);
+}
+
 int runChild(const std::string& dir, uint64_t cap, size_t rounds) {
 	Sha256 all;
 	uint64_t translations = 0;
@@ -730,6 +755,7 @@ int main(int argc, char** argv) {
 	testParallelTranslation();
 	testProcesses(argv[0], root, paths, TranslationStore::defaultMaxBytes, "no cap in play");
 	testProcesses(argv[0], root, paths, 40000, "a small cap");
+	testSharedStore(root);
 
 	removeTree(root);
 	Iridium::finit();
