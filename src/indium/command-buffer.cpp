@@ -495,7 +495,7 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 		// one that is never waited on would leave it signaled when it is reused.
 		std::shared_ptr<BinarySemaphore> sema;
 		if (!std::dynamic_pointer_cast<ConcreteTexture>(privateTexture)) {
-			sema = _privateDevice->getWrappedBinarySemaphore(privateTexture->needsExportablePresentationSemaphore());
+			sema = _privateDevice->getWrappedBinarySemaphore(privateTexture->presentationSemaphoreExport());
 			privateTexture->beginUpdatingPresentationSemaphore(sema);
 		}
 		presentationSemaphores.push_back(sema);

@@ -234,9 +234,33 @@ namespace Indium {
 		std::shared_ptr<TimelineSemaphore> getWrappedTimelineSemaphore();
 
 		BinarySemaphore getBinarySemaphore(bool exportable = false);
+		BinarySemaphore getBinarySemaphore(SemaphoreExportKind exportKind);
 		void putBinarySemaphore(const BinarySemaphore& semaphore);
 
 		std::shared_ptr<BinarySemaphore> getWrappedBinarySemaphore(bool exportable = false);
+		std::shared_ptr<BinarySemaphore> getWrappedBinarySemaphore(SemaphoreExportKind exportKind);
+
+		/**
+		 * Whether drawable-sized images can be exported as DMA-BUFs with explicit sync files (see dmabuf-export.private.hpp):
+		 * the device has VK_EXT_external_memory_dma_buf, VK_EXT_image_drm_format_modifier and VK_KHR_external_semaphore_fd,
+		 * and binary semaphores can be exported to and imported from sync files. Decided from the physical device alone, so
+		 * asking does not create the logical device.
+		 */
+		bool supportsDMABufExport() const;
+
+		/**
+		 * Turns the pending signal of a SYNC_FD-exportable binary semaphore into a sync file, which resets the semaphore.
+		 * `fd` is -1 when the signal is already done. The caller owns a returned fd. Returns false when the export failed.
+		 * The signal operation must have been submitted.
+		 */
+		bool exportSemaphoreSyncFd(VkSemaphore semaphore, int& fd);
+
+		/**
+		 * Makes `semaphore` (an unsignalled binary semaphore that is not waited on) signal when the sync file `fd` does;
+		 * -1 means already signalled. The device takes ownership of `fd` when this returns true, and the caller keeps
+		 * it otherwise. The import is temporary: one wait consumes it.
+		 */
+		bool importSemaphoreSyncFd(VkSemaphore semaphore, int fd);
 
 		/**
 		 * Stand-ins for resources a function uses but the caller never bound. Reading an unbound

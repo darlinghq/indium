@@ -37,6 +37,15 @@ namespace Indium {
 		VkSemaphore semaphore;
 	};
 
+	/** The kind of external handle a binary semaphore can be exported as (see PrivateDevice::getBinarySemaphore). */
+	enum class SemaphoreExportKind: uint8_t {
+		None,
+		/** VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT: only a Vulkan or an OpenGL implementation of the same driver can use it. */
+		OpaqueFd,
+		/** VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT: a Linux sync file that any explicit-sync consumer (EGL native fences, DRM) can wait on. */
+		SyncFd,
+	};
+
 	static constexpr VkComponentSwizzle textureSwizzleToVkComponentSwizzle(TextureSwizzle swizzle) {
 		switch (swizzle) {
 			case TextureSwizzle::Zero:  return VK_COMPONENT_SWIZZLE_ZERO;
