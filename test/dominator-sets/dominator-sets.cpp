@@ -219,7 +219,9 @@ int main() {
 		}
 		std::printf("     post-dominators of %zu blocks: std::set %.3f s, bitset %.3f s (%.0fx)\n", blockCount, oracleSeconds, bitsetSeconds, oracleSeconds / bitsetSeconds);
 		report(same, "the same post-dominators on a large structured graph");
-		report(bitsetSeconds * 10 < oracleSeconds, "the bitset solver is at least ten times faster on it");
+		// The equivalence checks above are strict. This one only has to tell the cubic algorithm from a fast one: the
+		// bitsets are about 2000 times faster here, so three times leaves room for a slow or noisy machine.
+		report(bitsetSeconds * 3 < oracleSeconds, "the bitset solver is at least three times faster on it");
 	}
 
 	return failures ? 1 : 0;
