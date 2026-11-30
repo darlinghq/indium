@@ -5,7 +5,8 @@
 // shaders of real applications needed to translate in reasonable time. The old algorithm is kept here, over block
 // numbers, as the oracle: both must give the same set for every block of every graph, including graphs with
 // irreducible loops, unreachable blocks, blocks that cannot reach an exit, a universe that is only part of the
-// function and neighbours outside it. A timing check on a large graph shows what the bitsets are for.
+// function and neighbours outside it. The time each takes on a large graph is printed, which is what the bitsets
+// are for, but not checked: a test that depends on how fast the machine is fails for reasons of its own.
 
 #include "../../src/iridium/air.cpp"
 #include <chrono>
@@ -192,7 +193,7 @@ int main() {
 		report(ok, "the same sets for 204 random graphs of 1 to 250 blocks, whole and in part");
 	}
 
-	// a large graph: the answers must still match, and the bitsets must be much faster
+	// a large graph: the answers must still match
 	{
 		auto successors = diamonds(120, 5);
 		size_t blockCount = successors.size();
@@ -219,9 +220,6 @@ int main() {
 		}
 		std::printf("     post-dominators of %zu blocks: std::set %.3f s, bitset %.3f s (%.0fx)\n", blockCount, oracleSeconds, bitsetSeconds, oracleSeconds / bitsetSeconds);
 		report(same, "the same post-dominators on a large structured graph");
-		// The equivalence checks above are strict. This one only has to tell the cubic algorithm from a fast one: the
-		// bitsets are about 2000 times faster here, so three times leaves room for a slow or noisy machine.
-		report(bitsetSeconds * 3 < oracleSeconds, "the bitset solver is at least three times faster on it");
 	}
 
 	return failures ? 1 : 0;
