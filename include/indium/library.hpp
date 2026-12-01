@@ -361,7 +361,9 @@ namespace Indium {
 		/**
 		 * The buffers, textures, samplers and vertex inputs the function declares, which
 		 * Function::argumentInfo() returns. Two arguments of a function may not have the same kind and
-		 * index, and a vertex input belongs to a vertex function only.
+		 * index, and a vertex input belongs to a vertex function only. A vertex input or a texture whose
+		 * `typeName` is empty is given the type the module declares for it (such as `float4`, or
+		 * `texture2d<float, sample>`), when the module tells.
 		 */
 		std::vector<ArgumentInfo> arguments;
 	};

@@ -19,6 +19,8 @@
 #include <indium/compute-pipeline.private.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <indium/translation-store.private.hpp>
+#include <indium/translation-cache.private.hpp>
+#include <indium/spirv-scan.private.hpp>
 
 #include <iridium/iridium.hpp>
 
@@ -32,6 +34,10 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -154,6 +160,61 @@ namespace {
 		}
 
 		return functionInfos;
+	}
+
+	uint32_t spirvExecutionModelForFunctionType(Indium::FunctionType type) {
+		switch (type) {
+			case Indium::FunctionType::Vertex: return 0;
+			case Indium::FunctionType::Fragment: return 4;
+			case Indium::FunctionType::Kernel: return 5;
+			default: return std::numeric_limits<uint32_t>::max();
+		}
+	}
+
+	// The MSL type of a texture argument of the image type a binding is declared with; empty when it has none.
+	std::string formatSpirvTextureTypeName(const Indium::SpirvImageType& image, const Indium::BindingDescriptor& binding) {
+		if (image.sampledType.empty()) {
+			return {};
+		}
+
+		const char* access = nullptr;
+		switch (binding.textureAccessType) {
+			case Indium::TextureAccessType::Sample: access = "sample"; break;
+			case Indium::TextureAccessType::Read:
+			case Indium::TextureAccessType::Fetch: access = "read"; break;
+			case Indium::TextureAccessType::Write: access = "write"; break;
+			case Indium::TextureAccessType::ReadWrite: access = "read_write"; break;
+			default: return {};
+		}
+
+		// SPIR-V Dim: 0 1D, 1 2D, 2 3D, 3 Cube, 5 Buffer
+		if ((image.multisampled && image.dim != 1) || (image.arrayed && (image.dim == 2 || image.dim == 5))) {
+			return {};
+		}
+
+		std::string className;
+		if (binding.texelBuffer || image.dim == 5) {
+			className = "texture_buffer";
+		} else {
+			// mslc emits depth=2 ("unknown") on sampled color textures; only depth=1 on 2D/Cube is depth.
+			bool isDepth = (image.depth == 1) && (image.dim == 1 || image.dim == 3);
+			className = isDepth ? "depth" : "texture";
+			switch (image.dim) {
+				case 0: className += "1d"; break;
+				case 1: className += "2d"; break;
+				case 2: className += "3d"; break;
+				case 3: className += "cube"; break;
+				default: return {};
+			}
+			if (image.multisampled) {
+				className += "_ms";
+			}
+			if (image.arrayed && image.dim != 2) {
+				className += "_array";
+			}
+		}
+
+		return className + "<" + image.sampledType + ", " + access + ">";
 	}
 }
 
@@ -1308,6 +1369,12 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		return fail("reflection describes no functions");
 	}
 
+	// the header is checked above, so what can fail is an instruction stream that is not one
+	auto spirvScan = scanSpirv(spirv, length);
+	if (!spirvScan) {
+		return fail("SPIR-V module is malformed");
+	}
+
 	for (const auto& [name, functionReflection]: reflection.functions) {
 		if (name.empty()) {
 			return fail("reflection describes a function with no name");
@@ -1389,6 +1456,10 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 
 		{
 			std::set<std::pair<ArgumentKind, size_t>> seenArguments;
+			const uint32_t execModel = spirvExecutionModelForFunctionType(functionReflection.functionType);
+			const auto entryIt = spirvScan->entryPoints.find({ execModel, name });
+			const SpirvEntryPoint* entry = entryIt != spirvScan->entryPoints.end() ? &entryIt->second : nullptr;
+
 			for (const auto& argument: functionReflection.arguments) {
 				if (static_cast<size_t>(argument.kind) > static_cast<size_t>(ArgumentKind::VertexInput)) {
 					return fail("function '" + name + "' has an argument of an unknown kind");
@@ -1399,7 +1470,53 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				if (!seenArguments.emplace(argument.kind, argument.index).second) {
 					return fail("function '" + name + "' has two arguments of the same kind with index " + std::to_string(argument.index));
 				}
-				functionInfo.arguments.push_back(argument);
+
+				ArgumentInfo resolved = argument;
+				if (resolved.typeName.empty()) {
+					if (resolved.kind == ArgumentKind::VertexInput && entry && resolved.index <= std::numeric_limits<uint32_t>::max()) {
+						if (auto type = entry->inputTypes.find(static_cast<uint32_t>(resolved.index)); type != entry->inputTypes.end()) {
+							resolved.typeName = type->second;
+						}
+					} else if (resolved.kind == ArgumentKind::Texture) {
+						// Several bindings can share a Metal texture index: a cube texture is sampled as a cube and
+						// fetched as a 2D array, say. The argument is declared as the type the texture is used as,
+						// not as one of the images a fetch reads it through, so the bindings that do not fetch go first.
+						std::vector<const BindingDescriptor*> candidates;
+						for (const auto& binding: functionReflection.bindings) {
+							if (binding.type == BindingType::Texture && binding.index == resolved.index) {
+								candidates.push_back(&binding);
+							}
+						}
+						std::stable_partition(candidates.begin(), candidates.end(), [](const BindingDescriptor* binding) {
+							return binding->textureAccessType != TextureAccessType::Fetch;
+						});
+						for (const auto* binding: candidates) {
+							if (binding->internalIndex > std::numeric_limits<uint32_t>::max()) {
+								continue;
+							}
+							const auto key = static_cast<uint32_t>(binding->internalIndex);
+							const SpirvImageType* image = nullptr;
+							if (entry) {
+								if (auto found = entry->images.find(key); found != entry->images.end()) {
+									image = &found->second;
+								}
+							}
+							// a module before SPIR-V 1.4 does not list its resources in the entry point's interface
+							if (!image && spirvScan->version < 0x00010400u) {
+								if (auto found = spirvScan->moduleImages.find(key); found != spirvScan->moduleImages.end()) {
+									image = &found->second;
+								}
+							}
+							if (image) {
+								resolved.typeName = formatSpirvTextureTypeName(*image, *binding);
+								if (!resolved.typeName.empty()) {
+									break;
+								}
+							}
+						}
+					}
+				}
+				functionInfo.arguments.push_back(std::move(resolved));
 			}
 		}
 
