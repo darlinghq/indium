@@ -412,7 +412,12 @@ void Indium::PrivateRenderCommandEncoder::applyDefaultState() {
 
 void Indium::PrivateRenderCommandEncoder::resetState() {
 	_privatePSO.reset();
-	_functionResources = {};
+	// endEncoding() syncs the textures any earlier command of the pass used, so those survive the reset.
+	for (auto& resources: _functionResources) {
+		auto used = std::move(resources.usedTextures);
+		resources = {};
+		resources.usedTextures = std::move(used);
+	}
 	_triangleFillMode = TriangleFillMode::Fill;
 	_depthClipMode = DepthClipMode::Clip;
 	applyDefaultState();

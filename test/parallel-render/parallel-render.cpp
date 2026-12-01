@@ -6,8 +6,10 @@
 // what the parallel pass makes.
 
 #include "graphics-spv.h"
+#include "textured-spv.h"
 
 #include <indium/indium.hpp>
+#include <indium/indium.private.hpp>
 
 #include <array>
 #include <atomic>
@@ -15,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -371,6 +374,93 @@ void run() {
 			}
 		}
 		report(ok, "depth-only RenderPipelineState with null fragmentFunction");
+	}
+
+	// --- shadow buffer-backed texture bound by an earlier sub-encoder survives resetState()
+	{
+		LibraryReflection reflection;
+		reflection.functions["triangleVertex"].functionType = FunctionType::Vertex;
+		auto& sampleFrag = reflection.functions["sampleFragment"];
+		sampleFrag.functionType = FunctionType::Fragment;
+		constexpr size_t noIndex = std::numeric_limits<size_t>::max();
+		sampleFrag.bindings.push_back(BindingDescriptor { 0, 0, noIndex, BindingType::Texture, TextureAccessType::Sample });
+		sampleFrag.bindings.push_back(BindingDescriptor { 0, 1, noIndex, BindingType::Sampler, TextureAccessType::Sample });
+		std::string error;
+		auto texLibrary = device->newLibrary(textured_spv, textured_spv_len, reflection, &error);
+		RenderPipelineDescriptor desc {};
+		if (texLibrary) {
+			desc.vertexFunction = texLibrary->newFunction("triangleVertex");
+			desc.fragmentFunction = texLibrary->newFunction("sampleFragment");
+			desc.colorAttachments.emplace_back();
+			desc.colorAttachments[0].pixelFormat = PixelFormat::RGBA8Unorm;
+		}
+		auto textured = texLibrary ? device->newRenderPipelineState(desc) : nullptr;
+		auto sampler = device->newSamplerState(SamplerDescriptor {});
+		if (!textured || !sampler) {
+			report(false, "the textured pipeline and sampler are made");
+		} else {
+			constexpr size_t texSize = 4;
+			const uint8_t texel[4] = { 32, 160, 224, 255 };
+			auto texDesc = TextureDescriptor::texture2DDescriptor(PixelFormat::RGBA8Unorm, texSize, texSize, false);
+			texDesc.usage = TextureUsage::ShaderRead;
+			texDesc.resourceOptions = ResourceOptions::StorageModeShared;
+			texDesc.allowGPUOptimizedContents = false;
+
+			struct Candidate {
+				size_t offset;
+				size_t bytesPerRow;
+			};
+			constexpr Candidate candidates[] = { { 16, 48 }, { 16, 32 }, { 32, 80 }, { 16, 112 } };
+			std::shared_ptr<Buffer> buffer;
+			std::shared_ptr<Texture> shadowTex;
+			std::shared_ptr<PrivateTexture> privateTex;
+			for (const auto& candidate: candidates) {
+				auto buf = device->newBuffer(candidate.offset + candidate.bytesPerRow * texSize, ResourceOptions::StorageModeShared);
+				auto* bytes = static_cast<uint8_t*>(buf->contents());
+				std::memset(bytes, 0, buf->length());
+				for (size_t y = 0; y < texSize; ++y) {
+					for (size_t x = 0; x < texSize; ++x) {
+						std::memcpy(bytes + candidate.offset + y * candidate.bytesPerRow + x * 4, texel, 4);
+					}
+				}
+				auto tex = buf->newTexture(texDesc, candidate.offset, candidate.bytesPerRow);
+				auto priv = std::dynamic_pointer_cast<PrivateTexture>(tex);
+				if (priv && priv->isBufferShadow()) {
+					buffer = std::move(buf);
+					shadowTex = std::move(tex);
+					privateTex = std::move(priv);
+					break;
+				}
+			}
+
+			if (!privateTex || !privateTex->isBufferShadow()) {
+				std::printf("SKIP no shadow buffer-backed texture configuration on this device\n");
+			} else {
+				auto target = makeTarget();
+				auto pixels = run(target, [&](CommandBuffer& commands) {
+					auto pass = commands.parallelRenderCommandEncoder(target.pass);
+					auto first = pass->renderCommandEncoder();
+					first->setRenderPipelineState(textured);
+					first->setFragmentTexture(shadowTex, 0);
+					first->setFragmentSamplerState(sampler, 0);
+					first->drawPrimitives(PrimitiveType::Triangle, 0, 3);
+					first->endEncoding();
+					auto second = pass->renderCommandEncoder();
+					second->setScissorRect(ScissorRect { size - 1, size - 1, 1, 1 });
+					drawAll(*second, plain);
+					second->endEncoding();
+					pass->endEncoding();
+				});
+				uint32_t expected = rgba(32, 160, 224, 255);
+				uint32_t expectedSecond = rgba(255, 0, 0);
+				bool ok = (pixels[0] == expected) && (pixels[size * size - 1] == expectedSecond);
+				if (!ok) {
+					std::printf("  expected pixel[0]=0x%08x got 0x%08x, pixel[last]=0x%08x got 0x%08x\n",
+						expected, pixels[0], expectedSecond, pixels[size * size - 1]);
+				}
+				report(ok, "shadow texture bound in sub-encoder 0 is synced when sub-encoder 1 resets state");
+			}
+		}
 	}
 }
 
