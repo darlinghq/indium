@@ -3,6 +3,7 @@
 #include <indium/sampler.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <indium/texture.hpp>
+#include <indium/spirv-scan.private.hpp>
 
 #include <algorithm>
 #include <cstring>
@@ -530,86 +531,29 @@ namespace {
 	// The words of a literal string operand, from `first`, as a std::string; `end` is set past its last word.
 	std::string spirvLiteralString(const std::vector<uint32_t>& words, size_t first, size_t limit, size_t& end) {
 		std::string text;
-		size_t at = first;
-		for (; at < limit; ++at) {
-			bool terminated = false;
-			for (int byte = 0; byte < 4; ++byte) {
-				char c = static_cast<char>((words[at] >> (8 * byte)) & 0xff);
-				if (c == 0) {
-					terminated = true;
-					break;
-				}
-				text.push_back(c);
-			}
-			if (terminated) {
-				++at;
-				break;
-			}
-		}
-		end = at;
+		Indium::readSpirvLiteralString(words, first, limit, text, end);
 		return text;
 	}
 };
 
 namespace {
 	// The image type of each variable with a Binding that an entry point lists in its interface, by the entry point's name
-	// and the binding number. From SPIR-V 1.4 an entry point lists every global variable it uses; an older module lists
-	// only its inputs and outputs, so nothing is found for it. A binding two entry points of one name declare with
-	// different image types is left out.
+	// and the binding number (see scanSpirv). A binding two entry points of one name declare with different image types
+	// is left out.
 	ImageShapes spirvImageShapes(const std::vector<uint32_t>& words) {
-		constexpr uint32_t opTypeImage = 25, opTypeSampledImage = 27, opTypePointer = 32, decorationBinding = 33;
-		std::vector<std::pair<std::string, std::vector<uint32_t>>> entryPoints;
-		std::unordered_map<uint32_t, uint32_t> bindingOf, pointeeOf, typeOf, imageOfSampledImage;
-		std::unordered_map<uint32_t, Indium::ImageShape> images;
-		for (size_t at = spirvHeaderWords; at < words.size();) {
-			uint32_t count = words[at] >> 16;
-			uint32_t opcode = words[at] & 0xffff;
-			if (count == 0 || at + count > words.size()) {
-				return {};
-			}
-			switch (opcode) {
-				case spirvOpEntryPoint:
-					if (count >= 4) {
-						size_t nameEnd = 0;
-						auto name = spirvLiteralString(words, at + 3, at + count, nameEnd);
-						entryPoints.emplace_back(name, std::vector<uint32_t>(words.begin() + nameEnd, words.begin() + at + count));
-					}
-					break;
-				case spirvOpDecorate: if (count == 4 && words[at + 2] == decorationBinding) { bindingOf[words[at + 1]] = words[at + 3]; } break;
-				case opTypeImage: if (count >= 9) { images[words[at + 1]] = { words[at + 3], words[at + 5] == 1, words[at + 6] == 1 }; } break;
-				case opTypeSampledImage: if (count == 3) { imageOfSampledImage[words[at + 1]] = words[at + 2]; } break;
-				case opTypePointer: if (count == 4) { pointeeOf[words[at + 1]] = words[at + 3]; } break;
-				case spirvOpVariable: if (count >= 4) { typeOf[words[at + 2]] = words[at + 1]; } break;
-			}
-			at += count;
+		auto scan = Indium::scanSpirv(words.data(), words.size() * sizeof(uint32_t));
+		if (!scan) {
+			return {};
 		}
-
 		ImageShapes result;
 		std::set<std::pair<std::string, uint32_t>> conflicting;
-		for (const auto& [name, interface]: entryPoints) {
-			auto& shapes = result[name];
-			for (uint32_t variable: interface) {
-				auto binding = bindingOf.find(variable);
-				auto type = typeOf.find(variable);
-				if (binding == bindingOf.end() || type == typeOf.end()) {
-					continue;
-				}
-				auto pointee = pointeeOf.find(type->second);
-				if (pointee == pointeeOf.end()) {
-					continue;
-				}
-				uint32_t imageType = pointee->second;
-				if (auto sampled = imageOfSampledImage.find(imageType); sampled != imageOfSampledImage.end()) {
-					imageType = sampled->second;
-				}
-				auto image = images.find(imageType);
-				if (image == images.end()) {
-					continue;
-				}
-				auto [known, inserted] = shapes.emplace(binding->second, image->second);
-				const auto& shape = known->second;
-				if (!inserted && (shape.dim != image->second.dim || shape.arrayed != image->second.arrayed || shape.multisampled != image->second.multisampled)) {
-					conflicting.emplace(name, binding->second);
+		for (const auto& [key, entry]: scan->entryPoints) {
+			auto& shapes = result[key.second];
+			for (const auto& [binding, image]: entry.images) {
+				Indium::ImageShape shape { image.dim, image.arrayed, image.multisampled };
+				auto [known, inserted] = shapes.emplace(binding, shape);
+				if (!inserted && (known->second.dim != shape.dim || known->second.arrayed != shape.arrayed || known->second.multisampled != shape.multisampled)) {
+					conflicting.emplace(key.second, binding);
 				}
 			}
 		}

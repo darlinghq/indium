@@ -153,6 +153,8 @@ namespace Iridium {
 			_macro(LLVMAddAttributeAtIndex) \
 			_macro(LLVMCreateEnumAttribute) \
 			_macro(LLVMGetCalledFunctionType) \
+			_macro(LLVMGetCallSiteEnumAttribute) \
+			_macro(LLVMGetEnumAttributeValue) \
 			_macro(LLVMGetEnumAttributeKindForName) \
 			_macro(LLVMGetModuleContext) \
 			_macro(LLVMIsDeclaration) \

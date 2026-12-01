@@ -15,10 +15,13 @@
 #include <indium/sampler.private.hpp>
 #include <indium/texture.private.hpp>
 #include <indium/depth-stencil.private.hpp>
+#include <indium/sparse-tile.private.hpp>
 #include <indium/event.private.hpp>
 #include <indium/compute-pipeline.private.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <indium/translation-store.private.hpp>
+#include <indium/translation-cache.private.hpp>
+#include <indium/spirv-scan.private.hpp>
 
 #include <iridium/iridium.hpp>
 
@@ -32,6 +35,10 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -154,6 +161,61 @@ namespace {
 		}
 
 		return functionInfos;
+	}
+
+	uint32_t spirvExecutionModelForFunctionType(Indium::FunctionType type) {
+		switch (type) {
+			case Indium::FunctionType::Vertex: return 0;
+			case Indium::FunctionType::Fragment: return 4;
+			case Indium::FunctionType::Kernel: return 5;
+			default: return std::numeric_limits<uint32_t>::max();
+		}
+	}
+
+	// The MSL type of a texture argument of the image type a binding is declared with; empty when it has none.
+	std::string formatSpirvTextureTypeName(const Indium::SpirvImageType& image, const Indium::BindingDescriptor& binding) {
+		if (image.sampledType.empty()) {
+			return {};
+		}
+
+		const char* access = nullptr;
+		switch (binding.textureAccessType) {
+			case Indium::TextureAccessType::Sample: access = "sample"; break;
+			case Indium::TextureAccessType::Read:
+			case Indium::TextureAccessType::Fetch: access = "read"; break;
+			case Indium::TextureAccessType::Write: access = "write"; break;
+			case Indium::TextureAccessType::ReadWrite: access = "read_write"; break;
+			default: return {};
+		}
+
+		// SPIR-V Dim: 0 1D, 1 2D, 2 3D, 3 Cube, 5 Buffer
+		if ((image.multisampled && image.dim != 1) || (image.arrayed && (image.dim == 2 || image.dim == 5))) {
+			return {};
+		}
+
+		std::string className;
+		if (binding.texelBuffer || image.dim == 5) {
+			className = "texture_buffer";
+		} else {
+			// mslc emits depth=2 ("unknown") on sampled color textures; only depth=1 on 2D/Cube is depth.
+			bool isDepth = (image.depth == 1) && (image.dim == 1 || image.dim == 3);
+			className = isDepth ? "depth" : "texture";
+			switch (image.dim) {
+				case 0: className += "1d"; break;
+				case 1: className += "2d"; break;
+				case 2: className += "3d"; break;
+				case 3: className += "cube"; break;
+				default: return {};
+			}
+			if (image.multisampled) {
+				className += "_ms";
+			}
+			if (image.arrayed && image.dim != 2) {
+				className += "_array";
+			}
+		}
+
+		return className + "<" + image.sampledType + ", " + access + ">";
 	}
 }
 
@@ -773,6 +835,16 @@ bool Indium::PrivateDevice::supportsPixelFormatMSAA(PixelFormat format, uint32_t
 	if (sampleCount == 0 || (sampleCount & (sampleCount - 1)) != 0) {
 		return false;
 	}
+	if (pixelFormatIsStencilView(format)) {
+		format = stencilViewParentFormat(format);
+	}
+	VkImageAspectFlags aspect = pixelFormatToVkImageAspectFlags(format);
+	if (aspect == VK_IMAGE_ASPECT_NONE_KHR) {
+		return false;
+	}
+	if (aspect == VK_IMAGE_ASPECT_COLOR_BIT && pixelFormatIsCompressed(format)) {
+		return false;
+	}
 	VkFormat vkFormat = VK_FORMAT_UNDEFINED;
 	try {
 		vkFormat = textureVkFormat(format);
@@ -782,13 +854,16 @@ bool Indium::PrivateDevice::supportsPixelFormatMSAA(PixelFormat format, uint32_t
 	if (vkFormat == VK_FORMAT_UNDEFINED) {
 		return false;
 	}
+	VkImageUsageFlags usage = (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+		? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+		: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	VkImageFormatProperties properties {};
 	VkResult res = DynamicVK::vkGetPhysicalDeviceImageFormatProperties(
 		_physicalDevice,
 		vkFormat,
 		VK_IMAGE_TYPE_2D,
 		VK_IMAGE_TILING_OPTIMAL,
-		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+		usage,
 		0,
 		&properties
 	);
@@ -803,65 +878,65 @@ uint32_t Indium::PrivateDevice::maxPerStageDescriptorSamplers() const {
 };
 
 Indium::Size Indium::PrivateDevice::sparseTileSize(TextureType textureType, PixelFormat pixelFormat, uint32_t sampleCount, size_t tileSizeInBytes) const {
-	if (sampleCount == 0 || tileSizeInBytes == 0 || pixelFormat == PixelFormat::Invalid) {
+	if (sampleCount == 0 || (sampleCount & (sampleCount - 1)) != 0 || tileSizeInBytes == 0 || pixelFormat == PixelFormat::Invalid) {
+		return { 0, 0, 0 };
+	}
+	if (textureType == TextureType::eTextureBuffer) {
+		return { 0, 0, 0 };
+	}
+	const PixelFormat originalFormat = pixelFormat;
+	VkImageAspectFlags queryAspect = pixelFormatToVkImageAspectFlags(pixelFormat);
+	if (pixelFormatIsStencilView(pixelFormat)) {
+		pixelFormat = stencilViewParentFormat(pixelFormat);
+	}
+	VkImageAspectFlags aspect = pixelFormatToVkImageAspectFlags(pixelFormat);
+	if (aspect == VK_IMAGE_ASPECT_NONE_KHR) {
 		return { 0, 0, 0 };
 	}
 	VkFormat vkFormat = VK_FORMAT_UNDEFINED;
+	VkImageType vkImgType = VK_IMAGE_TYPE_2D;
+	VkSampleCountFlagBits vkSamples = VK_SAMPLE_COUNT_1_BIT;
 	try {
 		vkFormat = textureVkFormat(pixelFormat);
+		vkImgType = textureTypeToVkImageType(textureType);
+		vkSamples = sampleCountToVk(sampleCount);
 	} catch (const BadEnumValue&) {
 		return { 0, 0, 0 };
 	}
-	size_t bytesPerPixel = pixelFormatToByteCount(pixelFormat);
-	if (vkFormat == VK_FORMAT_UNDEFINED || bytesPerPixel == 0) {
+	if (vkFormat == VK_FORMAT_UNDEFINED) {
 		return { 0, 0, 0 };
 	}
-	size_t texelsPerTile = tileSizeInBytes / (bytesPerPixel * sampleCount);
-	if (texelsPerTile == 0) {
-		return { 0, 0, 0 };
-	}
-	switch (textureType) {
-		case TextureType::e1D:
-		case TextureType::e1DArray:
-			return { texelsPerTile, 1, 1 };
-		case TextureType::e2D:
-		case TextureType::e2DArray:
-		case TextureType::e2DMultisample:
-		case TextureType::eCube:
-		case TextureType::eCubeArray:
-		case TextureType::e2DMultisampleArray: {
-			size_t w = 1;
-			size_t h = 1;
-			bool growWidth = true;
-			while (w * h * 2 <= texelsPerTile) {
-				if (growWidth) {
-					w *= 2;
-				} else {
-					h *= 2;
-				}
-				growWidth = !growWidth;
-			}
-			return { w, h, 1 };
-		}
-		case TextureType::e3D: {
-			size_t w = 1;
-			size_t h = 1;
-			size_t d = 1;
-			while (w * h * d * 2 <= texelsPerTile) {
-				if (w <= h && w <= d) {
-					w *= 2;
-				} else if (h <= d) {
-					h *= 2;
-				} else {
-					d *= 2;
+
+	const TexelBlock block = sparseTileBlock(originalFormat);
+
+	if (tileSizeInBytes == 65536 && vkImgType != VK_IMAGE_TYPE_1D && DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties.isAvailable()) {
+		VkImageUsageFlags usage = (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+			? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+			: VK_IMAGE_USAGE_SAMPLED_BIT;
+		uint32_t propCount = 0;
+		DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties(_physicalDevice, vkFormat, vkImgType, vkSamples, usage, VK_IMAGE_TILING_OPTIMAL, &propCount, nullptr);
+		if (propCount > 0) {
+			std::vector<VkSparseImageFormatProperties> props(propCount);
+			DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties(_physicalDevice, vkFormat, vkImgType, vkSamples, usage, VK_IMAGE_TILING_OPTIMAL, &propCount, props.data());
+			// a combined format's tile is of its depth plane, like sparseTileBlock() counts
+			const VkImageAspectFlags wanted = (queryAspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : queryAspect;
+			const VkSparseImageFormatProperties* chosen = nullptr;
+			for (uint32_t i = 0; i < propCount; ++i) {
+				if ((props[i].aspectMask & wanted) != 0 && props[i].imageGranularity.width > 0) {
+					chosen = &props[i];
+					break;
 				}
 			}
-			return { w, h, d };
+			if (!chosen && propCount > 0 && props[0].imageGranularity.width > 0) {
+				chosen = &props[0];
+			}
+			if (chosen) {
+				return sparseTileSizeInPixels({ chosen->imageGranularity.width, chosen->imageGranularity.height, chosen->imageGranularity.depth }, block);
+			}
 		}
-		case TextureType::eTextureBuffer:
-		default:
-			return { 0, 0, 0 };
 	}
+
+	return sparseTileSizeFromBytes(textureType, block, sampleCount, tileSizeInBytes);
 };
 
 size_t Indium::PrivateDevice::minimumLinearTextureAlignment(PixelFormat format) const {
@@ -1308,6 +1383,12 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		return fail("reflection describes no functions");
 	}
 
+	// the header is checked above, so what can fail is an instruction stream that is not one
+	auto spirvScan = scanSpirv(spirv, length);
+	if (!spirvScan) {
+		return fail("SPIR-V module is malformed");
+	}
+
 	for (const auto& [name, functionReflection]: reflection.functions) {
 		if (name.empty()) {
 			return fail("reflection describes a function with no name");
@@ -1386,6 +1467,72 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		}
 
 		functionInfo.embeddedSamplers = functionReflection.embeddedSamplers;
+
+		{
+			std::set<std::pair<ArgumentKind, size_t>> seenArguments;
+			const uint32_t execModel = spirvExecutionModelForFunctionType(functionReflection.functionType);
+			const auto entryIt = spirvScan->entryPoints.find({ execModel, name });
+			const SpirvEntryPoint* entry = entryIt != spirvScan->entryPoints.end() ? &entryIt->second : nullptr;
+
+			for (const auto& argument: functionReflection.arguments) {
+				if (static_cast<size_t>(argument.kind) > static_cast<size_t>(ArgumentKind::VertexInput)) {
+					return fail("function '" + name + "' has an argument of an unknown kind");
+				}
+				if (argument.kind == ArgumentKind::VertexInput && functionReflection.functionType != FunctionType::Vertex) {
+					return fail("function '" + name + "' is not a vertex function and has a vertex input argument");
+				}
+				if (!seenArguments.emplace(argument.kind, argument.index).second) {
+					return fail("function '" + name + "' has two arguments of the same kind with index " + std::to_string(argument.index));
+				}
+
+				ArgumentInfo resolved = argument;
+				if (resolved.typeName.empty()) {
+					if (resolved.kind == ArgumentKind::VertexInput && entry && resolved.index <= std::numeric_limits<uint32_t>::max()) {
+						if (auto type = entry->inputTypes.find(static_cast<uint32_t>(resolved.index)); type != entry->inputTypes.end()) {
+							resolved.typeName = type->second;
+						}
+					} else if (resolved.kind == ArgumentKind::Texture) {
+						// Several bindings can share a Metal texture index: a cube texture is sampled as a cube and
+						// fetched as a 2D array, say. The argument is declared as the type the texture is used as,
+						// not as one of the images a fetch reads it through, so the bindings that do not fetch go first.
+						std::vector<const BindingDescriptor*> candidates;
+						for (const auto& binding: functionReflection.bindings) {
+							if (binding.type == BindingType::Texture && binding.index == resolved.index) {
+								candidates.push_back(&binding);
+							}
+						}
+						std::stable_partition(candidates.begin(), candidates.end(), [](const BindingDescriptor* binding) {
+							return binding->textureAccessType != TextureAccessType::Fetch;
+						});
+						for (const auto* binding: candidates) {
+							if (binding->internalIndex > std::numeric_limits<uint32_t>::max()) {
+								continue;
+							}
+							const auto key = static_cast<uint32_t>(binding->internalIndex);
+							const SpirvImageType* image = nullptr;
+							if (entry) {
+								if (auto found = entry->images.find(key); found != entry->images.end()) {
+									image = &found->second;
+								}
+							}
+							// a module before SPIR-V 1.4 does not list its resources in the entry point's interface
+							if (!image && spirvScan->version < 0x00010400u) {
+								if (auto found = spirvScan->moduleImages.find(key); found != spirvScan->moduleImages.end()) {
+									image = &found->second;
+								}
+							}
+							if (image) {
+								resolved.typeName = formatSpirvTextureTypeName(*image, *binding);
+								if (!resolved.typeName.empty()) {
+									break;
+								}
+							}
+						}
+					}
+				}
+				functionInfo.arguments.push_back(std::move(resolved));
+			}
+		}
 
 		{
 			std::unordered_set<std::string> interfaceNames;

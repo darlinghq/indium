@@ -4,13 +4,17 @@
 //  - an attachment is only discarded by a Clear; after a DontCare pass its contents are whatever
 //    the earlier pass left (Metal leaves them undefined, so preserving them is conforming);
 //  - a pass may have only a depth attachment, or a gap in its color attachments;
-//  - depth and stencil may be attached together from one combined-format texture.
+//  - depth and stencil may be attached together from one combined-format texture;
+//  - a descriptor that was default-initialized (a local `Indium::RenderPassDescriptor descriptor;` leaves
+//    members without an initializer indeterminate) has Metal's defaults.
 
 #include <indium/indium.hpp>
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -65,10 +69,48 @@ bool allPixels(Indium::Texture* texture, uint32_t rgba) {
 	return true;
 }
 
+// Makes a T the way `T t;` does, in memory that held something else before: whatever a constructor leaves
+// alone is not zero.
+template<typename T>
+struct DefaultInitialized {
+	alignas(T) unsigned char storage[sizeof(T)];
+
+	DefaultInitialized() {
+		std::memset(storage, 0xaa, sizeof(storage));
+		new (storage) T;
+	}
+
+	~DefaultInitialized() {
+		get().~T();
+	}
+
+	T& get() {
+		return *std::launder(reinterpret_cast<T*>(storage));
+	}
+};
+
 }
 
 int main() {
 	Indium::init(nullptr, 0, false);
+
+	{
+		DefaultInitialized<Indium::RenderPassDescriptor> pass;
+		const auto& descriptor = pass.get();
+		report(descriptor.renderTargetWidth == 0 && descriptor.renderTargetHeight == 0 &&
+				descriptor.renderTargetArrayLength == 0 && descriptor.defaultRasterSampleCount == 0 &&
+				descriptor.tileWidth == 0 && descriptor.tileHeight == 0 &&
+				descriptor.imageblockSampleLength == 0 && descriptor.threadgroupMemoryLength == 0,
+			"a default-initialized RenderPassDescriptor has no sizes");
+
+		DefaultInitialized<Indium::RenderPassDepthAttachmentDescriptor> depth;
+		report(depth.get().clearDepth == 1.0 && depth.get().depthResolveFilter == Indium::MultisampleDepthResolveFilter::Sample0,
+			"a default-initialized depth attachment clears to 1 and resolves with sample 0");
+
+		DefaultInitialized<Indium::RenderPassStencilAttachmentDescriptor> stencil;
+		report(stencil.get().clearStencil == 0 && stencil.get().stencilResolveFilter == Indium::MultisampleStencilResolveFilter::Sample0,
+			"a default-initialized stencil attachment clears to 0 and resolves with sample 0");
+	}
 
 	{
 		auto device = Indium::createSystemDefaultDevice();
