@@ -12,6 +12,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -92,19 +93,14 @@ int main() {
 			auto sizeIs = [](Indium::Size got, size_t w, size_t h, size_t d) {
 				return got.width == w && got.height == h && got.depth == d;
 			};
-			// Vulkan: 128x64 blocks of 4x4 texels
-			report(sizeIs(Indium::sparseTileSizeInPixels({ 128, 64, 1 }, Indium::sparseTileBlock(PixelFormat::BC1_RGBA)), 512, 256, 1),
-				"a granularity in compressed blocks becomes pixels");
-			report(sizeIs(Indium::sparseTileSizeInPixels({ 128, 128, 1 }, Indium::sparseTileBlock(PixelFormat::RGBA8Unorm)), 128, 128, 1),
-				"a granularity in texels stays as it is");
-
 			const size_t tile = 65536;
 			report(sizeIs(Indium::sparseTileSizeFromBytes(TextureType::e2D, Indium::sparseTileBlock(PixelFormat::RGBA8Unorm), 1, tile), 128, 128, 1),
 				"the computed tile of RGBA8Unorm 2D is 128x128");
 			report(sizeIs(Indium::sparseTileSizeFromBytes(TextureType::e2D, Indium::sparseTileBlock(PixelFormat::RGBA8Unorm), 4, tile), 64, 64, 1),
 				"the computed tile of RGBA8Unorm 2D at 4 samples is 64x64");
-			report(sizeIs(Indium::sparseTileSizeFromBytes(TextureType::e3D, Indium::sparseTileBlock(PixelFormat::RGBA8Unorm), 1, tile), 32, 32, 16),
-				"the computed tile of RGBA8Unorm 3D is 32x32x16");
+			// QUIRK pinned here: a 3D texture's tile is a 2D tile one slice deep (see sparseTileSizeFromBytes)
+			report(sizeIs(Indium::sparseTileSizeFromBytes(TextureType::e3D, Indium::sparseTileBlock(PixelFormat::RGBA8Unorm), 1, tile), 128, 128, 1),
+				"the tile of a 3D texture is one slice deep");
 			report(sizeIs(Indium::sparseTileSizeFromBytes(TextureType::e1D, Indium::sparseTileBlock(PixelFormat::RGBA8Unorm), 1, tile), 16384, 1, 1),
 				"the computed tile of RGBA8Unorm 1D is 16384x1");
 			report(sizeIs(Indium::sparseTileSizeFromBytes(TextureType::e2D, Indium::sparseTileBlock(PixelFormat::BC1_RGBA), 1, tile), 512, 256, 1),
@@ -126,63 +122,55 @@ int main() {
 		report(device->supportsPixelFormatMSAA(Indium::PixelFormat::X32_Stencil8, 4) == (depth4Supported && stencil4Supported), "X32_Stencil8 4x MSAA matches depth/stencil limits");
 		report(!device->supportsPixelFormatMSAA(Indium::PixelFormat::BC1_RGBA, 4), "BC1_RGBA does not support 4x MSAA");
 
-		auto checkTile = [&](Indium::TextureType type, Indium::PixelFormat fmt, const char* label, Indium::Size fallbackExpected, uint32_t blockWidth, uint32_t blockHeight) {
-			auto got = device->sparseTileSize(type, fmt, 1, 65536);
-			bool hasDriverSparse = false;
-			Indium::Size driverGranularity { 0, 0, 0 };
-			if (Indium::DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties.isAvailable()) {
-				uint32_t propCount = 0;
-				VkFormat vkFmt = VK_FORMAT_D32_SFLOAT;
-				VkImageAspectFlags queryAspect = VK_IMAGE_ASPECT_COLOR_BIT;
-				if (fmt == Indium::PixelFormat::RGBA8Unorm) {
-					vkFmt = VK_FORMAT_R8G8B8A8_UNORM;
-				} else if (fmt == Indium::PixelFormat::BC1_RGBA) {
-					vkFmt = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
-				} else if (fmt == Indium::PixelFormat::Depth32Float) {
-					vkFmt = VK_FORMAT_D32_SFLOAT;
-					queryAspect = VK_IMAGE_ASPECT_DEPTH_BIT;
-				} else if (fmt == Indium::PixelFormat::Stencil8) {
-					vkFmt = VK_FORMAT_S8_UINT;
-					queryAspect = VK_IMAGE_ASPECT_STENCIL_BIT;
-				} else if (fmt == Indium::PixelFormat::X32_Stencil8) {
-					vkFmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
-					queryAspect = VK_IMAGE_ASPECT_STENCIL_BIT;
-				}
-				VkImageUsageFlags usage = (queryAspect != VK_IMAGE_ASPECT_COLOR_BIT)
-					? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-					: VK_IMAGE_USAGE_SAMPLED_BIT;
-				Indium::DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties(physicalDevice, vkFmt, VK_IMAGE_TYPE_2D, VK_SAMPLE_COUNT_1_BIT, usage, VK_IMAGE_TILING_OPTIMAL, &propCount, nullptr);
-				if (propCount > 0) {
-					std::vector<VkSparseImageFormatProperties> props(propCount);
-					Indium::DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties(physicalDevice, vkFmt, VK_IMAGE_TYPE_2D, VK_SAMPLE_COUNT_1_BIT, usage, VK_IMAGE_TILING_OPTIMAL, &propCount, props.data());
-					const VkSparseImageFormatProperties* chosen = nullptr;
-					for (uint32_t i = 0; i < propCount; ++i) {
-						if ((props[i].aspectMask & queryAspect) != 0 && props[i].imageGranularity.width > 0) {
-							chosen = &props[i];
-							break;
-						}
-					}
-					if (!chosen && propCount > 0 && props[0].imageGranularity.width > 0) {
-						chosen = &props[0];
-					}
-					if (chosen) {
-						hasDriverSparse = true;
-						driverGranularity = { chosen->imageGranularity.width, chosen->imageGranularity.height, chosen->imageGranularity.depth };
-					}
-				}
+		// The tile of a sparse texture is a function of the format's block size, the sample count and the page, whatever the
+		// device's own sparse granularity is. Expected values are what an Apple M2 (macOS 27.0.1) answers for
+		// sparseTileSizeWithTextureType:pixelFormat:sampleCount:sparsePageSize: with the 16 KB and 64 KB pages
+		// (mac-probes p1_sparse): the plane that decides a combined depth-stencil format's tile is the depth plane, a
+		// compressed format counts blocks, a stencil view and Stencil8 are 1 byte a texel.
+		{
+			using Indium::PixelFormat;
+			using Indium::TextureType;
+			auto sizeIs = [](Indium::Size got, size_t w, size_t h, size_t d) {
+				return got.width == w && got.height == h && got.depth == d;
+			};
+			struct Tile { TextureType type; PixelFormat format; uint32_t samples; size_t page; size_t w, h, d; const char* name; };
+			const Tile tiles[] = {
+				{ TextureType::e2D, PixelFormat::R8Unorm, 1, 16384, 128, 128, 1, "R8Unorm 16 KB" },
+				{ TextureType::e2D, PixelFormat::A8Unorm, 1, 65536, 256, 256, 1, "A8Unorm 64 KB" },
+				{ TextureType::e2D, PixelFormat::RGBA8Unorm, 1, 16384, 64, 64, 1, "RGBA8Unorm 16 KB" },
+				{ TextureType::e2D, PixelFormat::RGBA8Unorm, 1, 65536, 128, 128, 1, "RGBA8Unorm 64 KB" },
+				{ TextureType::e2D, PixelFormat::RGBA8Unorm, 4, 65536, 64, 64, 1, "RGBA8Unorm 4 samples 64 KB" },
+				{ TextureType::e2DMultisample, PixelFormat::RGBA8Unorm, 2, 16384, 64, 32, 1, "RGBA8Unorm 2 samples 16 KB" },
+				{ TextureType::e2D, PixelFormat::RGBA16Float, 1, 65536, 128, 64, 1, "RGBA16Float 64 KB" },
+				{ TextureType::e2D, PixelFormat::RGBA32Float, 1, 65536, 64, 64, 1, "RGBA32Float 64 KB" },
+				{ TextureType::e2D, PixelFormat::Depth16Unorm, 1, 65536, 256, 128, 1, "Depth16Unorm 64 KB" },
+				{ TextureType::e2D, PixelFormat::Depth32Float, 1, 16384, 64, 64, 1, "Depth32Float 16 KB" },
+				{ TextureType::e2D, PixelFormat::Depth32Float, 1, 65536, 128, 128, 1, "Depth32Float 64 KB" },
+				{ TextureType::e2D, PixelFormat::Stencil8, 1, 65536, 256, 256, 1, "Stencil8 64 KB" },
+				{ TextureType::e2D, PixelFormat::Depth32Float_Stencil8, 1, 16384, 64, 64, 1, "Depth32Float_Stencil8 16 KB is the depth plane's" },
+				{ TextureType::e2D, PixelFormat::Depth32Float_Stencil8, 1, 65536, 128, 128, 1, "Depth32Float_Stencil8 64 KB is the depth plane's" },
+				{ TextureType::e2D, PixelFormat::X32_Stencil8, 1, 16384, 128, 128, 1, "X32_Stencil8 16 KB is the stencil plane's" },
+				{ TextureType::e2D, PixelFormat::X32_Stencil8, 1, 65536, 256, 256, 1, "X32_Stencil8 64 KB is the stencil plane's" },
+				{ TextureType::e2DMultisample, PixelFormat::Depth32Float_Stencil8, 4, 65536, 64, 64, 1, "Depth32Float_Stencil8 4 samples 64 KB" },
+				{ TextureType::e2D, PixelFormat::BC1_RGBA, 1, 16384, 256, 128, 1, "BC1_RGBA 16 KB" },
+				{ TextureType::e2D, PixelFormat::BC1_RGBA, 1, 65536, 512, 256, 1, "BC1_RGBA 64 KB" },
+				{ TextureType::e2D, PixelFormat::BC7_RGBAUnorm, 1, 65536, 256, 256, 1, "BC7_RGBAUnorm 64 KB" },
+				{ TextureType::e2D, PixelFormat::ETC2_RGB8, 1, 65536, 512, 256, 1, "ETC2_RGB8 64 KB" },
+				{ TextureType::e2D, PixelFormat::EAC_R11Unorm, 1, 65536, 512, 256, 1, "EAC_R11Unorm 64 KB" },
+				{ TextureType::e2D, PixelFormat::ASTC_4x4_LDR, 1, 65536, 256, 256, 1, "ASTC_4x4_LDR 64 KB" },
+				{ TextureType::e2D, PixelFormat::ASTC_8x8_LDR, 1, 65536, 512, 512, 1, "ASTC_8x8_LDR 64 KB" },
+				{ TextureType::e2D, PixelFormat::PVRTC_RGBA_4BPP, 1, 16384, 256, 128, 1, "PVRTC_RGBA_4BPP 16 KB" },
+				{ TextureType::e2D, PixelFormat::PVRTC_RGBA_4BPP, 1, 65536, 512, 256, 1, "PVRTC_RGBA_4BPP 64 KB" },
+				{ TextureType::e3D, PixelFormat::RGBA8Unorm, 1, 16384, 64, 64, 1, "RGBA8Unorm 3D 16 KB" },
+				{ TextureType::e3D, PixelFormat::BC1_RGBA, 1, 65536, 512, 256, 1, "BC1_RGBA 3D 64 KB" },
+			};
+			for (const auto& t : tiles) {
+				auto got = device->sparseTileSize(t.type, t.format, t.samples, t.page);
+				report(got.width == t.w && got.height == t.h && got.depth == t.d, (std::string("sparseTileSize ") + t.name).c_str());
 			}
-			// Vulkan counts a compressed format's tile in blocks, Metal in pixels; the block extents are the table's
-			Indium::Size expected = hasDriverSparse
-				? Indium::Size { driverGranularity.width * blockWidth, driverGranularity.height * blockHeight, driverGranularity.depth }
-				: fallbackExpected;
-			report(got.width == expected.width && got.height == expected.height && got.depth == expected.depth, label);
-		};
-		checkTile(Indium::TextureType::e2D, Indium::PixelFormat::RGBA8Unorm, "sparseTileSize RGBA8Unorm 2D 64KB", { 128, 128, 1 }, 1, 1);
-		checkTile(Indium::TextureType::e2D, Indium::PixelFormat::BC1_RGBA, "sparseTileSize BC1_RGBA 2D 64KB", { 512, 256, 1 }, 4, 4);
-		checkTile(Indium::TextureType::e2D, Indium::PixelFormat::Depth32Float, "sparseTileSize Depth32Float 2D 64KB", { 128, 128, 1 }, 1, 1);
-		checkTile(Indium::TextureType::e2D, Indium::PixelFormat::Stencil8, "sparseTileSize Stencil8 2D 64KB", { 256, 256, 1 }, 1, 1);
-		// a stencil view is a tile of the stencil plane, 1 byte a texel, like Stencil8
-		checkTile(Indium::TextureType::e2D, Indium::PixelFormat::X32_Stencil8, "sparseTileSize X32_Stencil8 2D 64KB", { 256, 256, 1 }, 1, 1);
+			report(sizeIs(device->sparseTileSize(TextureType::e2D, PixelFormat::Invalid, 1, 65536), 0, 0, 0), "an invalid format has no sparse tile");
+			report(sizeIs(device->sparseTileSize(TextureType::e2D, PixelFormat::RGBA8Unorm, 3, 65536), 0, 0, 0), "a sample count that is not a power of two has no sparse tile");
+		}
 
 		const auto& limits = properties.properties.limits;
 		auto threads = device->maxThreadsPerThreadgroup();
