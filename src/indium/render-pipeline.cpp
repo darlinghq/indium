@@ -107,13 +107,17 @@ struct Indium::PrivateRenderPipelineState::PipelineRecipe {
 	VkGraphicsPipelineCreateInfo pipelineCreateInfo {};
 
 	// a topology class is 0 for points, 1 for lines and 2 for triangles
-	VkPipeline create(Indium::PrivateDevice& device, size_t topologyClass, bool lines, bool clamp) {
+	// `renderPass` is the one the pipeline is made for: any pass compatible with the one the recipe was first made
+	// for does, and unlike that one, which the encoder that made it may have destroyed since, the pass of the
+	// draw that asks is alive
+	VkPipeline create(Indium::PrivateDevice& device, size_t topologyClass, bool lines, bool clamp, VkRenderPass renderPass) {
 		static constexpr VkPrimitiveTopology topologies[3] = {
 			VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
 		};
 		inputAssemblyState.topology = topologies[topologyClass];
 		rasterizationState.polygonMode = lines ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
 		rasterizationState.depthClampEnable = clamp ? VK_TRUE : VK_FALSE;
+		pipelineCreateInfo.renderPass = renderPass;
 
 		VkPipeline pipeline = VK_NULL_HANDLE;
 		if (device.createGraphicsPipeline(pipelineCreateInfo, &pipeline) != VK_SUCCESS) {
@@ -336,7 +340,7 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 	// the default fill mode and depth clip mode: the other combinations are created when a draw needs them
 	PipelineArray pipelines {};
 	for (size_t topologyClass = 0; topologyClass < pipelines.size(); ++topologyClass) {
-		pipelines[topologyClass] = recipe->create(*_privateDevice, topologyClass, false, false);
+		pipelines[topologyClass] = recipe->create(*_privateDevice, topologyClass, false, false, compatibleRenderPass);
 		if (pipelines[topologyClass] == VK_NULL_HANDLE) {
 			// the default pipelines are the ones every draw can use, so there is nothing to fall back to
 			abort();
@@ -372,7 +376,7 @@ void Indium::PrivateRenderPipelineState::destroyVariantsLocked(PassClass& passCl
 	passClass.variants.clear();
 };
 
-VkPipeline Indium::PrivateRenderPipelineState::pipelineFor(size_t topologyClass, bool lines, bool clamp, bool inputAttachments) {
+VkPipeline Indium::PrivateRenderPipelineState::pipelineFor(size_t topologyClass, bool lines, bool clamp, bool inputAttachments, VkRenderPass renderPass) {
 	std::unique_lock lock(_mutex);
 	auto& passClass = _passClasses[inputAttachments ? 1 : 0];
 
@@ -392,7 +396,7 @@ VkPipeline Indium::PrivateRenderPipelineState::pipelineFor(size_t topologyClass,
 	}
 
 	// a variant that cannot be made is remembered as such, and the draw uses the default pipeline
-	VkPipeline variant = passClass.recipe->create(*_privateDevice, topologyClass, lines, clamp);
+	VkPipeline variant = passClass.recipe->create(*_privateDevice, topologyClass, lines, clamp, renderPass);
 	passClass.variants.emplace(key, variant);
 	return variant != VK_NULL_HANDLE ? variant : passClass.pipelines[topologyClass];
 };
