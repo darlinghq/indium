@@ -14,3 +14,4 @@ compile_commands.*.json
 !test/parallel-render/textured.spv
 *.air
 *.bak
+!test/mslc-argument-reflection/shaders.spv
