@@ -288,6 +288,13 @@ void Indium::PrivateCommandBuffer::commit() {
 						privateTexture->precommit(shared_from_this());
 					}
 				}
+			} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
+				// a drawable that a kernel wrote has the same work to do as one that was rendered to
+				for (const auto& texture: computeEncoder->usedTextures()) {
+					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
+						privateTexture->precommit(shared_from_this());
+					}
+				}
 			}
 
 			// TODO: same for other encoders
@@ -459,6 +466,14 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 					readWriteTextures.push_back(tex);
 				}
 			}
+		} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
+			// a kernel can write the textures it was given if they were made with ShaderWrite usage
+			for (const auto& tex : computeEncoder->usedTextures()) {
+				auto& textures = (tex->usage() & TextureUsage::ShaderWrite) != TextureUsage::Unknown ? readWriteTextures : readOnlyTextures;
+				if (std::find(textures.begin(), textures.end(), tex) == textures.end()) {
+					textures.push_back(tex);
+				}
+			}
 		}
 
 		// TODO: implement this for other encoders (we need to synchronize those texture accesses as well)
@@ -494,7 +509,7 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 		// Only textures something else presents consume the presentation semaphore. Signaling
 		// one that is never waited on would leave it signaled when it is reused.
 		std::shared_ptr<BinarySemaphore> sema;
-		if (!std::dynamic_pointer_cast<ConcreteTexture>(privateTexture)) {
+		if (privateTexture->isPresentable()) {
 			sema = _privateDevice->getWrappedBinarySemaphore(privateTexture->needsExportablePresentationSemaphore());
 			privateTexture->beginUpdatingPresentationSemaphore(sema);
 		}

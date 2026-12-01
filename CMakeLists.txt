@@ -50,6 +50,7 @@ endif()
 set(indium_sources
 	src/indium/blit-command-encoder.cpp
 	src/indium/buffer.cpp
+	src/indium/cache-files.cpp
 	src/indium/command-buffer.cpp
 	src/indium/command-encoder.cpp
 	src/indium/command-queue.cpp
@@ -81,6 +82,8 @@ set(indium_sources
 	src/indium/visibility-results.cpp
 	src/indium/texture-upload.cpp
 	src/indium/translation-cache.cpp
+	src/indium/translation-record.cpp
+	src/indium/translation-store.cpp
 )
 
 set(iridium_sources
@@ -89,6 +92,35 @@ set(iridium_sources
 	src/iridium/iridium.cpp
 	src/iridium/spirv.cpp
 )
+
+# What a translation depends on, for the translation store (cmake/translator-id.cmake): the id of libiridium, which
+# libiridium reports itself so that a rebuilt libiridium changes it whatever libindium is, and the id of the
+# record encoder in libindium.
+function(indium_generate_id target macro header)
+	set(inputs ${ARGN})
+	set(flags "${CMAKE_CXX_FLAGS}|${CMAKE_CXX_FLAGS_DEBUG}|${CMAKE_CXX_FLAGS_RELEASE}|${CMAKE_CXX_FLAGS_RELWITHDEBINFO}|${CMAKE_CXX_FLAGS_MINSIZEREL}|$<CONFIG>|$<JOIN:$<TARGET_PROPERTY:${target},COMPILE_OPTIONS>,|>|$<JOIN:$<TARGET_PROPERTY:${target},COMPILE_DEFINITIONS>,|>")
+	add_custom_command(
+		OUTPUT "${header}"
+		COMMAND "${CMAKE_COMMAND}" "-DINPUTS=${inputs}" "-DLLVM_VERSION=${LLVM_PACKAGE_VERSION}" "-DFLAGS=${flags}" "-DMACRO=${macro}" "-DOUTPUT=${header}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/translator-id.cmake"
+		DEPENDS ${inputs} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/translator-id.cmake"
+		VERBATIM
+	)
+endfunction()
+
+file(GLOB indium_iridium_inputs CONFIGURE_DEPENDS
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/iridium/*.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/private-include/iridium/*.hpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/include/iridium/*.hpp"
+)
+set(indium_iridium_id_header "${CMAKE_CURRENT_BINARY_DIR}/generated/iridium/iridium-id.hpp")
+indium_generate_id(iridium INDIUM_TRANSLATOR_ID "${indium_iridium_id_header}" ${indium_iridium_inputs})
+list(APPEND iridium_sources "${indium_iridium_id_header}")
+
+set(indium_record_id_header "${CMAKE_CURRENT_BINARY_DIR}/generated/indium/record-id.hpp")
+indium_generate_id(indium INDIUM_RECORD_ID "${indium_record_id_header}"
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/indium/translation-record.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/private-include/indium/translation-record.private.hpp")
+list(APPEND indium_sources "${indium_record_id_header}")
 
 if (DARLING)
 	set(DYLIB_INSTALL_NAME "/usr/lib/darling/libindium.dylib")
@@ -160,6 +192,7 @@ target_include_directories(indium_kit_private INTERFACE
 target_include_directories(indium PRIVATE
 	${Vulkan_INCLUDE_DIRS}
 	private-include
+	"${CMAKE_CURRENT_BINARY_DIR}/generated/indium"
 )
 
 target_include_directories(indium_kit PRIVATE
@@ -169,6 +202,7 @@ target_include_directories(indium_kit PRIVATE
 target_include_directories(iridium PRIVATE
 	private-include
 	${LLVM_INCLUDE_DIRS}
+	"${CMAKE_CURRENT_BINARY_DIR}/generated/iridium"
 )
 
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})

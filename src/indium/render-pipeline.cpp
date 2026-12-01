@@ -107,13 +107,16 @@ struct Indium::PrivateRenderPipelineState::PipelineRecipe {
 	VkGraphicsPipelineCreateInfo pipelineCreateInfo {};
 
 	// a topology class is 0 for points, 1 for lines and 2 for triangles
-	VkPipeline create(Indium::PrivateDevice& device, size_t topologyClass, bool lines, bool clamp) {
+	// `renderPass` is the one the draw that asks for the pipeline is made in: any pass compatible with the one the
+	// recipe was first made for does, and unlike that one it is known to be alive
+	VkPipeline create(Indium::PrivateDevice& device, size_t topologyClass, bool lines, bool clamp, VkRenderPass renderPass) {
 		static constexpr VkPrimitiveTopology topologies[3] = {
 			VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
 		};
 		inputAssemblyState.topology = topologies[topologyClass];
 		rasterizationState.polygonMode = lines ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
 		rasterizationState.depthClampEnable = clamp ? VK_TRUE : VK_FALSE;
+		pipelineCreateInfo.renderPass = renderPass;
 
 		VkPipeline pipeline = VK_NULL_HANDLE;
 		if (device.createGraphicsPipeline(pipelineCreateInfo, &pipeline) != VK_SUCCESS) {
@@ -127,13 +130,7 @@ Indium::PrivateRenderPipelineState::~PrivateRenderPipelineState() {
 	std::unique_lock lock(_mutex);
 	for (auto& passClass: _passClasses) {
 		destroyVariantsLocked(passClass);
-
-		if (passClass.pipelines[0]) {
-			for (auto& pipeline: passClass.pipelines) {
-				DynamicVK::vkDestroyPipeline(_privateDevice->device(), pipeline, nullptr);
-				pipeline = VK_NULL_HANDLE;
-			}
-		}
+		destroyPipelinesLocked(passClass);
 	}
 
 	if (_pipelineLayout) {
@@ -143,22 +140,20 @@ Indium::PrivateRenderPipelineState::~PrivateRenderPipelineState() {
 };
 
 void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibleRenderPass, bool force, bool inputAttachments) {
+	// without VK_FORMAT_A8_UNORM_KHR an A8Unorm attachment is the red channel of an R8 image (see PrivateDevice::textureVkFormat)
+	auto a8UnormIsStoredAsR8 = [this](PixelFormat format) {
+		return format == PixelFormat::A8Unorm && !_privateDevice->nativeA8UnormEnabled();
+	};
 	std::unique_lock lock(_mutex);
 	auto& passClass = _passClasses[inputAttachments ? 1 : 0];
 
-	if (!force && passClass.pipelines[0]) {
+	if (!force && passClass.recipe) {
 		// assumes that the current pipeline is compatible with the given render pass
 		return;
 	}
 
 	destroyVariantsLocked(passClass);
-
-	if (passClass.pipelines[0]) {
-		for (auto& pipeline: passClass.pipelines) {
-			DynamicVK::vkDestroyPipeline(_privateDevice->device(), pipeline, nullptr);
-			pipeline = VK_NULL_HANDLE;
-		}
-	}
+	destroyPipelinesLocked(passClass);
 
 	auto recipe = std::make_shared<PipelineRecipe>();
 
@@ -188,6 +183,10 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 		std::vector<OutputClamp> clamps;
 		for (size_t i = 0; i < _colorAttachments.size(); ++i) {
 			const auto& attachment = _colorAttachments[i];
+			if (a8UnormIsStoredAsR8(attachment.pixelFormat)) {
+				clamps.push_back({ static_cast<uint32_t>(i), {}, {}, true });
+				continue;
+			}
 			if (attachment.blendingEnabled && pixelFormatIsExtendedRange(attachment.pixelFormat)) {
 				bool srgb = ExtendedRange::isSRGB(attachment.pixelFormat);
 				float low = ExtendedRange::decodeColor(0, srgb), high = ExtendedRange::decodeColor(ExtendedRange::maxRenderedCode, srgb);
@@ -266,6 +265,29 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 		tmp.dstAlphaBlendFactor = blendFactorToVkBlendFactor(colorInfo.destinationAlphaBlendFactor);
 		tmp.alphaBlendOp = blendOperationToVkBlendOp(colorInfo.alphaBlendOperation);
 		tmp.colorWriteMask = colorWriteMaskToVkColorComponentFlags(colorInfo.writeMask);
+		if (a8UnormIsStoredAsR8(colorInfo.pixelFormat)) {
+			// An A8Unorm texture is the red channel of an R8 image: what Metal blends and masks as alpha is the red of the
+			// image, so the alpha equation is the color equation of the attachment and the alpha bit of the write mask is the
+			// red bit (the fragment's alpha is moved into the red of the output, see OutputClamp::alphaToRed).
+			// A factor of the alpha equation, as the colour equation of the red channel evaluates it: the destination's alpha
+			// is its red, SRC_ALPHA_SATURATE is 1 for the alpha component (it is min(As, 1 - Ad) for the colour ones), and the
+			// blend constants' alpha is what a factor that names the constant means for the alpha component. The factors on
+			// the source are right as they are: the output's alpha stays in its alpha and is also in its red.
+			auto alphaFactorAsRed = [](VkBlendFactor factor) {
+				switch (factor) {
+					case VK_BLEND_FACTOR_DST_ALPHA: return VK_BLEND_FACTOR_DST_COLOR;
+					case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+					case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return VK_BLEND_FACTOR_ONE;
+					case VK_BLEND_FACTOR_CONSTANT_COLOR: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+					case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+					default: return factor;
+				}
+			};
+			tmp.srcColorBlendFactor = alphaFactorAsRed(tmp.srcAlphaBlendFactor);
+			tmp.dstColorBlendFactor = alphaFactorAsRed(tmp.dstAlphaBlendFactor);
+			tmp.colorBlendOp = tmp.alphaBlendOp;
+			tmp.colorWriteMask = (colorInfo.writeMask & ColorWriteMask::Alpha) != ColorWriteMask::None ? VK_COLOR_COMPONENT_R_BIT : 0;
+		}
 		// an attachment slot without a format has nothing to write to
 		if (colorInfo.pixelFormat == PixelFormat::Invalid) {
 			tmp.colorWriteMask = 0;
@@ -330,21 +352,11 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 	pipelineCreateInfo.renderPass = compatibleRenderPass;
 
 	// we can set the primitive topology dynamically, but unfortunately, we can only set it for a different topology
-	// in the same topology class that the pipeline was created for. this means we need to create 3 pipelines
-	// (one for each topology class) rather than 5 (one for each primitive topology).
-
-	// the default fill mode and depth clip mode: the other combinations are created when a draw needs them
-	PipelineArray pipelines {};
-	for (size_t topologyClass = 0; topologyClass < pipelines.size(); ++topologyClass) {
-		pipelines[topologyClass] = recipe->create(*_privateDevice, topologyClass, false, false);
-		if (pipelines[topologyClass] == VK_NULL_HANDLE) {
-			// the default pipelines are the ones every draw can use, so there is nothing to fall back to
-			abort();
-		}
-	}
-
+	// in the same topology class that the pipeline was created for. this means we need up to 3 pipelines
+	// (one for each topology class) rather than 5 (one for each primitive topology). A driver compiles the shaders
+	// for each of them, and most pipeline states only ever draw one class of primitives (triangles), so each is made
+	// when the first draw of its class asks for it (pipelineFor()), together with the other fill and depth clip modes.
 	passClass.recipe = std::move(recipe);
-	passClass.pipelines = pipelines;
 };
 
 std::string Indium::PrivateRenderPipelineState::timingName() const {
@@ -363,6 +375,15 @@ const Indium::FunctionInfo& Indium::PrivateRenderPipelineState::fragmentFunction
 	return _fragmentFunction->functionInfo();
 };
 
+void Indium::PrivateRenderPipelineState::destroyPipelinesLocked(PassClass& passClass) {
+	for (auto& pipeline: passClass.pipelines) {
+		if (pipeline != VK_NULL_HANDLE) {
+			DynamicVK::vkDestroyPipeline(_privateDevice->device(), pipeline, nullptr);
+			pipeline = VK_NULL_HANDLE;
+		}
+	}
+};
+
 void Indium::PrivateRenderPipelineState::destroyVariantsLocked(PassClass& passClass) {
 	for (auto& [key, pipeline]: passClass.variants) {
 		if (pipeline != VK_NULL_HANDLE) {
@@ -372,7 +393,7 @@ void Indium::PrivateRenderPipelineState::destroyVariantsLocked(PassClass& passCl
 	passClass.variants.clear();
 };
 
-VkPipeline Indium::PrivateRenderPipelineState::pipelineFor(size_t topologyClass, bool lines, bool clamp, bool inputAttachments) {
+VkPipeline Indium::PrivateRenderPipelineState::pipelineFor(size_t topologyClass, bool lines, bool clamp, bool inputAttachments, VkRenderPass renderPass) {
 	std::unique_lock lock(_mutex);
 	auto& passClass = _passClasses[inputAttachments ? 1 : 0];
 
@@ -380,19 +401,34 @@ VkPipeline Indium::PrivateRenderPipelineState::pipelineFor(size_t topologyClass,
 	lines = lines && topologyClass == 2 && _privateDevice->fillModeNonSolidEnabled();
 	clamp = clamp && _privateDevice->depthClampEnabled();
 
+	if (!passClass.recipe) {
+		// recreatePipeline() has not been called for this class of passes, so there is nothing to draw with
+		abort();
+	}
+
+	// the default fill mode and depth clip mode of the class: the other combinations are variants of it
+	VkPipeline& defaultPipeline = passClass.pipelines[topologyClass];
+	if (defaultPipeline == VK_NULL_HANDLE) {
+		defaultPipeline = passClass.recipe->create(*_privateDevice, topologyClass, false, false, renderPass);
+		if (defaultPipeline == VK_NULL_HANDLE) {
+			// the default pipelines are the ones every draw can use, so there is nothing to fall back to
+			abort();
+		}
+	}
+
 	if (!lines && !clamp) {
-		return passClass.pipelines[topologyClass];
+		return defaultPipeline;
 	}
 
 	uint32_t key = static_cast<uint32_t>(topologyClass) | (lines ? 4u : 0u) | (clamp ? 8u : 0u);
 
 	auto found = passClass.variants.find(key);
 	if (found != passClass.variants.end()) {
-		return found->second != VK_NULL_HANDLE ? found->second : passClass.pipelines[topologyClass];
+		return found->second != VK_NULL_HANDLE ? found->second : defaultPipeline;
 	}
 
 	// a variant that cannot be made is remembered as such, and the draw uses the default pipeline
-	VkPipeline variant = passClass.recipe->create(*_privateDevice, topologyClass, lines, clamp);
+	VkPipeline variant = passClass.recipe->create(*_privateDevice, topologyClass, lines, clamp, renderPass);
 	passClass.variants.emplace(key, variant);
-	return variant != VK_NULL_HANDLE ? variant : passClass.pipelines[topologyClass];
+	return variant != VK_NULL_HANDLE ? variant : defaultPipeline;
 };

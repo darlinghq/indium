@@ -251,7 +251,10 @@ namespace Indium {
 	 * returned struct, or of a fragment function's stage-in struct.
 	 */
 	struct StageInterfaceField {
-		/** The name the two stages pair it by: the [[user(name)]] of the field, or the field's own name. */
+		/**
+		 * The name the two stages pair it by: the [[user(name)]] of the field, or the field's own name. A library made
+		 * from AIR only has fields of the second kind (Iridium::FunctionInfo::stageInterface).
+		 */
 		std::string name;
 
 		/** The shader type of the field, as the producer spells it (the pairing needs equal types). */

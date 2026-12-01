@@ -28,7 +28,7 @@ namespace Indium {
 		// XXX: not sure if we actually need to store pipelines until the command buffer finishes executing,
 		//      but let's do it just in case.
 		std::vector<VkPipeline> _savedPipelines;
-		std::vector<FunctionResources> _savedFunctionResources;
+		SavedFunctionResources _savedFunctionResources;
 		std::vector<std::shared_ptr<Buffer>> _keepAliveBuffers;
 		ScratchArena _scratch;
 		// the length asked for each threadgroup memory argument index (see setThreadgroupMemoryLength())
@@ -95,5 +95,10 @@ namespace Indium {
 		virtual void waitForFence(const std::shared_ptr<Fence>& fence) override;
 
 		virtual void endEncoding() override;
+
+		/** Every texture that was set on the encoder, including the ones a later call replaced. */
+		const std::vector<std::shared_ptr<Texture>>& usedTextures() const {
+			return _functionResources.usedTextures;
+		}
 	};
 };

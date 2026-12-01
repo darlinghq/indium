@@ -7,6 +7,7 @@
 #include <optional>
 #include <array>
 #include <forward_list>
+#include <cstdint>
 #include <cstring>
 
 #include <indium/command-encoder.hpp>
@@ -66,7 +67,22 @@ namespace Indium {
 		};
 	};
 
+	/** A number no earlier call returned; never 0. */
+	uint64_t nextFunctionResourcesRevision();
+
+	/** Whether two pointers keep the same object alive (an aliasing pointer to the same address does not count). */
+	template<typename T>
+	bool sameReference(const std::shared_ptr<T>& a, const std::shared_ptr<T>& b) {
+		return a.get() == b.get() && !a.owner_before(b) && !b.owner_before(a);
+	}
+
 	struct FunctionResources {
+		// Names the set of resources referenced below. Every mutator that changes which resources are
+		// referenced gives it a value no earlier state had, and so does constructing a new object (an
+		// encoder that resets its bindings with `= {}`). Copies with the same revision reference the same
+		// resources, which is all SavedFunctionResources needs to know. A change of a buffer's offset does
+		// not change the references and leaves it alone. Code that writes the members directly has to set it.
+		uint64_t revision = nextFunctionResourcesRevision();
 		std::vector<std::pair<std::shared_ptr<Buffer>, size_t>> buffers;
 		std::vector<std::shared_ptr<Texture>> textures;
 		// every texture that was ever set, including the ones a later call replaced (the draws and dispatches
@@ -82,6 +98,10 @@ namespace Indium {
 				buffers.resize(index + 1);
 			}
 
+			// the next constants usually come from the same chunk of the arena
+			if (!sameReference(buffers[index].first, allocation.first)) {
+				revision = nextFunctionResourcesRevision();
+			}
 			buffers[index] = std::move(allocation);
 		};
 
@@ -90,6 +110,9 @@ namespace Indium {
 				buffers.resize(index + 1);
 			}
 
+			if (!sameReference(buffers[index].first, buffer)) {
+				revision = nextFunctionResourcesRevision();
+			}
 			buffers[index] = std::make_pair(buffer, offset);
 		};
 
@@ -108,7 +131,12 @@ namespace Indium {
 			if (lodClamps) {
 				auto privateState = std::dynamic_pointer_cast<PrivateSamplerState>(state);
 				samplers[index] = privateState->cloneWithClamps(lodClamps->first, lodClamps->second);
+				// a clone is a new object
+				revision = nextFunctionResourcesRevision();
 			} else {
+				if (!sameReference(samplers[index], state)) {
+					revision = nextFunctionResourcesRevision();
+				}
 				samplers[index] = state;
 			}
 		};
@@ -118,11 +146,40 @@ namespace Indium {
 				textures.resize(index + 1);
 			}
 
+			if (!sameReference(textures[index], texture)) {
+				revision = nextFunctionResourcesRevision();
+			}
 			textures[index] = texture;
 			if (texture && std::find(usedTextures.begin(), usedTextures.end(), texture) == usedTextures.end()) {
 				usedTextures.push_back(texture);
 			}
 		};
+	};
+
+	/**
+	 * Keeps the resources that the draws or dispatches of an encoder were made with alive until the encoder
+	 * is gone, which is after its command buffer has completed. A draw that finds the bindings as the draw
+	 * before left them has nothing new to keep, so only a state with a different revision is copied.
+	 */
+	class SavedFunctionResources {
+	public:
+		/** Returns whether `current` was copied. */
+		bool save(const FunctionResources& current) {
+			if (_lastRevision == current.revision) {
+				return false;
+			}
+			_snapshots.push_back(current);
+			_lastRevision = current.revision;
+			return true;
+		};
+
+		size_t snapshotCount() const {
+			return _snapshots.size();
+		};
+
+	private:
+		std::vector<FunctionResources> _snapshots;
+		uint64_t _lastRevision = 0;
 	};
 
 	/**
