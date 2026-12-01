@@ -221,6 +221,7 @@ namespace Indium {
 			_macro(vkQueuePresentKHR) \
 			_macro(vkQueueSubmit) \
 			_macro(vkQueueSubmit2) \
+			_macro(vkQueueWaitIdle) \
 			_macro(vkGetQueryPoolResults) \
 			_macro(vkResetQueryPool) \
 			_macro(vkSetHdrMetadataEXT) \
