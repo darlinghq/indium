@@ -143,6 +143,10 @@ Indium::PrivateRenderPipelineState::~PrivateRenderPipelineState() {
 };
 
 void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibleRenderPass, bool force, bool inputAttachments) {
+	// without VK_FORMAT_A8_UNORM_KHR an A8Unorm attachment is the red channel of an R8 image (see PrivateDevice::textureVkFormat)
+	auto a8UnormIsStoredAsR8 = [this](PixelFormat format) {
+		return format == PixelFormat::A8Unorm && !_privateDevice->nativeA8UnormEnabled();
+	};
 	std::unique_lock lock(_mutex);
 	auto& passClass = _passClasses[inputAttachments ? 1 : 0];
 
@@ -188,6 +192,10 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 		std::vector<OutputClamp> clamps;
 		for (size_t i = 0; i < _colorAttachments.size(); ++i) {
 			const auto& attachment = _colorAttachments[i];
+			if (a8UnormIsStoredAsR8(attachment.pixelFormat)) {
+				clamps.push_back({ static_cast<uint32_t>(i), {}, {}, true });
+				continue;
+			}
 			if (attachment.blendingEnabled && pixelFormatIsExtendedRange(attachment.pixelFormat)) {
 				bool srgb = ExtendedRange::isSRGB(attachment.pixelFormat);
 				float low = ExtendedRange::decodeColor(0, srgb), high = ExtendedRange::decodeColor(ExtendedRange::maxRenderedCode, srgb);
@@ -266,6 +274,29 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 		tmp.dstAlphaBlendFactor = blendFactorToVkBlendFactor(colorInfo.destinationAlphaBlendFactor);
 		tmp.alphaBlendOp = blendOperationToVkBlendOp(colorInfo.alphaBlendOperation);
 		tmp.colorWriteMask = colorWriteMaskToVkColorComponentFlags(colorInfo.writeMask);
+		if (a8UnormIsStoredAsR8(colorInfo.pixelFormat)) {
+			// An A8Unorm texture is the red channel of an R8 image: what Metal blends and masks as alpha is the red of the
+			// image, so the alpha equation is the color equation of the attachment and the alpha bit of the write mask is the
+			// red bit (the fragment's alpha is moved into the red of the output, see OutputClamp::alphaToRed).
+			// A factor of the alpha equation, as the colour equation of the red channel evaluates it: the destination's alpha
+			// is its red, SRC_ALPHA_SATURATE is 1 for the alpha component (it is min(As, 1 - Ad) for the colour ones), and the
+			// blend constants' alpha is what a factor that names the constant means for the alpha component. The factors on
+			// the source are right as they are: the output's alpha stays in its alpha and is also in its red.
+			auto alphaFactorAsRed = [](VkBlendFactor factor) {
+				switch (factor) {
+					case VK_BLEND_FACTOR_DST_ALPHA: return VK_BLEND_FACTOR_DST_COLOR;
+					case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+					case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return VK_BLEND_FACTOR_ONE;
+					case VK_BLEND_FACTOR_CONSTANT_COLOR: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+					case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+					default: return factor;
+				}
+			};
+			tmp.srcColorBlendFactor = alphaFactorAsRed(tmp.srcAlphaBlendFactor);
+			tmp.dstColorBlendFactor = alphaFactorAsRed(tmp.dstAlphaBlendFactor);
+			tmp.colorBlendOp = tmp.alphaBlendOp;
+			tmp.colorWriteMask = (colorInfo.writeMask & ColorWriteMask::Alpha) != ColorWriteMask::None ? VK_COLOR_COMPONENT_R_BIT : 0;
+		}
 		// an attachment slot without a format has nothing to write to
 		if (colorInfo.pixelFormat == PixelFormat::Invalid) {
 			tmp.colorWriteMask = 0;

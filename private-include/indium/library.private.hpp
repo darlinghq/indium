@@ -26,6 +26,12 @@ namespace Indium {
 		uint32_t location;
 		std::array<float, 4> low;
 		std::array<float, 4> high;
+		/**
+		 * The attachment is an A8Unorm texture stored as R8 (a device without VK_FORMAT_A8_UNORM_KHR): the output's alpha is
+		 * the byte that has to be stored, so it is moved into the red component, the only one R8 has. `low` and `high` are
+		 * not used.
+		 */
+		bool alphaToRed = false;
 	};
 
 	class PrivateLibrary;

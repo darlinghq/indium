@@ -633,11 +633,14 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 	if ((static_cast<uint32_t>(descriptor.usage) & ~static_cast<uint32_t>(knownUsage)) != 0) {
 		throw std::runtime_error("Unsupported texture usage flags");
 	}
-	// Without VK_FORMAT_A8_UNORM_KHR, A8Unorm is stored as the red channel of R8 and only reads are swizzled
-	// to alpha, so a shader write or a render target would put its red where the alpha is expected.
+	// Without VK_FORMAT_A8_UNORM_KHR, A8Unorm is stored as the red channel of R8 and read through a swizzle that
+	// puts it in the alpha. A render pass writes it as an attachment of the R8 image: the pipeline moves the
+	// alpha of the fragment's output into the red (OutputClamp::alphaToRed), maps the blend equation and write mask
+	// to the red channel, and the clear color's alpha is the red of the clear value. A shader's write to a storage
+	// image has no such step, and would put its red where the alpha is expected.
 	if (_descriptor.pixelFormat == PixelFormat::A8Unorm && !_device->nativeA8UnormEnabled()
-		&& (descriptor.usage & (TextureUsage::ShaderWrite | TextureUsage::RenderTarget)) != TextureUsage::Unknown) {
-		throw std::runtime_error("A8Unorm textures can only be read by shaders on this device");
+		&& (descriptor.usage & TextureUsage::ShaderWrite) != TextureUsage::Unknown) {
+		throw std::runtime_error("A8Unorm textures can only be written by shaders on a device with VK_FORMAT_A8_UNORM_KHR");
 	}
 	// Views of other pixel formats of the same texel size need an image that may be viewed as them. An
 	// unspecified usage is not narrowed down, so it keeps that possibility open as well.
@@ -687,7 +690,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 	if (extendedRange && _descriptor.sampleCount == 1) {
 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 	}
-	if (((descriptor.usage & TextureUsage::RenderTarget) != TextureUsage::Unknown || unknownUsage) && !compressedFormat && (_descriptor.pixelFormat != PixelFormat::A8Unorm || _device->nativeA8UnormEnabled())) {
+	if (((descriptor.usage & TextureUsage::RenderTarget) != TextureUsage::Unknown || unknownUsage) && !compressedFormat) {
 		if (isColor && (!unknownUsage || (features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))) {
 			info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 			// A render target that a pass reads while it writes it (framebuffer fetch, [[color(n)]]) is an input

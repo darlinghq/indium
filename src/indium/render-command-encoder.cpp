@@ -166,6 +166,10 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 		clearValue.color.float32[1] = clearColor.green;
 		clearValue.color.float32[2] = clearColor.blue;
 		clearValue.color.float32[3] = clearColor.alpha;
+		if (color.texture->pixelFormat() == PixelFormat::A8Unorm && !_privateDevice->nativeA8UnormEnabled()) {
+			// an A8Unorm texture stored as R8 keeps its alpha in the red channel
+			clearValue.color.float32[0] = clearColor.alpha;
+		}
 		if (pixelFormatIsExtendedRange(color.texture->pixelFormat())) {
 			// the texture holds what its codes stand for, which the clear color is rounded to
 			ExtendedRange::quantizeTexel(color.texture->pixelFormat(), clearValue.color.float32);
@@ -514,6 +518,11 @@ void Indium::PrivateRenderCommandEncoder::enableInputAttachments(const FunctionI
 			throw std::runtime_error("The fragment function reads color attachment " + std::to_string(binding.index) + ", which the render pass does not have");
 		}
 		const auto& texture = _descriptor.colorAttachments[binding.index].texture;
+		if (texture->pixelFormat() == PixelFormat::A8Unorm && !_privateDevice->nativeA8UnormEnabled()) {
+			// the input attachment is the R8 image's own view, which has the byte in its red and not its alpha, and a view that
+			// is an input attachment cannot be swizzled
+			throw std::runtime_error("The fragment function reads color attachment " + std::to_string(binding.index) + ", an A8Unorm texture, which this device stores as R8: framebuffer fetch of it is not supported");
+		}
 		if (texture->sampleCount() != 1) {
 			throw std::runtime_error("The fragment function reads color attachment " + std::to_string(binding.index) + ", which is multisampled; framebuffer fetch needs a single-sample attachment");
 		}
@@ -569,9 +578,13 @@ void Indium::PrivateRenderCommandEncoder::setRenderPipelineState(const std::shar
 			enableInputAttachments(pipeline->fragmentFunctionInfo());
 		}
 	}
+	// creating the Vulkan pipeline can throw (an output a pipeline cannot be given, see OutputClamp::alphaToRed): the encoder
+	// keeps the pipeline it had until it succeeds
+	if (pipeline) {
+		pipeline->recreatePipeline(_renderPass, false, _inputAttachmentPass);
+	}
 	_privatePSO = pipeline;
 	if (_privatePSO) {
-		_privatePSO->recreatePipeline(_renderPass, false, _inputAttachmentPass);
 		if (_privateDevice->pipelineTimingEnabled()) {
 			// the draws up to the next pipeline change or the end of the pass are timed as this pipeline's
 			if (!_timer) {
