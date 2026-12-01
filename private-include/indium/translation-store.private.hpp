@@ -7,6 +7,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -29,7 +30,8 @@ namespace Indium {
 	 *
 	 * The files are untrusted input: a file is used only if it belongs to this user and cannot be written by
 	 * others, its checksum matches and every field decodes within bounds. Anything else is deleted and the
-	 * library is translated again. A failed translation is never stored.
+	 * library is translated again. A failed translation is never written to disk; the process remembers it, so
+	 * that threads waiting for the library do not each try again.
 	 *
 	 * Files are written to a temporary name and renamed, so a reader sees a whole file or none, and a torn
 	 * write from a crash is caught by the checksum (so there is no fsync). Entries are immutable and
@@ -117,6 +119,9 @@ namespace Indium {
 		std::atomic<uint64_t> _bytesRead { 0 }, _bytesWritten { 0 }, _evicted { 0 };
 		std::atomic<uint64_t> _translateNanos { 0 }, _loadNanos { 0 }, _savedNanos { 0 };
 
+		std::mutex _failedMutex;
+		std::set<Sha256Digest> _failed;  // libraries Iridium could not translate, by the SHA-256 of their AIR
+
 		std::mutex _mutex;  // guards the members below
 		bool _writable = true;  // false once a write failed: files are still read
 		bool _versionDirectoryMade = false;
@@ -132,6 +137,7 @@ namespace Indium {
 		};
 		FileLock lockFile(const Sha256Digest& key);
 		bool ensureVersionDirectory(bool again = false);  // with _mutex held
+		bool hasFailed(const Sha256Digest& memoryKey);
 
 		std::shared_ptr<const TranslationCache::Entry> load(const Sha256Digest& key);
 		void store(const Sha256Digest& key, const TranslationCache::Entry& entry, uint64_t translateNanos);

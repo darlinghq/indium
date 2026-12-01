@@ -99,6 +99,19 @@ private:
 	Indium::Sha256Digest _key;
 };
 
+// Deletes a lock file unless somebody holds it
+void removeIfNotHeld(const std::string& path) {
+	int fd = open(path.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		return;
+	}
+	if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+		unlink(path.c_str());
+		flock(fd, LOCK_UN);
+	}
+	close(fd);
+}
+
 bool isOff(const char* value) {
 	return !value[0] || strcmp(value, "off") == 0;
 }
@@ -208,6 +221,10 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore:
 		return found;
 	}
 
+	if (hasFailed(memoryKey)) {
+		return nullptr;
+	}
+
 	auto key = deriveKey(_translatorId, memoryKey);
 	if (auto loaded = load(key)) {
 		return _memory.insert(memoryKey, loaded);
@@ -222,6 +239,9 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore:
 		++_memoryHits;
 		return found;
 	}
+	if (hasFailed(memoryKey)) {
+		return nullptr;
+	}
 	if (auto loaded = load(key)) {
 		return _memory.insert(memoryKey, loaded);
 	}
@@ -233,9 +253,13 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore:
 
 	// translate() returns nullptr on failure, and a failed translation reports a zero output size, so
 	// there is no module to hand PrivateLibrary: it would call vkCreateShaderModule with a null pointer
-	// and abort() there, a crash a long way from the translation that failed. Failures are not cached.
+	// and abort() there, a crash a long way from the translation that failed. A failure is remembered for
+	// the life of the process, so that the threads that waited for this one do not each try again, and
+	// never written to disk.
 	if (!translatedData) {
 		++_failures;
+		std::scoped_lock lock(_failedMutex);
+		_failed.insert(memoryKey);
 		return nullptr;
 	}
 	fresh->spirv.assign(static_cast<const uint8_t*>(translatedData), static_cast<const uint8_t*>(translatedData) + translatedSize);
@@ -246,6 +270,11 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore:
 
 	store(key, *fresh, nanos);
 	return _memory.insert(memoryKey, fresh);
+};
+
+bool Indium::TranslationStore::hasFailed(const Sha256Digest& memoryKey) {
+	std::scoped_lock lock(_failedMutex);
+	return _failed.count(memoryKey) != 0;
 };
 
 Indium::TranslationStore::FileLock Indium::TranslationStore::lockFile(const Sha256Digest& key) {
@@ -259,12 +288,24 @@ Indium::TranslationStore::FileLock Indium::TranslationStore::lockFile(const Sha2
 			return lock;
 		}
 	}
-	int fd = open((pathFor(key) + ".lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-	if (fd >= 0) {
+	auto path = pathFor(key) + ".lock";
+	// A lock file that was deleted while this waited (the scan that removes stale ones only deletes one it
+	// holds) is another file than the one the next process creates, so the lock only counts if the name still
+	// leads to the file that was locked.
+	for (int attempt = 0; attempt < 100; ++attempt) {
+		int fd = open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (fd < 0) {
+			break;
+		}
 		// released when the process dies, so a crashed translator cannot hold the others up
 		while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {
 		}
-		lock.fd = fd;
+		struct stat held, named;
+		if (fstat(fd, &held) == 0 && stat(path.c_str(), &named) == 0 && held.st_ino == named.st_ino && held.st_dev == named.st_dev) {
+			lock.fd = fd;
+			break;
+		}
+		close(fd);
 	}
 	return lock;
 };
@@ -381,9 +422,15 @@ void Indium::TranslationStore::evictIfNeeded() {
 					if (fstatat(dirfd(version), name.c_str(), &info, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(info.st_mode)) {
 						continue;
 					}
-					if (name.find(std::string(fileSuffix) + ".tmp.") != std::string::npos || (name.size() > 5 && name.compare(name.size() - 5, 5, ".lock") == 0)) {
+					bool lockFile = name.size() > 5 && name.compare(name.size() - 5, 5, ".lock") == 0;
+					if (name.find(std::string(fileSuffix) + ".tmp.") != std::string::npos || lockFile) {
 						if (now - info.st_mtime > staleTemporaryAge) {
-							unlinkat(dirfd(version), name.c_str(), 0);
+							// a lock file is only deleted by whoever can lock it: one that is held is in use
+							if (lockFile) {
+								removeIfNotHeld(versionPath + "/" + name);
+							} else {
+								unlinkat(dirfd(version), name.c_str(), 0);
+							}
 						}
 					} else if (name.size() > sizeof(fileSuffix) - 1 && name.compare(name.size() - (sizeof(fileSuffix) - 1), std::string::npos, fileSuffix) == 0) {
 						files.push_back({ versionPath + "/" + name, info.st_mtime, static_cast<uint64_t>(info.st_size) });

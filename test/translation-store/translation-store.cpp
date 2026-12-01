@@ -30,6 +30,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -259,7 +260,7 @@ void testHitAndMiss(const std::string& root) {
 		std::vector<uint8_t> garbage(256, 0x5a);
 		Library bad { "garbage", garbage };
 		std::string log = captureStderr([&] { report(fresh.translate(bad) == nullptr && fresh.translate(bad) == nullptr, "data that is not AIR gives no library"); }, root + "/stderr");
-		report(fresh.store.stats().failures == 2 && recordFiles(dir).size() == 3, "a failed translation is not stored");
+		report(fresh.store.stats().failures == 1 && recordFiles(dir).size() == 3, "a failed translation is not stored, and is tried once by the process");
 	}
 }
 
@@ -568,6 +569,58 @@ void testThreadsWithoutDisk() {
 	report(shared.store.stats().translations == 1, "eight threads asking for one library without a disk store translate it once");
 }
 
+// Waiters on a library that cannot be translated do not each try it again.
+void testFailureIsRemembered(const std::string& root) {
+	auto dir = freshDirectory(root, "failure");
+	Instance shared(dir);
+	Library bad { "garbage", std::vector<uint8_t>(4096, 0x5a) };
+	std::atomic<unsigned> translated { 0 };
+	std::vector<std::thread> threads;
+	std::string log = captureStderr([&] {
+		for (int t = 0; t < 8; ++t) {
+			threads.emplace_back([&] { translated += shared.translate(bad) != nullptr; });
+		}
+		for (auto& thread: threads) {
+			thread.join();
+		}
+	}, root + "/stderr");
+	report(translated == 0 && shared.store.stats().failures == 1, "eight threads asking for a library that cannot be translated try it once");
+	report(countOccurrences(log, "translation failed") <= 1, "and Iridium reports it once");
+	report(recordFiles(dir).empty(), "and nothing is written");
+	Instance another(dir);
+	report(another.translate(bad) == nullptr && another.store.stats().failures == 1, "another process tries again: failures are not on disk");
+}
+
+// A lock file that is held is not deleted by the scan that removes stale ones; one that is not held is.
+void testStaleLockFiles(const std::string& root) {
+	auto dir = freshDirectory(root, "locks");
+	Instance first(dir);
+	first.translate(libraries[0]);
+	auto key = TranslationStore::keyFor("test-translator", libraries[0].bytes.data(), libraries[0].bytes.size());
+	auto lockPath = first.store.pathFor(key) + ".lock";
+	report(exists(lockPath), "translating a library leaves its lock file");
+
+	// two hours old, so that the scan counts it stale
+	time_t old = time(nullptr) - 7200;
+	struct timeval times[2] = { { old, 0 }, { old, 0 } };
+	int fd = open(lockPath.c_str(), O_RDWR);
+	flock(fd, LOCK_EX);
+	utimes(lockPath.c_str(), times);
+	{
+		// the first write of a process scans the directory
+		Instance scanner(dir, "another-translator");
+		scanner.translate(libraries[1]);
+	}
+	report(exists(lockPath), "the scan does not delete a lock file somebody holds");
+	flock(fd, LOCK_UN);
+	close(fd);
+	{
+		Instance scanner(dir, "a-third-translator");
+		scanner.translate(libraries[1]);
+	}
+	report(!exists(lockPath), "and deletes it once nobody holds it");
+}
+
 // Translations that really run at the same time: every thread has a store of its own with nothing cached,
 // so each request goes to Iridium.
 void testParallelTranslation() {
@@ -752,6 +805,8 @@ int main(int argc, char** argv) {
 	testEviction(root);
 	testThreads(root);
 	testThreadsWithoutDisk();
+	testFailureIsRemembered(root);
+	testStaleLockFiles(root);
 	testParallelTranslation();
 	testProcesses(argv[0], root, paths, TranslationStore::defaultMaxBytes, "no cap in play");
 	testProcesses(argv[0], root, paths, 40000, "a small cap");
