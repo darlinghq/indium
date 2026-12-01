@@ -47,6 +47,7 @@ namespace Indium {
 			std::mutex _mutex;
 
 			void destroyVariantsLocked(PassClass& passClass);
+			void destroyPipelinesLocked(PassClass& passClass);
 
 		public:
 			PrivateRenderPipelineState(std::shared_ptr<PrivateDevice> device, const RenderPipelineDescriptor& descriptor);
@@ -64,11 +65,11 @@ namespace Indium {
 			/**
 			 * The pipeline for a topology class (0 points, 1 lines, 2 triangles) with the given per-draw
 			 * rasterization state: `lines` rasterizes triangles as lines (it only means something for the
-			 * triangle class) and `clamp` clamps depth to the viewport range instead of clipping. The pipelines
-			 * for the default state exist from the start; the others are created the first time they are asked
-			 * for. A device that lacks the Vulkan feature behind a mode ignores it.
+			 * triangle class) and `clamp` clamps depth to the viewport range instead of clipping. Each pipeline
+			 * is created the first time it is asked for, for a pass compatible with `renderPass`, which has to be
+			 * the pass the draw is made in. A device that lacks the Vulkan feature behind a mode ignores it.
 			 */
-			VkPipeline pipelineFor(size_t topologyClass, bool lines, bool clamp, bool inputAttachments = false);
+			VkPipeline pipelineFor(size_t topologyClass, bool lines, bool clamp, bool inputAttachments, VkRenderPass renderPass);
 
 			/** "render <vertex function> <fragment function>", the name pipeline timing reports. */
 			std::string timingName() const;
