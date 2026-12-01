@@ -52,3 +52,46 @@ can use.
 Indium uses Iridium internally to translate shaders at runtime, but a CLI tool
 for translating shaders called `mtl2spv` is also included in this repository,
 mainly for testing purposes.
+
+## Caches
+
+Indium keeps two things on disk so that a launch does not redo them. Both are
+per user, per device and driver or per translator build, and neither is needed
+for correctness: anything that fails validation is deleted and made again.
+
+| What | Where (default) | Key |
+| --- | --- | --- |
+| Translated libraries (SPIR-V and function descriptions) | `<cache>/org.darlinghq.indium/translations/v<layout>-<translator>/<key>.indtr` | SHA-256 of the AIR and the translator id |
+| Vulkan pipelines (`VkPipelineCache`) | `<cache>/org.darlinghq.indium/pipelines/<device, driver, executable>.indpc` | vendor, device, driver version, pipeline cache UUID, device UUID, executable |
+
+`<cache>` is `$XDG_CACHE_HOME` or `~/.cache` (the user cache directory,
+`confstr(_CS_DARWIN_USER_CACHE_DIR)`, on Darwin, so inside a Darling prefix the
+cache lives in that prefix).
+
+The translator id is libiridium's own (`Iridium::translatorId()`): a SHA-256 made
+at build time of Iridium's sources and headers, the LLVM it was built against
+and the compiler flags, then the version of the libLLVM it loaded; libindium
+adds the id of its record encoder and the host's word size and byte order.
+Entries of another build are never read; they are the oldest files and leave
+through the size cap. A change to what a record holds (a field added to
+Iridium's `FunctionInfo`, say) must raise `TranslationRecord::layoutVersion`
+and extend `translation-record.cpp`; the encoder binds each struct's members
+by name and checks each enumeration with a `-Wswitch` error, so it stops
+compiling until that is done.
+
+A library that nobody has translated is translated once however many threads
+and processes ask for it at the same time (an in-process lock and an `flock`
+on `<key>.indtr.lock`); the others wait and read the result.
+
+| Variable | Effect |
+| --- | --- |
+| `INDIUM_PIPELINE_CACHE_DIR=off` (or empty) | Kill switch: neither cache touches the disk. |
+| `INDIUM_PIPELINE_CACHE_DIR=<dir>` | Pipeline files go in `<dir>`, translations in `<dir>/translations`. |
+| `INDIUM_TRANSLATION_CACHE_DIR=<dir>` or `off` | Where the translations go, or turn only that cache off. |
+| `INDIUM_TRANSLATION_CACHE_MAX_MB=<n>` | Cap on the translation files (default 512); `0` turns them off. The pipeline file is capped at 32 MiB. |
+| `INDIUM_CACHE_STATS=1` | Print what each cache did to stderr when the process exits. |
+
+A directory that cannot be created, or that others can write to, turns the disk
+cache off with one line on stderr. `indium-translation-bench` (built with
+`ENABLE_TESTS`) times `newLibrary` and pipeline creation for given metallibs
+and, run once, fills the translation store for them.

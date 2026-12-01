@@ -4,6 +4,7 @@
 #include <iridium/dynamic-llvm.hpp>
 
 #include <llvm-c/Core.h>
+#include <iridium-id.hpp>
 
 #include <cstdio>
 #include <cstdlib>
@@ -33,4 +34,8 @@ void* Iridium::translate(const void* inputData, size_t inputSize, size_t& output
 		outputSize = 0;
 		return nullptr;
 	}
+};
+
+std::string Iridium::translatorId() {
+	return std::string(INDIUM_TRANSLATOR_ID) + "-llvm" + DynamicLLVM::loadedVersion();
 };

@@ -662,7 +662,7 @@ namespace {
 	bool clampFragmentOutputs(std::vector<uint32_t>& words, const std::string& entry, const std::vector<Indium::OutputClamp>& clamps) {
 		constexpr uint32_t opExtInstImport = 11, opMemoryModel = 14, opExecutionMode = 16, opTypeVoid = 19, opTypeFloat = 22, opTypeVector = 23,
 			opTypeFunction = 33, opTypePointer = 32, opConstant = 43, opConstantComposite = 44, opFunction = 54, opFunctionEnd = 56, opFunctionCall = 57,
-			opLoad = 61, opStore = 62, opExtInst = 12, opLabel = 248, opReturn = 253, opExecutionModeId = 331;
+			opLoad = 61, opStore = 62, opExtInst = 12, opVectorShuffle = 79, opLabel = 248, opReturn = 253, opExecutionModeId = 331;
 		constexpr uint32_t storageClassOutput = 3, glslFClamp = 43;
 
 		uint32_t entryFunction = 0;
@@ -724,6 +724,12 @@ namespace {
 			}
 			auto vector = vectors.find(target->second);
 			if (vector == vectors.end() || vector->second.second != 4 || float32.count(vector->second.first) == 0) {
+				for (const auto& clamp: clamps) {
+					if (clamp.alphaToRed && clamp.location == location->second) {
+						// the alpha would not reach the red of the R8 image, and the attachment would hold the wrong byte
+						throw std::runtime_error("The fragment function's output " + std::to_string(clamp.location) + " is not a vec4 of 32-bit floats, which an A8Unorm attachment stored as R8 needs");
+					}
+				}
 				continue;
 			}
 			for (const auto& clamp: clamps) {
@@ -765,6 +771,14 @@ namespace {
 		emit(function, opLabel, { label });
 		emit(function, opFunctionCall, { voidType, call, entryFunction });
 		for (const auto& target: targets) {
+			if (target.clamp->alphaToRed) {
+				// (r, g, b, a) -> (a, g, b, a): the stored byte is the alpha, and the alpha stays for the blend factors that name it
+				uint32_t loaded = bound++, shuffled = bound++;
+				emit(function, opLoad, { target.type, loaded, target.variable });
+				emit(function, opVectorShuffle, { target.type, shuffled, loaded, loaded, 3, 1, 2, 3 });
+				emit(function, opStore, { target.variable, shuffled });
+				continue;
+			}
 			uint32_t component = vectors[target.type].first;
 			uint32_t bounds[2][4];
 			for (int side = 0; side < 2; ++side) {
@@ -840,6 +854,7 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		// the clamps are part of what makes a module different
 		wanted.push_back(UINT32_MAX);
 		wanted.push_back(clamp.location);
+		wanted.push_back(clamp.alphaToRed ? 1 : 0);
 		for (auto value: clamp.low) { wanted.push_back(floatBits(value)); }
 		for (auto value: clamp.high) { wanted.push_back(floatBits(value)); }
 	}

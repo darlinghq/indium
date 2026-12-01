@@ -7,8 +7,9 @@
 //  - a render target of A8Unorm stores the alpha the fragment returns, clears to the alpha of the clear
 //    colour, blends with the alpha blend factors and honours the alpha bit of the colour write mask only.
 // The shaders are mslc's output for a8.metal in this directory.
-// A device that has no native A8 format (no VK_KHR_maintenance5) refuses these usages; the test then only
-// checks that the refusal is clean. Prints SKIP and exits 0 without a Vulkan device.
+// A device that has no native A8 format (no VK_KHR_maintenance5, or the format has no features) stores the texture as
+// R8: the render target checks run there too, through the alpha-to-red remap of the pipeline, and the shader write
+// is refused (the kernel check is skipped). Prints SKIP and exits 0 without a Vulkan device.
 
 #include "a8-spv.h"
 
@@ -75,11 +76,11 @@ int main() {
 
 		auto writable = makeTexture(TextureUsage::ShaderWrite | TextureUsage::ShaderRead);
 		auto target = makeTexture(TextureUsage::RenderTarget | TextureUsage::ShaderRead);
-		if (!writable || !target) {
-			std::printf("SKIP this device has no native A8Unorm format: shader writes and render targets are refused\n");
-			report(!writable && !target, "both A8Unorm usages are refused together");
-		} else {
-			report(true, "an A8Unorm texture can be made for shader writes and as a render target");
+		// a render target works on every device: with VK_FORMAT_A8_UNORM_KHR natively, without it as the red channel of
+		// an R8 image the pipeline writes the alpha into. A shader's write to the texture needs the native format.
+		report(target != nullptr, "an A8Unorm texture can be made as a render target");
+		if (!writable) {
+			std::printf("SKIP this device has no native A8Unorm format: shader writes are refused\n");
 		}
 
 		Indium::LibraryReflection reflection;
@@ -91,7 +92,7 @@ int main() {
 		std::string error;
 		auto library = device->newLibrary(a8_spv, a8_spv_len, reflection, &error);
 		report(library != nullptr, "the module loads");
-		if (library && writable && target) {
+		if (library && target) {
 			auto readBack = [&](const std::shared_ptr<Indium::Texture>& texture) {
 				std::vector<uint8_t> bytes(width * height, 0xEE);
 				texture->getBytes(Indium::Region::make2D(0, 0, width, height), 0, bytes.data(), width);
@@ -99,7 +100,7 @@ int main() {
 			};
 
 			// --- a kernel writes the alpha
-			{
+			if (writable) {
 				auto pipeline = device->newComputePipelineState(library->newFunction("writeTexel"));
 				report(pipeline != nullptr, "the write kernel loads");
 				std::vector<uint8_t> zeros(width * height, 0);
@@ -142,6 +143,22 @@ int main() {
 				return device->newRenderPipelineState(descriptor);
 			};
 
+			// the alpha equation alone decides what an A8Unorm attachment stores: the colour factors are Zero/Zero here
+			auto makeFactors = [&](Indium::BlendFactor source, Indium::BlendFactor destination) {
+				Indium::RenderPipelineDescriptor descriptor {};
+				descriptor.vertexFunction = library->newFunction("fullVertex");
+				descriptor.fragmentFunction = library->newFunction("colorFragment");
+				descriptor.colorAttachments.emplace_back();
+				auto& attachment = descriptor.colorAttachments[0];
+				attachment.pixelFormat = PixelFormat::A8Unorm;
+				attachment.blendingEnabled = true;
+				attachment.sourceRGBBlendFactor = Indium::BlendFactor::Zero;
+				attachment.destinationRGBBlendFactor = Indium::BlendFactor::Zero;
+				attachment.sourceAlphaBlendFactor = source;
+				attachment.destinationAlphaBlendFactor = destination;
+				return device->newRenderPipelineState(descriptor);
+			};
+
 			// clears the target to `clearAlpha`, draws the full-target triangle with `pipeline` (the fragment's
 			// alpha is 0.5; a null pipeline draws nothing) and returns the bytes
 			auto run = [&](float clearAlpha, const std::shared_ptr<Indium::RenderPipelineState>& pipeline) {
@@ -156,6 +173,8 @@ int main() {
 				auto encoder = commandBuffer->renderCommandEncoder(pass);
 				if (pipeline) {
 					encoder->setRenderPipelineState(pipeline);
+					// the blend constants differ in every channel, so a factor that takes the wrong one is visible
+					encoder->setBlendColor(0.1f, 0.2f, 0.3f, 0.75f);
 					encoder->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
 				}
 				encoder->endEncoding();
@@ -183,6 +202,23 @@ int main() {
 			report(allWithin(run(0.25f, blended), 191), "blending adds the alpha of the fragment to the alpha of the target");
 			report(allWithin(run(0.25f, noAlpha), 64), "a write mask without alpha leaves an A8Unorm render target alone");
 			report(allWithin(run(0.25f, onlyAlpha), 128), "a write mask of alpha alone writes an A8Unorm render target");
+
+			// source alpha 0.5 (128), destination alpha 0.25 (64), blend constant alpha 0.75
+			using Indium::BlendFactor;
+			struct Case { BlendFactor source, destination; int expected; const char* name; };
+			const Case cases[] = {
+				{ BlendFactor::SourceAlpha, BlendFactor::OneMinusSourceAlpha, 96, "source alpha over destination" },
+				{ BlendFactor::One, BlendFactor::OneMinusSourceAlpha, 159, "one and one minus source alpha" },
+				{ BlendFactor::Zero, BlendFactor::DestinationAlpha, 16, "the destination alpha is the destination's stored byte" },
+				{ BlendFactor::One, BlendFactor::OneMinusDestinationAlpha, 175, "one minus the destination alpha is one minus the stored byte" },
+				{ BlendFactor::SourceAlphaSaturated, BlendFactor::Zero, 128, "saturated source alpha is 1 for the alpha component" },
+				{ BlendFactor::BlendColor, BlendFactor::Zero, 96, "the blend color factor of the alpha equation is the constant's alpha" },
+				{ BlendFactor::Zero, BlendFactor::OneMinusBlendColor, 16, "one minus the blend color is one minus the constant's alpha" },
+			};
+			for (const auto& c : cases) {
+				auto factorPipeline = makeFactors(c.source, c.destination);
+				report(factorPipeline && allWithin(run(0.25f, factorPipeline), c.expected), c.name);
+			}
 		}
 
 		keepPollingDevice = false;

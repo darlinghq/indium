@@ -44,7 +44,8 @@ namespace Indium {
 		// the occlusion queries behind the visibility results; null without a visibility result buffer
 		std::unique_ptr<VisibilityResults> _visibilityResults;
 
-		std::vector<FunctionResources> _savedFunctionResources;
+		// one per stage; see saveFunctionResources()
+		std::array<SavedFunctionResources, 2> _savedFunctionResources;
 
 		std::array<FunctionResources, 2> _functionResources {};
 		std::vector<std::shared_ptr<Buffer>> _keepAliveBuffers;
@@ -65,6 +66,8 @@ namespace Indium {
 
 		/** Notes the resources the next draw reaches through the bindings of the pipeline. */
 		void noteBindings();
+		/** Keeps what the draw just made was bound alive until the command buffer is done, if it was not kept already. */
+		void saveFunctionResources();
 		/** Notes a buffer the draw reads outside the bindings: indices, indirect arguments. */
 		void noteBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t length, VkPipelineStageFlags2 stages, VkAccessFlags2 access);
 		/** Gives the tracker what the pass accessed, and returns the barriers that have to come before the pass. */

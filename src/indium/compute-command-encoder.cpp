@@ -157,7 +157,7 @@ void Indium::PrivateComputeCommandEncoder::dispatchThreadgroups(Size threadgroup
 	endTimedDispatch(buf->commandBuffer());
 
 	// see PrivateRenderCommandEncoder::drawPrimitives() for why we do this
-	_savedFunctionResources.push_back(_functionResources);
+	_savedFunctionResources.save(_functionResources);
 };
 
 // MTLDispatchThreadgroupsIndirectArguments is three 32-bit values, as VkDispatchIndirectCommand is.
@@ -188,7 +188,7 @@ void Indium::PrivateComputeCommandEncoder::dispatchThreadgroups(const std::share
 	endTimedDispatch(buf->commandBuffer());
 
 	// see PrivateRenderCommandEncoder::drawPrimitives() for why we do this
-	_savedFunctionResources.push_back(_functionResources);
+	_savedFunctionResources.save(_functionResources);
 };
 
 void Indium::PrivateComputeCommandEncoder::dispatchThreads(Size threadsPerGrid, Size threadsPerThreadgroup) {

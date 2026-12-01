@@ -23,6 +23,16 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationCache:
 	return found->second.entry;
 };
 
+std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationCache::peek(const Sha256Digest& key) {
+	std::scoped_lock lock(_mutex);
+	auto found = _slots.find(key);
+	if (found == _slots.end()) {
+		return nullptr;
+	}
+	_recent.splice(_recent.begin(), _recent, found->second.position);
+	return found->second.entry;
+};
+
 std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationCache::insert(const Sha256Digest& key, std::shared_ptr<const Entry> entry) {
 	std::scoped_lock lock(_mutex);
 	if (auto found = _slots.find(key); found != _slots.end()) {

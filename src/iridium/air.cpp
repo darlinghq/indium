@@ -141,7 +141,8 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 		throw std::runtime_error("Failed to create LLVM memory buffer");
 	}
 
-	if (DynamicLLVM::LLVMParseBitcode2(_bitcodeBuffer.get(), &moduleRef)) {
+	_context = LLVMSupport::Context(DynamicLLVM::LLVMContextCreate(), DynamicLLVM::LLVMContextDispose);
+	if (DynamicLLVM::LLVMParseBitcodeInContext2(_context.get(), _bitcodeBuffer.get(), &moduleRef)) {
 		throw std::runtime_error("Failed to parse LLVM bitcode");
 	}
 
@@ -612,6 +613,39 @@ static uint32_t airInterfaceLocation(LLVMValueRef descriptor, uint32_t fallback)
 	}
 
 	return fallback;
+}
+
+// The name and type of a varying that Metal pairs by them, from its AIR descriptor: one whose key is
+// `generated(<length><name><type>)`, which is what Metal's compiler gives a member with no [[user(...)]], with the
+// member's name and its type as the Itanium ABI mangles it (`generated(8texcoordDv2_f)` for `float2 texcoord`). That
+// is the type itself, while air.arg_type_name is only how the source spelled it.
+// Returns false for every other descriptor: one with user(...), with a key of another form or without air.arg_name.
+static bool airGeneratedVarying(LLVMValueRef descriptor, std::string& name, std::string& type) {
+	std::vector<LLVMValueRef> operands(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
+	DynamicLLVM::LLVMGetMDNodeOperands(descriptor, operands.data());
+	constexpr std::string_view prefix = "generated(";
+	std::string_view generated;
+	for (size_t i = 0; i < operands.size(); ++i) {
+		if (!operands[i] || !DynamicLLVM::LLVMIsAMDString(operands[i])) {
+			continue;
+		}
+		auto key = llvmMDStringToStringView(operands[i]);
+		if (key.substr(0, 5) == "user(") {
+			return false;
+		}
+		if (key.size() > prefix.size() && key.substr(0, prefix.size()) == prefix && key.back() == ')') {
+			generated = key.substr(prefix.size(), key.size() - prefix.size() - 1);
+		}
+		if (key == "air.arg_name" && i + 1 < operands.size() && DynamicLLVM::LLVMIsAMDString(operands[i + 1])) {
+			name = std::string(llvmMDStringToStringView(operands[i + 1]));
+		}
+	}
+	auto length = std::to_string(name.size());
+	if (name.empty() || generated.substr(0, length.size()) != length || generated.substr(length.size(), name.size()) != name) {
+		return false;
+	}
+	type = std::string(generated.substr(length.size() + name.size()));
+	return !type.empty();
 }
 
 static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& builder, LLVMValueRef llvmValue) {
@@ -3142,6 +3176,67 @@ static constexpr size_t maxFunctionConstantIndex = 65535;
 // The stage-in region of a kernel, the origin and then the size, follows the function constants.
 static constexpr uint32_t firstStageInRegionSpecializationID = firstFunctionConstantSpecializationID + 2 * (maxFunctionConstantIndex + 1);
 
+// A set of the basic blocks of a function, a bit for each block's position in the function.
+struct BlockSet {
+	std::vector<uint64_t> words;
+
+	explicit BlockSet(size_t blockCount = 0): words((blockCount + 63) / 64, 0) {}
+
+	void insert(size_t index) { words[index >> 6] |= uint64_t(1) << (index & 63); }
+	bool count(size_t index) const { return (words[index >> 6] >> (index & 63)) & 1; }
+	size_t size() const {
+		size_t total = 0;
+		for (uint64_t word: words) {
+			total += static_cast<size_t>(__builtin_popcountll(word));
+		}
+		return total;
+	}
+	void intersectWith(const BlockSet& other) {
+		for (size_t i = 0; i < words.size(); ++i) {
+			words[i] &= other.words[i];
+		}
+	}
+	bool operator==(const BlockSet& other) const { return words == other.words; }
+	bool operator!=(const BlockSet& other) const { return words != other.words; }
+};
+
+// Solves "set(block) = {block} + the intersection of set(n) over its neighbours n" to a fixed point, starting from
+// the full set: the neighbours are the successors for the post-dominators and the predecessors for the dominators.
+// Only the blocks of `universe` that are not roots are solved (a root's set is itself); a neighbour outside
+// `universe` has the empty set. Blocks are numbered by position, and `neighbours` and `isRoot` are indexed by it.
+static std::vector<BlockSet> solveBlockSets(size_t blockCount, const BlockSet& universe, const std::vector<std::vector<size_t>>& neighbours, const std::vector<bool>& isRoot) {
+	std::vector<BlockSet> sets(blockCount, BlockSet(blockCount));
+	for (size_t i = 0; i < blockCount; ++i) {
+		if (!universe.count(i)) {
+			continue;
+		}
+		if (isRoot[i]) {
+			sets[i].insert(i);
+		} else {
+			sets[i] = universe;
+		}
+	}
+	BlockSet next(blockCount);
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (size_t i = 0; i < blockCount; ++i) {
+			if (!universe.count(i) || isRoot[i]) {
+				continue;
+			}
+			next.words = universe.words;
+			for (size_t neighbour: neighbours[i]) {
+				next.intersectWith(sets[neighbour]);
+			}
+			next.insert(i);
+			if (next != sets[i]) {
+				sets[i].words = next.words;
+				changed = true;
+			}
+		}
+	}
+	return sets;
+}
+
 void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& outputInfo) {
 	//auto tmp = DynamicLLVM::LLVMPrintModuleToString(_module.get());
 	//std::cout << "    " << tmp << std::endl;
@@ -3382,6 +3477,17 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		});
 	};
 
+	// the varyings of this function, for pairing it with the other stage (see FunctionInfo::stageInterface)
+	bool stageInterfacePositional = false;
+	auto recordVarying = [&](LLVMValueRef descriptor, uint32_t location) {
+		std::string name, type;
+		if (!airGeneratedVarying(descriptor, name, type)) {
+			stageInterfacePositional = true;
+			return;
+		}
+		funcInfo.stageInterface.push_back({ name, type, location });
+	};
+
 	if (DynamicLLVM::LLVMGetTypeKind(funcRetType) == LLVMStructTypeKind) {
 		// analyze return value and mark special values (like the position)
 		uint32_t location = 0;
@@ -3399,6 +3505,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
 				auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
 				builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(returnValueOperand, location) } });
+				if (funcInfo.type == FunctionType::Vertex) {
+					recordVarying(returnValueOperand, airInterfaceLocation(returnValueOperand, location));
+				}
 				++location;
 				_outputValueIDs.push_back(var);
 				builder.referenceGlobalVariable(var);
@@ -3416,6 +3525,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
 			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { returnValueOperands.empty() ? 0 : airInterfaceLocation(returnValueOperands[0], 0) } });
+			if (!returnValueOperands.empty() && funcInfo.type == FunctionType::Vertex) {
+				recordVarying(returnValueOperands[0], airInterfaceLocation(returnValueOperands[0], 0));
+			}
 			_outputValueIDs.push_back(var);
 			builder.referenceGlobalVariable(var);
 		}
@@ -3684,6 +3796,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto load = builder.encodeLoad(type, var);
 
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(parameterOperand, paramLocation) } });
+			recordVarying(parameterOperand, airInterfaceLocation(parameterOperand, paramLocation));
 			++paramLocation;
 
 			builder.referenceGlobalVariable(var);
@@ -3846,6 +3959,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.associateExistingResultID(target, llparamVal);
 			builder.setResultType(target, resultType);
 		}
+	}
+
+	// Varyings are paired by name and type only when every one of the function has the generated key that says both.
+	// With any other (a user(...) attribute, a key of another form, an output such as the point size) the function
+	// keeps the locations it has: relocating only some could put two at one location, and what is not known to be
+	// paired by name stays paired by position, as it was before there was any pairing.
+	if (stageInterfacePositional) {
+		funcInfo.stageInterface.clear();
 	}
 
 	// now look for textures and assign bindings for them
@@ -4209,15 +4330,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		SPIRV::ResultID continueBlock = SPIRV::ResultIDInvalid;
 	};
 
-	using BlockSet = std::set<LLVMBasicBlockRef>;
-
 	std::unordered_map<SPIRV::ResultID, CFGInfo> cfgInfos;
 
 	std::vector<LLVMBasicBlockRef> blocks;
+	std::unordered_map<LLVMBasicBlockRef, size_t> blockToIdx;
 	for (LLVMBasicBlockRef bb = DynamicLLVM::LLVMGetFirstBasicBlock(_function); bb != nullptr; bb = DynamicLLVM::LLVMGetNextBasicBlock(bb)) {
+		blockToIdx[bb] = blocks.size();
 		blocks.push_back(bb);
 	}
-	const BlockSet allBlocks(blocks.begin(), blocks.end());
+	const size_t blockCount = blocks.size();
+	BlockSet allBlocks(blockCount);
+	for (size_t i = 0; i < blockCount; ++i) {
+		allBlocks.insert(i);
+	}
 
 	auto successorsOf = [](LLVMBasicBlockRef bb) {
 		auto terminator = DynamicLLVM::LLVMGetLastInstruction(bb);
@@ -4228,12 +4353,6 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		return successors;
 	};
 
-	auto intersect = [](const BlockSet& a, const BlockSet& b) {
-		BlockSet result;
-		std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::inserter(result, result.begin()));
-		return result;
-	};
-
 	auto blockID = [&](LLVMBasicBlockRef bb) {
 		return builder.lookupResultID(reinterpret_cast<uintptr_t>(bb));
 	};
@@ -4242,40 +4361,36 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		return IRIDIUM_IS_BR(DynamicLLVM::LLVMGetInstructionOpcode(terminator)) && DynamicLLVM::LLVMIsConditional(terminator);
 	};
 
-	// Solves "set(block) = {block} + the intersection of set(n) over its neighbours n" to a fixed point,
-	// starting from the full set. With successors as neighbours (`within` limits which ones count) this
-	// gives the post-dominators, with predecessors the dominators.
+	// The post-dominators (successors as neighbours) or dominators (predecessors) of the blocks of `universe`.
 	auto solve = [&](const BlockSet& universe, auto&& neighboursOf, auto&& isRoot) {
-		std::unordered_map<LLVMBasicBlockRef, BlockSet> sets;
-		for (auto bb: universe) {
-			sets[bb] = isRoot(bb) ? BlockSet { bb } : universe;
-		}
-		for (bool changed = true; changed;) {
-			changed = false;
-			for (auto bb: blocks) {
-				if (!universe.count(bb) || isRoot(bb)) {
-					continue;
-				}
-				auto next = universe;
-				for (auto neighbour: neighboursOf(bb)) {
-					next = intersect(next, sets[neighbour]);
-				}
-				next.insert(bb);
-				if (next != sets[bb]) {
-					sets[bb] = std::move(next);
-					changed = true;
+		std::vector<std::vector<size_t>> neighbours(blockCount);
+		std::vector<bool> roots(blockCount, false);
+		for (size_t i = 0; i < blockCount; ++i) {
+			if (!universe.count(i)) {
+				continue;
+			}
+			roots[i] = isRoot(blocks[i]);
+			if (!roots[i]) {
+				for (auto neighbour: neighboursOf(blocks[i])) {
+					neighbours[i].push_back(blockToIdx[neighbour]);
 				}
 			}
 		}
-		return sets;
+		return solveBlockSets(blockCount, universe, neighbours, roots);
 	};
 
 	// The nearest of `candidates` that satisfies `accept`: the one whose own set is largest.
-	auto nearest = [](const BlockSet& candidates, std::unordered_map<LLVMBasicBlockRef, BlockSet>& sets, auto&& accept) {
+	auto nearest = [&](const BlockSet& candidates, const std::vector<BlockSet>& sets, auto&& accept) {
 		LLVMBasicBlockRef result = nullptr;
-		for (auto candidate: candidates) {
-			if (accept(candidate) && (!result || sets[candidate].size() > sets[result].size())) {
-				result = candidate;
+		size_t resultSize = 0;
+		for (size_t i = 0; i < blockCount; ++i) {
+			if (!candidates.count(i) || !accept(blocks[i])) {
+				continue;
+			}
+			size_t size = sets[i].size();
+			if (!result || size > resultSize) {
+				result = blocks[i];
+				resultSize = size;
 			}
 		}
 		return result;
@@ -4292,11 +4407,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	auto dominators = solve(allBlocks, [&](LLVMBasicBlockRef bb) { return predecessors[bb]; }, [&](LLVMBasicBlockRef bb) { return bb == blocks.front(); });
 
 	// a selection merges at its immediate post-dominator
-	for (auto bb: blocks) {
+	for (size_t i = 0; i < blockCount; ++i) {
+		auto bb = blocks[i];
 		if (!isConditionalBranch(DynamicLLVM::LLVMGetLastInstruction(bb))) {
 			continue;
 		}
-		auto merge = nearest(postDominators[bb], postDominators, [&](LLVMBasicBlockRef candidate) { return candidate != bb; });
+		auto merge = nearest(postDominators[i], postDominators, [&](LLVMBasicBlockRef candidate) { return candidate != bb; });
 		if (merge) {
 			cfgInfos[blockID(bb)] = CFGInfo { CFGType::Selection, blockID(merge) };
 		}
@@ -4310,13 +4426,17 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	// loop), so it branches to a new block that does: header -> {that block, the selection's merge}.
 	std::unordered_map<LLVMBasicBlockRef, std::pair<SPIRV::ResultID, SPIRV::ResultID>> headerSelections;
 
-	for (auto latch: blocks) {
+	for (size_t latchIdx = 0; latchIdx < blockCount; ++latchIdx) {
+		auto latch = blocks[latchIdx];
 		for (auto header: successorsOf(latch)) {
-			if (!dominators[latch].count(header)) {
+			size_t headerIdx = blockToIdx[header];
+			if (!dominators[latchIdx].count(headerIdx)) {
 				continue;
 			}
 
-			BlockSet loop { header, latch };
+			BlockSet loop(blockCount);
+			loop.insert(headerIdx);
+			loop.insert(latchIdx);
 			std::vector<LLVMBasicBlockRef> pending;
 			if (latch != header) {
 				pending.push_back(latch);
@@ -4325,13 +4445,17 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				auto block = pending.back();
 				pending.pop_back();
 				for (auto predecessor: predecessors[block]) {
-					if (loop.insert(predecessor).second && predecessor != header) {
-						pending.push_back(predecessor);
+					size_t predecessorIdx = blockToIdx[predecessor];
+					if (!loop.count(predecessorIdx)) {
+						loop.insert(predecessorIdx);
+						if (predecessor != header) {
+							pending.push_back(predecessor);
+						}
 					}
 				}
 			}
 
-			auto merge = nearest(postDominators[header], postDominators, [&](LLVMBasicBlockRef candidate) { return !loop.count(candidate); });
+			auto merge = nearest(postDominators[headerIdx], postDominators, [&](LLVMBasicBlockRef candidate) { return !loop.count(blockToIdx[candidate]); });
 			if (!merge) {
 				throw ImpossibleResultID("loop has no merge block");
 			}
@@ -4352,7 +4476,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto loopSuccessors = [&](LLVMBasicBlockRef bb) {
 				std::vector<LLVMBasicBlockRef> result;
 				for (auto successor: successorsOf(bb)) {
-					if (loop.count(successor) && successor != header) {
+					if (loop.count(blockToIdx[successor]) && successor != header) {
 						result.push_back(successor);
 					}
 				}
@@ -4360,14 +4484,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			};
 			auto local = solve(loop, loopSuccessors, [&](LLVMBasicBlockRef bb) { return bb == latch; });
 			auto innerMerge = [&](LLVMBasicBlockRef block) {
-				return nearest(local[block], local, [&](LLVMBasicBlockRef candidate) {
-					return candidate != block && candidate != header && local[candidate] != loop;
+				return nearest(local[blockToIdx[block]], local, [&](LLVMBasicBlockRef candidate) {
+					return candidate != block && candidate != header && local[blockToIdx[candidate]] != loop;
 				});
 			};
 
 			auto headerTerminator = DynamicLLVM::LLVMGetLastInstruction(header);
 			if (header != latch && isConditionalBranch(headerTerminator) &&
-				loop.count(DynamicLLVM::LLVMGetSuccessor(headerTerminator, 0)) && loop.count(DynamicLLVM::LLVMGetSuccessor(headerTerminator, 1))) {
+				loop.count(blockToIdx[DynamicLLVM::LLVMGetSuccessor(headerTerminator, 0)]) && loop.count(blockToIdx[DynamicLLVM::LLVMGetSuccessor(headerTerminator, 1)])) {
 				auto merge = innerMerge(header);
 				if (!merge) {
 					throw ImpossibleResultID("selection in a loop header has no merge block");
@@ -4375,7 +4499,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				headerSelections[header] = { builder.reserveResultID(), blockID(merge) };
 			}
 
-			for (auto block: loop) {
+			for (size_t idx = 0; idx < blockCount; ++idx) {
+				if (!loop.count(idx)) {
+					continue;
+				}
+				auto block = blocks[idx];
 				auto found = cfgInfos.find(blockID(block));
 				if (found == cfgInfos.end() || found->second.type != CFGType::Selection) {
 					continue;
@@ -4400,7 +4528,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		std::set<SPIRV::ResultID> claimedMerges;
 		auto headers = blocks;
 		std::stable_sort(headers.begin(), headers.end(), [&](LLVMBasicBlockRef a, LLVMBasicBlockRef b) {
-			return dominators[a].size() < dominators[b].size();
+			return dominators[blockToIdx[a]].size() < dominators[blockToIdx[b]].size();
 		});
 		for (auto bb: headers) {
 			auto found = cfgInfos.find(blockID(bb));
@@ -4418,7 +4546,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	// SPIR-V requires a value's definition to come before its uses in block order (except through PHIs),
 	// and AIR's block order need not have that property, so emit the blocks in reverse post-order.
 	{
-		BlockSet visited;
+		std::set<LLVMBasicBlockRef> visited;
 		std::vector<LLVMBasicBlockRef> postOrder;
 		std::vector<std::pair<LLVMBasicBlockRef, size_t>> stack { { blocks.front(), 0 } };
 		visited.insert(blocks.front());

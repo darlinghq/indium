@@ -33,6 +33,9 @@ namespace Iridium {
 			};
 
 		private:
+			// one context per function, so that translations on different threads share no LLVM state; it is
+			// declared before the module so that the module is disposed of first
+			LLVMSupport::Context _context { nullptr, DynamicLLVM::LLVMContextDispose };
 			LLVMSupport::Module _module { nullptr, DynamicLLVM::LLVMDisposeModule };
 			LLVMSupport::MemoryBuffer _bitcodeBuffer { nullptr, DynamicLLVM::LLVMDisposeMemoryBuffer };
 			LLVMValueRef _function;
