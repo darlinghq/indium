@@ -68,6 +68,7 @@ bool Indium::PrivateDevice::importSemaphoreSyncFd(VkSemaphore semaphore, int fd)
 
 uint32_t Indium::DMABufImage::fourccForFormat(VkFormat format) {
 	switch (format) {
+		case VK_FORMAT_B8G8R8A8_SRGB:
 		case VK_FORMAT_B8G8R8A8_UNORM: return drmFormatARGB8888;
 		// the same bytes as UNORM: an importer reads the sRGB image's stored values
 		case VK_FORMAT_R8G8B8A8_SRGB:

@@ -15,12 +15,16 @@
 #include <indium/device.private.hpp>
 #include <indium/dmabuf-export.private.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
 #include <fcntl.h>
+#ifndef F_DUPFD_QUERY
+#define F_DUPFD_QUERY 1027
+#endif
 #include <linux/dma-buf.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -84,6 +88,8 @@ bool clearImage(const std::shared_ptr<PrivateDevice>& device, VkImage image, con
 		barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 		barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
 		barrier.srcQueueFamilyIndex = *device->graphicsQueueFamilyIndex();
+		// EXTERNAL: the consumer is another API on the same driver (GL through EGL); FOREIGN_EXT is for consumers outside the
+		// driver and needs VK_EXT_queue_family_foreign, which Indium does not enable
 		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
 		DynamicVK::vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 		DynamicVK::vkEndCommandBuffer(commands);
@@ -162,6 +168,7 @@ const char* formatName(VkFormat format) {
 		case VK_FORMAT_R8G8B8A8_UNORM: return "R8G8B8A8";
 		case VK_FORMAT_R16G16B16A16_SFLOAT: return "R16G16B16A16F";
 		case VK_FORMAT_R8G8B8A8_SRGB: return "R8G8B8A8_sRGB";
+		case VK_FORMAT_B8G8R8A8_SRGB: return "B8G8R8A8_sRGB";
 		default: return "?";
 	}
 }
@@ -222,12 +229,12 @@ int main() {
 			std::printf("INFO reason: %s\n", why.c_str());
 		}
 
-		const VkFormat formats[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8G8B8A8_SRGB };
-		const uint32_t expectedFourcc[] = { 0x34325241 /* AR24 */, 0x34324241 /* AB24 */, 0x48344241 /* AB4H */, 0x34324241 };
-		const uint32_t bytesPerPixel[] = { 4, 4, 8, 4 };
+		const VkFormat formats[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB };
+		const uint32_t expectedFourcc[] = { 0x34325241 /* AR24 */, 0x34324241 /* AB24 */, 0x48344241 /* AB4H */, 0x34324241, 0x34325241 };
+		const uint32_t bytesPerPixel[] = { 4, 4, 8, 4, 4 };
 		const uint32_t sizes[][2] = { { 1, 1 }, { 61, 23 }, { 1280, 720 } };
 
-		for (size_t f = 0; f < 4; ++f) {
+		for (size_t f = 0; f < 5; ++f) {
 			for (const auto& size: sizes) {
 				char name[128];
 				std::snprintf(name, sizeof(name), "%s %ux%u", formatName(formats[f]), size[0], size[1]);
@@ -316,9 +323,14 @@ int main() {
 				ok = ok && device->exportSemaphoreSyncFd(first->semaphore, fd);
 				report(ok, "a sync file to hand back");
 				auto wait = device->getWrappedBinarySemaphore();
-				int original = fd;
+				// a duplicate of the descriptor tells whether the import took (closed) the original: fcntl(F_DUPFD_QUERY) is 1 only
+				// while both numbers still name the same open file, whatever a driver thread opens in between
+				int canary = fd >= 0 ? dup(fd) : -1;
 				report(ok && device->importSemaphoreSyncFd(wait->semaphore, fd), "a sync file imports into a semaphore");
-				report(original < 0 || !fdIsOpen(original), "a successful import takes the sync file's fd");
+				report(canary < 0 || fcntl(canary, F_DUPFD_QUERY, fd) != 1, "a successful import takes the sync file's fd");
+				if (canary >= 0) {
+					close(canary);
+				}
 				report(ok && clearImage(device, image->image(), green, wait->semaphore, VK_NULL_HANDLE, true), "a submission waits on the imported semaphore and completes");
 
 				// -1 is a signalled payload
