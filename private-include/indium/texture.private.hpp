@@ -169,6 +169,20 @@ namespace Indium {
 		// both; without these, every other subclass of PrivateTexture stays abstract.
 		virtual void getBytes(Indium::Region region, size_t mipmapLevel, void* bytes, size_t bytesPerRow) override;
 		virtual void getBytes(Indium::Region region, size_t mipmapLevel, size_t slice, void* bytes, size_t bytesPerRow, size_t bytesPerImage) override;
+
+		/**
+		 * Whether something presents the texture (a drawable), which waits for the presentation semaphore a command
+		 * that writes it signals (see synchronizePresentation()). No other texture is given one.
+		 *
+		 * A texture class that indium does not know is taken to be one: drawables are implemented outside of indium
+		 * (IndiumKit, QuartzCore), and one that got no semaphore would be shown before its rendering is done. The
+		 * textures that indium makes itself, which nothing presents, say no.
+		 *
+		 * Declared after the virtuals the class had before it, so that none of those moves in the virtual table: code
+		 * that was built against the class without it still calls every older one correctly. Append new virtuals
+		 * after this one, never before it, for the same reason.
+		 */
+		virtual bool isPresentable() const { return true; }
 	};
 
 	class TextureView: public PrivateTexture {
@@ -257,6 +271,7 @@ namespace Indium {
 
 		virtual void precommit(std::shared_ptr<Indium::PrivateCommandBuffer> cmdbuf) override;
 		virtual bool needsExportablePresentationSemaphore() const override;
+		virtual bool isPresentable() const override { return _original->isPresentable(); }
 	};
 
 	/**
@@ -299,6 +314,7 @@ namespace Indium {
 		virtual HazardRange hazardRange() override;
 		virtual HazardTrackingMode hazardTrackingMode() const override;
 		virtual bool mayBeWrittenByShader() override;
+		virtual bool isPresentable() const override { return false; }
 
 		virtual std::shared_ptr<Buffer> buffer() const override;
 		virtual size_t bufferOffset() const override;
@@ -412,6 +428,7 @@ namespace Indium {
 		virtual void recordBufferToImage(VkCommandBuffer commandBuffer) override;
 		virtual void recordImageToBuffer(VkCommandBuffer commandBuffer) override;
 		virtual bool mayBeWrittenByShader() override;
+		virtual bool isPresentable() const override { return false; }
 
 		virtual std::shared_ptr<Buffer> buffer() const override;
 		virtual size_t bufferOffset() const override;

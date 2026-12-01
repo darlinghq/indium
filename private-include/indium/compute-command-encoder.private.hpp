@@ -95,5 +95,10 @@ namespace Indium {
 		virtual void waitForFence(const std::shared_ptr<Fence>& fence) override;
 
 		virtual void endEncoding() override;
+
+		/** Every texture that was set on the encoder, including the ones a later call replaced. */
+		const std::vector<std::shared_ptr<Texture>>& usedTextures() const {
+			return _functionResources.usedTextures;
+		}
 	};
 };
