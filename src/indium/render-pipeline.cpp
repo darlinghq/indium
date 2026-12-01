@@ -288,6 +288,13 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 			tmp.colorBlendOp = tmp.alphaBlendOp;
 			tmp.colorWriteMask = (colorInfo.writeMask & ColorWriteMask::Alpha) != ColorWriteMask::None ? VK_COLOR_COMPONENT_R_BIT : 0;
 		}
+		if (colorInfo.pixelFormat == PixelFormat::A8Unorm) {
+			// An A8Unorm attachment has only the alpha channel, so the alpha operation is the only one that applies (the
+			// colour operation of the descriptor does not reach the stored byte). Vulkan evaluates the alpha operation for
+			// the alpha component, but a driver that blends an alpha-only format as a colour channel (lavapipe does) would
+			// apply the colour operation: make both the alpha one. The R8 fallback above does that already.
+			tmp.colorBlendOp = tmp.alphaBlendOp;
+		}
 		// an attachment slot without a format has nothing to write to
 		if (colorInfo.pixelFormat == PixelFormat::Invalid) {
 			tmp.colorWriteMask = 0;

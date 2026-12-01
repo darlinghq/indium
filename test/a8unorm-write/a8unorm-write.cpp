@@ -159,6 +159,25 @@ int main() {
 				return device->newRenderPipelineState(descriptor);
 			};
 
+			// The alpha operation, with the alpha factors One/One: what an A8Unorm attachment stores is the alpha equation, so the
+			// colour operation (Add here) must not be the one that decides.
+			auto makeAlphaOperation = [&](Indium::BlendOperation operation) {
+				Indium::RenderPipelineDescriptor descriptor {};
+				descriptor.vertexFunction = library->newFunction("fullVertex");
+				descriptor.fragmentFunction = library->newFunction("colorFragment");
+				descriptor.colorAttachments.emplace_back();
+				auto& attachment = descriptor.colorAttachments[0];
+				attachment.pixelFormat = PixelFormat::A8Unorm;
+				attachment.blendingEnabled = true;
+				attachment.sourceRGBBlendFactor = Indium::BlendFactor::Zero;
+				attachment.destinationRGBBlendFactor = Indium::BlendFactor::Zero;
+				attachment.sourceAlphaBlendFactor = Indium::BlendFactor::One;
+				attachment.destinationAlphaBlendFactor = Indium::BlendFactor::One;
+				attachment.rgbBlendOperation = Indium::BlendOperation::Add;
+				attachment.alphaBlendOperation = operation;
+				return device->newRenderPipelineState(descriptor);
+			};
+
 			// clears the target to `clearAlpha`, draws the full-target triangle with `pipeline` (the fragment's
 			// alpha is 0.5; a null pipeline draws nothing) and returns the bytes
 			auto run = [&](float clearAlpha, const std::shared_ptr<Indium::RenderPipelineState>& pipeline) {
@@ -218,6 +237,20 @@ int main() {
 			for (const auto& c : cases) {
 				auto factorPipeline = makeFactors(c.source, c.destination);
 				report(factorPipeline && allWithin(run(0.25f, factorPipeline), c.expected), c.name);
+			}
+
+			// the alpha blend operation of an A8Unorm attachment (Metal applies it to the stored alpha; the colour operation is Add)
+			struct OperationCase { Indium::BlendOperation operation; int expected; const char* name; };
+			const OperationCase operations[] = {
+				{ Indium::BlendOperation::Add, 192, "alpha blend operation Add" },
+				{ Indium::BlendOperation::Subtract, 64, "alpha blend operation Subtract is source minus destination" },
+				{ Indium::BlendOperation::ReverseSubtract, 0, "alpha blend operation ReverseSubtract is destination minus source" },
+				{ Indium::BlendOperation::Min, 64, "alpha blend operation Min" },
+				{ Indium::BlendOperation::Max, 128, "alpha blend operation Max" },
+			};
+			for (const auto& o : operations) {
+				auto operationPipeline = makeAlphaOperation(o.operation);
+				report(operationPipeline && allWithin(run(0.25f, operationPipeline), o.expected), o.name);
 			}
 		}
 
