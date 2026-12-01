@@ -92,6 +92,7 @@ add_subdirectory(pipeline-bench)
 add_subdirectory(pipeline-cache)
 add_subdirectory(function-resources-snapshots)
 add_subdirectory(render-pipeline-variant-pass)
+add_subdirectory(render-pipeline-topology)
 add_subdirectory(quad-functions)
 add_subdirectory(diagnostics)
 
