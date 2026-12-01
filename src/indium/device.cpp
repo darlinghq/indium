@@ -15,6 +15,7 @@
 #include <indium/sampler.private.hpp>
 #include <indium/texture.private.hpp>
 #include <indium/depth-stencil.private.hpp>
+#include <indium/sparse-tile.private.hpp>
 #include <indium/event.private.hpp>
 #include <indium/compute-pipeline.private.hpp>
 #include <indium/dynamic-vk.hpp>
@@ -809,6 +810,7 @@ Indium::Size Indium::PrivateDevice::sparseTileSize(TextureType textureType, Pixe
 	if (textureType == TextureType::eTextureBuffer) {
 		return { 0, 0, 0 };
 	}
+	const PixelFormat originalFormat = pixelFormat;
 	VkImageAspectFlags queryAspect = pixelFormatToVkImageAspectFlags(pixelFormat);
 	if (pixelFormatIsStencilView(pixelFormat)) {
 		pixelFormat = stencilViewParentFormat(pixelFormat);
@@ -831,6 +833,8 @@ Indium::Size Indium::PrivateDevice::sparseTileSize(TextureType textureType, Pixe
 		return { 0, 0, 0 };
 	}
 
+	const TexelBlock block = sparseTileBlock(originalFormat);
+
 	if (tileSizeInBytes == 65536 && vkImgType != VK_IMAGE_TYPE_1D && DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties.isAvailable()) {
 		VkImageUsageFlags usage = (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
 			? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
@@ -840,9 +844,11 @@ Indium::Size Indium::PrivateDevice::sparseTileSize(TextureType textureType, Pixe
 		if (propCount > 0) {
 			std::vector<VkSparseImageFormatProperties> props(propCount);
 			DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties(_physicalDevice, vkFormat, vkImgType, vkSamples, usage, VK_IMAGE_TILING_OPTIMAL, &propCount, props.data());
+			// a combined format's tile is of its depth plane, like sparseTileBlock() counts
+			const VkImageAspectFlags wanted = (queryAspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : queryAspect;
 			const VkSparseImageFormatProperties* chosen = nullptr;
 			for (uint32_t i = 0; i < propCount; ++i) {
-				if ((props[i].aspectMask & queryAspect) != 0 && props[i].imageGranularity.width > 0) {
+				if ((props[i].aspectMask & wanted) != 0 && props[i].imageGranularity.width > 0) {
 					chosen = &props[i];
 					break;
 				}
@@ -851,67 +857,12 @@ Indium::Size Indium::PrivateDevice::sparseTileSize(TextureType textureType, Pixe
 				chosen = &props[0];
 			}
 			if (chosen) {
-				return { chosen->imageGranularity.width, chosen->imageGranularity.height, chosen->imageGranularity.depth };
+				return sparseTileSizeInPixels({ chosen->imageGranularity.width, chosen->imageGranularity.height, chosen->imageGranularity.depth }, block);
 			}
 		}
 	}
 
-	TexelBlock block = pixelFormatTexelBlock(pixelFormat);
-	if (block.bytes == 0) {
-		switch (pixelFormat) {
-			case PixelFormat::Depth16Unorm:          block = { 1, 1, 2 }; break;
-			case PixelFormat::Stencil8:              block = { 1, 1, 1 }; break;
-			case PixelFormat::Depth32Float:
-			case PixelFormat::Depth24Unorm_Stencil8: block = { 1, 1, 4 }; break;
-			case PixelFormat::Depth32Float_Stencil8: block = { 1, 1, 8 }; break;
-			default: return { 0, 0, 0 };
-		}
-	}
-	size_t blocksPerTile = tileSizeInBytes / (block.bytes * sampleCount);
-	if (blocksPerTile == 0) {
-		return { 0, 0, 0 };
-	}
-	switch (textureType) {
-		case TextureType::e1D:
-		case TextureType::e1DArray:
-			return { blocksPerTile * block.width, 1, 1 };
-		case TextureType::e2D:
-		case TextureType::e2DArray:
-		case TextureType::e2DMultisample:
-		case TextureType::eCube:
-		case TextureType::eCubeArray:
-		case TextureType::e2DMultisampleArray: {
-			size_t bw = 1;
-			size_t bh = 1;
-			bool growWidth = true;
-			while (bw * bh * 2 <= blocksPerTile) {
-				if (growWidth) {
-					bw *= 2;
-				} else {
-					bh *= 2;
-				}
-				growWidth = !growWidth;
-			}
-			return { bw * block.width, bh * block.height, 1 };
-		}
-		case TextureType::e3D: {
-			size_t bw = 1;
-			size_t bh = 1;
-			size_t bd = 1;
-			while (bw * bh * bd * 2 <= blocksPerTile) {
-				if (bw <= bh && bw <= bd) {
-					bw *= 2;
-				} else if (bh <= bd) {
-					bh *= 2;
-				} else {
-					bd *= 2;
-				}
-			}
-			return { bw * block.width, bh * block.height, bd };
-		}
-		default:
-			return { 0, 0, 0 };
-	}
+	return sparseTileSizeFromBytes(textureType, block, sampleCount, tileSizeInBytes);
 };
 
 size_t Indium::PrivateDevice::minimumLinearTextureAlignment(PixelFormat format) const {
