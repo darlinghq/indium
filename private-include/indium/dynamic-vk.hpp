@@ -202,6 +202,7 @@ namespace Indium {
 			_macro(vkGetPhysicalDeviceMemoryProperties2) \
 			_macro(vkGetPhysicalDeviceProperties) \
 			_macro(vkGetPhysicalDeviceProperties2) \
+			_macro(vkGetPhysicalDeviceSparseImageFormatProperties) \
 			_macro(vkGetPhysicalDeviceQueueFamilyProperties) \
 			_macro(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) \
 			_macro(vkGetPhysicalDeviceSurfaceFormatsKHR) \

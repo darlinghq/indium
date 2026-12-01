@@ -11,6 +11,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -69,6 +70,67 @@ int main() {
 			sampleCountsMatch = sampleCountsMatch && device->supportsTextureSampleCount(count) == ((renderable & count) != 0);
 		}
 		report(sampleCountsMatch, "texture sample counts");
+
+		const bool depth4Supported = (properties.properties.limits.framebufferDepthSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0;
+		const bool stencil4Supported = (properties.properties.limits.framebufferStencilSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0;
+		report(device->supportsPixelFormatMSAA(Indium::PixelFormat::Depth32Float, 1), "Depth32Float supports 1x MSAA");
+		report(device->supportsPixelFormatMSAA(Indium::PixelFormat::Depth32Float, 4) == depth4Supported, "Depth32Float 4x MSAA matches depth limits");
+		report(device->supportsPixelFormatMSAA(Indium::PixelFormat::X32_Stencil8, 4) == (depth4Supported && stencil4Supported), "X32_Stencil8 4x MSAA matches depth/stencil limits");
+		report(!device->supportsPixelFormatMSAA(Indium::PixelFormat::BC1_RGBA, 4), "BC1_RGBA does not support 4x MSAA");
+
+		auto checkTile = [&](Indium::TextureType type, Indium::PixelFormat fmt, const char* label, Indium::Size fallbackExpected) {
+			auto got = device->sparseTileSize(type, fmt, 1, 65536);
+			bool hasDriverSparse = false;
+			Indium::Size driverGranularity { 0, 0, 0 };
+			if (Indium::DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties.isAvailable()) {
+				uint32_t propCount = 0;
+				VkFormat vkFmt = VK_FORMAT_D32_SFLOAT;
+				VkImageAspectFlags queryAspect = VK_IMAGE_ASPECT_COLOR_BIT;
+				if (fmt == Indium::PixelFormat::RGBA8Unorm) {
+					vkFmt = VK_FORMAT_R8G8B8A8_UNORM;
+				} else if (fmt == Indium::PixelFormat::BC1_RGBA) {
+					vkFmt = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+				} else if (fmt == Indium::PixelFormat::Depth32Float) {
+					vkFmt = VK_FORMAT_D32_SFLOAT;
+					queryAspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+				} else if (fmt == Indium::PixelFormat::Stencil8) {
+					vkFmt = VK_FORMAT_S8_UINT;
+					queryAspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+				} else if (fmt == Indium::PixelFormat::X32_Stencil8) {
+					vkFmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+					queryAspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+				}
+				VkImageUsageFlags usage = (queryAspect != VK_IMAGE_ASPECT_COLOR_BIT)
+					? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+					: VK_IMAGE_USAGE_SAMPLED_BIT;
+				Indium::DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties(physicalDevice, vkFmt, VK_IMAGE_TYPE_2D, VK_SAMPLE_COUNT_1_BIT, usage, VK_IMAGE_TILING_OPTIMAL, &propCount, nullptr);
+				if (propCount > 0) {
+					std::vector<VkSparseImageFormatProperties> props(propCount);
+					Indium::DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties(physicalDevice, vkFmt, VK_IMAGE_TYPE_2D, VK_SAMPLE_COUNT_1_BIT, usage, VK_IMAGE_TILING_OPTIMAL, &propCount, props.data());
+					const VkSparseImageFormatProperties* chosen = nullptr;
+					for (uint32_t i = 0; i < propCount; ++i) {
+						if ((props[i].aspectMask & queryAspect) != 0 && props[i].imageGranularity.width > 0) {
+							chosen = &props[i];
+							break;
+						}
+					}
+					if (!chosen && propCount > 0 && props[0].imageGranularity.width > 0) {
+						chosen = &props[0];
+					}
+					if (chosen) {
+						hasDriverSparse = true;
+						driverGranularity = { chosen->imageGranularity.width, chosen->imageGranularity.height, chosen->imageGranularity.depth };
+					}
+				}
+			}
+			Indium::Size expected = hasDriverSparse ? driverGranularity : fallbackExpected;
+			report(got.width == expected.width && got.height == expected.height && got.depth == expected.depth, label);
+		};
+		checkTile(Indium::TextureType::e2D, Indium::PixelFormat::RGBA8Unorm, "sparseTileSize RGBA8Unorm 2D 64KB", { 128, 128, 1 });
+		checkTile(Indium::TextureType::e2D, Indium::PixelFormat::BC1_RGBA, "sparseTileSize BC1_RGBA 2D 64KB", { 512, 256, 1 });
+		checkTile(Indium::TextureType::e2D, Indium::PixelFormat::Depth32Float, "sparseTileSize Depth32Float 2D 64KB", { 128, 128, 1 });
+		checkTile(Indium::TextureType::e2D, Indium::PixelFormat::Stencil8, "sparseTileSize Stencil8 2D 64KB", { 256, 256, 1 });
+		checkTile(Indium::TextureType::e2D, Indium::PixelFormat::X32_Stencil8, "sparseTileSize X32_Stencil8 2D 64KB", { 128, 64, 1 });
 
 		const auto& limits = properties.properties.limits;
 		auto threads = device->maxThreadsPerThreadgroup();

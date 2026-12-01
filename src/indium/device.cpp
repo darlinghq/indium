@@ -760,6 +760,16 @@ bool Indium::PrivateDevice::supportsPixelFormatMSAA(PixelFormat format, uint32_t
 	if (sampleCount == 0 || (sampleCount & (sampleCount - 1)) != 0) {
 		return false;
 	}
+	if (pixelFormatIsStencilView(format)) {
+		format = stencilViewParentFormat(format);
+	}
+	VkImageAspectFlags aspect = pixelFormatToVkImageAspectFlags(format);
+	if (aspect == VK_IMAGE_ASPECT_NONE_KHR) {
+		return false;
+	}
+	if (aspect == VK_IMAGE_ASPECT_COLOR_BIT && pixelFormatIsCompressed(format)) {
+		return false;
+	}
 	VkFormat vkFormat = VK_FORMAT_UNDEFINED;
 	try {
 		vkFormat = textureVkFormat(format);
@@ -769,13 +779,16 @@ bool Indium::PrivateDevice::supportsPixelFormatMSAA(PixelFormat format, uint32_t
 	if (vkFormat == VK_FORMAT_UNDEFINED) {
 		return false;
 	}
+	VkImageUsageFlags usage = (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+		? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+		: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	VkImageFormatProperties properties {};
 	VkResult res = DynamicVK::vkGetPhysicalDeviceImageFormatProperties(
 		_physicalDevice,
 		vkFormat,
 		VK_IMAGE_TYPE_2D,
 		VK_IMAGE_TILING_OPTIMAL,
-		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+		usage,
 		0,
 		&properties
 	);
@@ -790,62 +803,112 @@ uint32_t Indium::PrivateDevice::maxPerStageDescriptorSamplers() const {
 };
 
 Indium::Size Indium::PrivateDevice::sparseTileSize(TextureType textureType, PixelFormat pixelFormat, uint32_t sampleCount, size_t tileSizeInBytes) const {
-	if (sampleCount == 0 || tileSizeInBytes == 0 || pixelFormat == PixelFormat::Invalid) {
+	if (sampleCount == 0 || (sampleCount & (sampleCount - 1)) != 0 || tileSizeInBytes == 0 || pixelFormat == PixelFormat::Invalid) {
+		return { 0, 0, 0 };
+	}
+	if (textureType == TextureType::eTextureBuffer) {
+		return { 0, 0, 0 };
+	}
+	VkImageAspectFlags queryAspect = pixelFormatToVkImageAspectFlags(pixelFormat);
+	if (pixelFormatIsStencilView(pixelFormat)) {
+		pixelFormat = stencilViewParentFormat(pixelFormat);
+	}
+	VkImageAspectFlags aspect = pixelFormatToVkImageAspectFlags(pixelFormat);
+	if (aspect == VK_IMAGE_ASPECT_NONE_KHR) {
 		return { 0, 0, 0 };
 	}
 	VkFormat vkFormat = VK_FORMAT_UNDEFINED;
+	VkImageType vkImgType = VK_IMAGE_TYPE_2D;
+	VkSampleCountFlagBits vkSamples = VK_SAMPLE_COUNT_1_BIT;
 	try {
 		vkFormat = textureVkFormat(pixelFormat);
+		vkImgType = textureTypeToVkImageType(textureType);
+		vkSamples = sampleCountToVk(sampleCount);
 	} catch (const BadEnumValue&) {
 		return { 0, 0, 0 };
 	}
-	size_t bytesPerPixel = pixelFormatToByteCount(pixelFormat);
-	if (vkFormat == VK_FORMAT_UNDEFINED || bytesPerPixel == 0) {
+	if (vkFormat == VK_FORMAT_UNDEFINED) {
 		return { 0, 0, 0 };
 	}
-	size_t texelsPerTile = tileSizeInBytes / (bytesPerPixel * sampleCount);
-	if (texelsPerTile == 0) {
+
+	if (tileSizeInBytes == 65536 && vkImgType != VK_IMAGE_TYPE_1D && DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties.isAvailable()) {
+		VkImageUsageFlags usage = (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+			? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+			: VK_IMAGE_USAGE_SAMPLED_BIT;
+		uint32_t propCount = 0;
+		DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties(_physicalDevice, vkFormat, vkImgType, vkSamples, usage, VK_IMAGE_TILING_OPTIMAL, &propCount, nullptr);
+		if (propCount > 0) {
+			std::vector<VkSparseImageFormatProperties> props(propCount);
+			DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties(_physicalDevice, vkFormat, vkImgType, vkSamples, usage, VK_IMAGE_TILING_OPTIMAL, &propCount, props.data());
+			const VkSparseImageFormatProperties* chosen = nullptr;
+			for (uint32_t i = 0; i < propCount; ++i) {
+				if ((props[i].aspectMask & queryAspect) != 0 && props[i].imageGranularity.width > 0) {
+					chosen = &props[i];
+					break;
+				}
+			}
+			if (!chosen && propCount > 0 && props[0].imageGranularity.width > 0) {
+				chosen = &props[0];
+			}
+			if (chosen) {
+				return { chosen->imageGranularity.width, chosen->imageGranularity.height, chosen->imageGranularity.depth };
+			}
+		}
+	}
+
+	TexelBlock block = pixelFormatTexelBlock(pixelFormat);
+	if (block.bytes == 0) {
+		switch (pixelFormat) {
+			case PixelFormat::Depth16Unorm:          block = { 1, 1, 2 }; break;
+			case PixelFormat::Stencil8:              block = { 1, 1, 1 }; break;
+			case PixelFormat::Depth32Float:
+			case PixelFormat::Depth24Unorm_Stencil8: block = { 1, 1, 4 }; break;
+			case PixelFormat::Depth32Float_Stencil8: block = { 1, 1, 8 }; break;
+			default: return { 0, 0, 0 };
+		}
+	}
+	size_t blocksPerTile = tileSizeInBytes / (block.bytes * sampleCount);
+	if (blocksPerTile == 0) {
 		return { 0, 0, 0 };
 	}
 	switch (textureType) {
 		case TextureType::e1D:
 		case TextureType::e1DArray:
-			return { texelsPerTile, 1, 1 };
+			return { blocksPerTile * block.width, 1, 1 };
 		case TextureType::e2D:
 		case TextureType::e2DArray:
 		case TextureType::e2DMultisample:
 		case TextureType::eCube:
 		case TextureType::eCubeArray:
 		case TextureType::e2DMultisampleArray: {
-			size_t w = 1;
-			size_t h = 1;
+			size_t bw = 1;
+			size_t bh = 1;
 			bool growWidth = true;
-			while (w * h * 2 <= texelsPerTile) {
+			while (bw * bh * 2 <= blocksPerTile) {
 				if (growWidth) {
-					w *= 2;
+					bw *= 2;
 				} else {
-					h *= 2;
+					bh *= 2;
 				}
 				growWidth = !growWidth;
 			}
-			return { w, h, 1 };
+			return { bw * block.width, bh * block.height, 1 };
 		}
 		case TextureType::e3D: {
-			size_t w = 1;
-			size_t h = 1;
-			size_t d = 1;
-			while (w * h * d * 2 <= texelsPerTile) {
-				if (w <= h && w <= d) {
-					w *= 2;
-				} else if (h <= d) {
-					h *= 2;
+			size_t bw = 1;
+			size_t bh = 1;
+			size_t bd = 1;
+			while (bw * bh * bd * 2 <= blocksPerTile) {
+				if (bw <= bh && bw <= bd) {
+					bw *= 2;
+				} else if (bh <= bd) {
+					bh *= 2;
 				} else {
-					d *= 2;
+					bd *= 2;
 				}
 			}
-			return { w, h, d };
+			return { bw * block.width, bh * block.height, bd };
 		}
-		case TextureType::eTextureBuffer:
 		default:
 			return { 0, 0, 0 };
 	}
