@@ -114,6 +114,7 @@ namespace Indium {
 			_macro(vkCmdWriteTimestamp) \
 			_macro(vkCmdFillBuffer) \
 			_macro(vkCmdPipelineBarrier) \
+			_macro(vkCmdClearColorImage) \
 			_macro(vkCmdPipelineBarrier2) \
 			_macro(vkCmdPushConstants) \
 			_macro(vkCmdSetBlendConstants) \
@@ -191,11 +192,15 @@ namespace Indium {
 			_macro(vkGetDeviceQueue) \
 			_macro(vkGetImageMemoryRequirements) \
 			_macro(vkGetImageSubresourceLayout) \
+			_macro(vkGetImageDrmFormatModifierPropertiesEXT) \
 			_macro(vkGetMemoryFdPropertiesKHR) \
+			_macro(vkGetMemoryFdKHR) \
 			_macro(vkGetMemoryHostPointerPropertiesEXT) \
 			_macro(vkGetPipelineCacheData) \
 			_macro(vkGetPhysicalDeviceFeatures2) \
 			_macro(vkGetPhysicalDeviceFormatProperties) \
+			_macro(vkGetPhysicalDeviceFormatProperties2) \
+			_macro(vkGetPhysicalDeviceExternalSemaphoreProperties) \
 			_macro(vkGetPhysicalDeviceImageFormatProperties) \
 			_macro(vkGetPhysicalDeviceImageFormatProperties2) \
 			_macro(vkGetPhysicalDeviceMemoryProperties) \
@@ -208,6 +213,7 @@ namespace Indium {
 			_macro(vkGetPhysicalDeviceSurfaceSupportKHR) \
 			_macro(vkGetPhysicalDeviceSurfacePresentModesKHR) \
 			_macro(vkGetSemaphoreCounterValue) \
+			_macro(vkGetSemaphoreFdKHR) \
 			_macro(vkGetSwapchainImagesKHR) \
 			_macro(vkMapMemory) \
 			_macro(vkMergePipelineCaches) \
@@ -215,10 +221,12 @@ namespace Indium {
 			_macro(vkQueuePresentKHR) \
 			_macro(vkQueueSubmit) \
 			_macro(vkQueueSubmit2) \
+			_macro(vkQueueWaitIdle) \
 			_macro(vkGetQueryPoolResults) \
 			_macro(vkResetQueryPool) \
 			_macro(vkSetHdrMetadataEXT) \
 			_macro(vkSignalSemaphore) \
+			_macro(vkImportSemaphoreFdKHR) \
 			_macro(vkUnmapMemory) \
 			_macro(vkUpdateDescriptorSets) \
 			_macro(vkWaitForFences) \

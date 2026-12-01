@@ -1909,7 +1909,11 @@ std::shared_ptr<Indium::TimelineSemaphore> Indium::PrivateDevice::getWrappedTime
 };
 
 Indium::BinarySemaphore Indium::PrivateDevice::getBinarySemaphore(bool exportable) {
-	if (exportable && !(_features & Feature::ExternalSemaphoreFD)) {
+	return getBinarySemaphore(exportable ? SemaphoreExportKind::OpaqueFd : SemaphoreExportKind::None);
+};
+
+Indium::BinarySemaphore Indium::PrivateDevice::getBinarySemaphore(SemaphoreExportKind exportKind) {
+	if (exportKind != SemaphoreExportKind::None && !(_features & Feature::ExternalSemaphoreFD)) {
 		throw std::runtime_error("Device does not support exportable semaphores");
 	}
 
@@ -1918,9 +1922,9 @@ Indium::BinarySemaphore Indium::PrivateDevice::getBinarySemaphore(bool exportabl
 
 	VkExportSemaphoreCreateInfo exportInfo {};
 
-	if (exportable) {
+	if (exportKind != SemaphoreExportKind::None) {
 		exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
-		exportInfo.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+		exportInfo.handleTypes = exportKind == SemaphoreExportKind::SyncFd ? VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT : VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
 
 		createInfo.pNext = &exportInfo;
 	}
@@ -1939,7 +1943,11 @@ void Indium::PrivateDevice::putBinarySemaphore(const BinarySemaphore& semaphore)
 };
 
 std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateDevice::getWrappedBinarySemaphore(bool exportable) {
-	return std::shared_ptr<Indium::BinarySemaphore>(new BinarySemaphore(getBinarySemaphore(exportable)), [](BinarySemaphore* ptr) {
+	return getWrappedBinarySemaphore(exportable ? SemaphoreExportKind::OpaqueFd : SemaphoreExportKind::None);
+};
+
+std::shared_ptr<Indium::BinarySemaphore> Indium::PrivateDevice::getWrappedBinarySemaphore(SemaphoreExportKind exportKind) {
+	return std::shared_ptr<Indium::BinarySemaphore>(new BinarySemaphore(getBinarySemaphore(exportKind)), [](BinarySemaphore* ptr) {
 		ptr->device->putBinarySemaphore(*ptr);
 		delete ptr;
 	});

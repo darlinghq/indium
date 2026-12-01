@@ -60,6 +60,7 @@ set(indium_sources
 	src/indium/depth-stencil.cpp
 	src/indium/device.cpp
 	src/indium/drawable.cpp
+	src/indium/dmabuf-export.cpp
 	src/indium/dynamic-vk.cpp
 	src/indium/event.cpp
 	src/indium/hazard-tracker.cpp

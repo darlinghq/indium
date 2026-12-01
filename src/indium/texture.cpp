@@ -402,6 +402,10 @@ bool Indium::TextureView::needsExportablePresentationSemaphore() const {
 	return _original->needsExportablePresentationSemaphore();
 };
 
+Indium::SemaphoreExportKind Indium::TextureView::presentationSemaphoreExport() const {
+	return _original->presentationSemaphoreExport();
+};
+
 const Indium::TimelineSemaphore& Indium::PrivateTexture::acquire(uint64_t& waitValue, std::shared_ptr<BinarySemaphore>& extraWaitSemaphore, uint64_t& signalValue) {
 	std::unique_lock lock(_syncMutex);
 
@@ -456,6 +460,15 @@ void Indium::PrivateTexture::precommit(std::shared_ptr<Indium::PrivateCommandBuf
 bool Indium::PrivateTexture::needsExportablePresentationSemaphore() const {
 	// by default, we do not need exportable presentation semaphores
 	return false;
+};
+
+Indium::SemaphoreExportKind Indium::PrivateTexture::presentationSemaphoreExport() const {
+	return needsExportablePresentationSemaphore() ? SemaphoreExportKind::OpaqueFd : SemaphoreExportKind::None;
+};
+
+void Indium::PrivateTexture::setExtraWaitSemaphore(std::shared_ptr<BinarySemaphore> semaphore) {
+	std::unique_lock lock(_syncMutex);
+	_extraWaitSemaphore = std::move(semaphore);
 };
 
 //

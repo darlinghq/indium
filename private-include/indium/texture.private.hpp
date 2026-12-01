@@ -153,6 +153,14 @@ namespace Indium {
 		virtual bool needsExportablePresentationSemaphore() const;
 
 		/**
+		 * Makes the next submission that uses the texture wait for `semaphore` (a binary semaphore that is signalled
+		 * or has a pending signal, such as one imported from a sync file), before it touches the texture. This is how
+		 * a consumer outside Vulkan that read the texture hands it back. A wait that was not consumed yet is replaced,
+		 * so only hand back in submission order: a later fence of the same producer covers the earlier ones.
+		 */
+		void setExtraWaitSemaphore(std::shared_ptr<BinarySemaphore> semaphore);
+
+		/**
 		 * Whether the image is a copy of the rows of a buffer that is kept equal to the buffer by copies around the
 		 * encoders that use it (BufferBacking::shadow). The command buffer records the copies, outside of any render pass.
 		 */
@@ -183,6 +191,15 @@ namespace Indium {
 		 * after this one, never before it, for the same reason.
 		 */
 		virtual bool isPresentable() const { return true; }
+
+		/**
+		 * What the semaphore that a submission signals when it has rendered to the texture has to be exportable as, for a
+		 * consumer outside Vulkan. By default an OPAQUE_FD semaphore when needsExportablePresentationSemaphore() says so.
+		 *
+		 * Declared after every other virtual function of this class on purpose: a library built against an older header
+		 * (QuartzCore, darling-metal) calls the slots it knows, so a new virtual function goes last.
+		 */
+		virtual SemaphoreExportKind presentationSemaphoreExport() const;
 	};
 
 	class TextureView: public PrivateTexture {
@@ -272,6 +289,7 @@ namespace Indium {
 		virtual void precommit(std::shared_ptr<Indium::PrivateCommandBuffer> cmdbuf) override;
 		virtual bool needsExportablePresentationSemaphore() const override;
 		virtual bool isPresentable() const override { return _original->isPresentable(); }
+		virtual SemaphoreExportKind presentationSemaphoreExport() const override;
 	};
 
 	/**
