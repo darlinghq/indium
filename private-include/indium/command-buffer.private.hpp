@@ -35,6 +35,12 @@ namespace Indium {
 		bool _completed = false;
 
 	public:
+		/**
+		 * For tests: when set, called on the submission thread right before a submission is finished (its drawables are
+		 * presented), which is where a command buffer that the GPU already completed has been retired by another thread.
+		 */
+		static std::function<void()> beforeFinishSubmissionForTests;
+
 		PrivateCommandBuffer(std::shared_ptr<PrivateCommandQueue> commandQueue);
 		~PrivateCommandBuffer();
 

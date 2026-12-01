@@ -321,6 +321,8 @@ void Indium::PrivateCommandBuffer::enqueue() {
 	_privateCommandQueue->enqueue(shared_from_this());
 };
 
+std::function<void()> Indium::PrivateCommandBuffer::beforeFinishSubmissionForTests;
+
 bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>>& afterSubmit) {
 	std::unique_lock lock(_mutex);
 
@@ -424,6 +426,9 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
 	lock.unlock();
 
 	afterSubmit.push_back([self, readWriteTextures = std::move(readWriteTextures), presentationSemaphores = std::move(presentationSemaphores), drawablesToPresent = std::move(drawablesToPresent)]() {
+		if (beforeFinishSubmissionForTests) {
+			beforeFinishSubmissionForTests();
+		}
 		self->finishSubmission(readWriteTextures, presentationSemaphores, drawablesToPresent);
 	});
 	return true;
