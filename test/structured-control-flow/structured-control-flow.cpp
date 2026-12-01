@@ -62,7 +62,8 @@ std::string irOf(const std::vector<Block>& blocks) {
 		} else if (block.successors.size() == 1) {
 			ir += "  br label %" + block.successors[0] + "\n";
 		} else {
-			ir += "  %cond" + n + " = icmp ne i32 %x, " + n + "\n";
+			// a condition of its own for every branch: none follows from the others
+			ir += "  %m" + n + " = mul i32 %x, " + std::to_string(2 * i + 3) + "\n  %cond" + n + " = icmp slt i32 %m" + n + ", 0\n";
 			ir += "  br i1 %cond" + n + ", label %" + block.successors[0] + ", label %" + block.successors[1] + "\n";
 		}
 	}
@@ -211,11 +212,11 @@ int main(int argc, char** argv) {
 		}, "h:L>exit,#7 #2:S>#4 #4:S>latch" },
 		{ "an if after a loop", {
 			{ "entry", { "h" } }, { "h", { "body", "after" } }, { "body", { "h" } }, { "after", { "a", "m" } }, { "a", { "m" } }, { "m", {} },
-		}, "h:L>after,#5 #2:S>#4" },
+		}, "h:L>after,#5 #2:S>#4 after:S>m" },
 		{ "a loop in an if in a loop, declared out of order", {
 			{ "entry", { "h1" } }, { "exit", {} }, { "latch1", { "h1" } }, { "body2", { "h2" } }, { "h2", { "body2", "j" } },
 			{ "j", { "latch1" } }, { "c", { "h2", "j" } }, { "h1", { "c", "exit" } },
-		}, "h1:L>exit,#9 #2:S>#8 c:S>j body2:L>#6,#5" },
+		}, "h1:L>exit,#12 #2:S>#11 c:S>j h2:L>#9,#8 #5:S>#7" },
 		{ "a loop that leaves from its latch, with a block between", {
 			{ "entry", { "h" } }, { "h", { "a" } }, { "a", { "latch" } }, { "latch", { "h", "exit" } }, { "exit", {} },
 		}, "h:L>exit,#2" },
@@ -224,13 +225,19 @@ int main(int argc, char** argv) {
 		}, "h:L>exit,#5 #2:S>#4" },
 		{ "two ifs that end at one block", {
 			{ "entry", { "a", "m" } }, { "a", { "b", "m" } }, { "b", { "m" } }, { "m", {} },
-		}, "entry:S>m" },
+		}, "entry:S>m a:S>#3" },
 		{ "a loop with a break around an if, in an if", {
 			{ "entry", { "h", "m" } }, { "h", { "body", "m" } }, { "body", { "t", "e" } }, { "t", { "m" } }, { "e", { "latch" } },
 			{ "latch", { "h" } }, { "m", {} },
-		}, "entry:S>#7 body:L>t,#5 #2:S>#4" },
+		}, "entry:S>m h:L>#8,#7 #2:S>#6 body:S>#5 #8:S>#10" },
+		{ "a loop that leaves from its latch, with an if in its body", {
+			{ "entry", { "h" } }, { "h", { "a" } }, { "a", { "b", "latch" } }, { "b", { "latch" } }, { "latch", { "h", "exit" } }, { "exit", {} },
+		}, "h:L>exit,#5 #2:S>latch" },
+		{ "a while loop in an if", {
+			{ "entry", { "h", "exit" } }, { "h", { "body", "exit" } }, { "body", { "h" } }, { "exit", {} },
+		}, "entry:S>exit h:L>#6,#5 #2:S>#4" },
 		chain("an outer loop around 20 ifs (84 blocks)", 20, false, 0xc04dfb04a452ee0aull),
-		chain("an outer loop around 30 ifs and 6 loops (136 blocks)", 30, true, 0xa39b86f1b27b8be4ull),
+		chain("an outer loop around 30 ifs and 6 loops (136 blocks)", 30, true, 0xda1b79dc43c3328dull),
 	};
 
 	unsigned failures = 0;
