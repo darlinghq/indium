@@ -6,11 +6,16 @@
 // any order. Asking whether the device can import creates no Vulkan device. Invalid layouts and
 // descriptors return nullptr.
 //
+// The memory of an imported image is a dedicated allocation, which is the size the image requires and not
+// the size of the whole buffer (Vulkan spec, VkMemoryDedicatedAllocateInfo). No validation layer is needed
+// to see it: the test wraps vkAllocateMemory and asks the driver what the image requires.
+//
 // The buffer is made with udmabuf from a sealed memfd (Linux kernel documentation); without
 // /dev/udmabuf, or on a device without the extensions, the import checks are skipped.
 
 #include <indium/indium.hpp>
 #include <indium/device.private.hpp>
+#include <indium/dynamic-vk.hpp>
 
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +46,42 @@ constexpr size_t bufferSize = 4096 + 7 * 4096;
 
 uint32_t pattern(size_t x, size_t y, uint32_t salt) {
 	return static_cast<uint32_t>(x | (y << 8) | (((x * 7 + y * 13 + salt) & 0xff) << 16)) | 0xff000000u;
+}
+
+// What vkAllocateMemory was asked for when it imported a DMA-BUF as the dedicated memory of an image
+struct Import {
+	VkDeviceSize allocationSize;
+	VkDeviceSize required;
+};
+std::vector<Import> imports;
+PFN_vkAllocateMemory realAllocateMemory = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL recordAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* info,
+	const VkAllocationCallbacks* allocator, VkDeviceMemory* memory) {
+	bool imported = false;
+	VkImage image = VK_NULL_HANDLE;
+	for (auto next = static_cast<const VkBaseInStructure*>(info->pNext); next; next = next->pNext) {
+		imported = imported || next->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+		if (next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+			image = reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(next)->image;
+		}
+	}
+	if (imported && image != VK_NULL_HANDLE) {
+		VkMemoryRequirements required {};
+		Indium::DynamicVK::vkGetImageMemoryRequirements(device, image, &required);
+		imports.push_back({ info->allocationSize, required.size });
+	}
+	return realAllocateMemory(device, info, allocator, memory);
+}
+
+// Makes the device's allocations of imported images visible to the test; false without the entry point.
+bool recordImports() {
+	if (!Indium::DynamicVK::vkAllocateMemory.isAvailable()) {
+		return false;
+	}
+	realAllocateMemory = reinterpret_cast<PFN_vkAllocateMemory>(Indium::DynamicVK::vkAllocateMemory.pointer);
+	Indium::DynamicVK::vkAllocateMemory.pointer = reinterpret_cast<void*>(&recordAllocateMemory);
+	return true;
 }
 
 struct Buffer {
@@ -131,6 +172,8 @@ int main() {
 		};
 		fill();
 
+		bool recording = recordImports();
+
 		// a pooled texture before the import, so that the import is not the pool's first user
 		auto before = pooledTexture(device);
 		auto texture = device->newTextureWithDMABuf(descriptor(), buffer.dmabuf, offset, bytesPerRow);
@@ -142,6 +185,15 @@ int main() {
 			texture = device->newTextureWithDMABuf(descriptor(), buffer.dmabuf, offset, bytesPerRow);
 		}
 		report(texture != nullptr, "newTextureWithDMABuf() imports a linear RGBA8 buffer");
+		if (!recording || imports.empty()) {
+			std::printf("SKIP the allocation of the import could not be observed\n");
+		} else {
+			const Import& import = imports.back();
+			std::printf("INFO import allocation %llu bytes, image requires %llu, buffer %zu\n",
+				static_cast<unsigned long long>(import.allocationSize), static_cast<unsigned long long>(import.required), bufferSize);
+			report(import.allocationSize == import.required, "the dedicated allocation of an import is the size the image requires");
+			report(import.required < bufferSize, "the buffer is larger than the image requires, so the check above can tell");
+		}
 		report(privateDevice->logicalDeviceCreated(), "newTextureWithDMABuf() creates the Vulkan device");
 		if (texture) {
 			std::vector<uint32_t> pixels(width * height);

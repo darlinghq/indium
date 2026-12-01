@@ -1060,8 +1060,10 @@ bool Indium::ConcreteTexture::importMemory(const DMABufImport& import, const VkM
 	VkMemoryAllocateInfo allocateInfo {};
 	allocateInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	allocateInfo.pNext = &importInfo;
-	// The memory is the whole buffer; the image's plane layout places it at the import offset.
-	allocateInfo.allocationSize = static_cast<VkDeviceSize>(bufferSize);
+	// A dedicated allocation is the size the image requires (Vulkan spec, VkMemoryDedicatedAllocateInfo),
+	// which includes the import offset the plane layout puts the image at. The buffer is at least that
+	// large (checked above); the rest of it is not this image's.
+	allocateInfo.allocationSize = reqs.size;
 	allocateInfo.memoryTypeIndex = __builtin_ctz(typeBits);
 
 	if (DynamicVK::vkAllocateMemory(_device->device(), &allocateInfo, nullptr, &_memory) != VK_SUCCESS) {
