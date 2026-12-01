@@ -18,7 +18,7 @@
 #include <indium/event.private.hpp>
 #include <indium/compute-pipeline.private.hpp>
 #include <indium/dynamic-vk.hpp>
-#include <indium/translation-cache.private.hpp>
+#include <indium/translation-store.private.hpp>
 
 #include <iridium/iridium.hpp>
 
@@ -1240,29 +1240,13 @@ std::shared_ptr<Indium::SamplerState> Indium::PrivateDevice::fallbackSampler() {
 std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* data, size_t length) {
 	ensureLogicalDevice();
 
-	// The module depends on nothing but the library's bytes, so a library seen before is not translated again
-	// (function constants are specialization constants of the module and are applied per function).
-	auto& translations = TranslationCache::shared();
-	auto key = Sha256::of(data, length);
-	auto entry = translations.find(key);
-
+	// The module depends on nothing but the library's bytes (function constants are specialization constants
+	// of the module and are applied per function), so a library seen before, by this process or an earlier
+	// one, is not translated again. nullptr: Iridium could not translate it, which is reported here instead of
+	// as an abort() in vkCreateShaderModule.
+	auto entry = TranslationStore::shared().translate(data, length);
 	if (!entry) {
-		size_t translatedSize = 0;
-		auto fresh = std::make_shared<TranslationCache::Entry>();
-		auto translatedData = Iridium::translate(data, length, translatedSize, fresh->outputInfo);
-
-		// translate() returns nullptr on failure, and a failed translation reports a
-		// zero output size, so there is no module to hand PrivateLibrary: it would
-		// call vkCreateShaderModule with a null pointer and abort() there, a crash a
-		// long way from the translation that failed. Report the failure here instead,
-		// the way newFunction reports an unknown name. Failures are not cached.
-		if (!translatedData) {
-			return nullptr;
-		}
-
-		fresh->spirv.assign(static_cast<const uint8_t*>(translatedData), static_cast<const uint8_t*>(translatedData) + translatedSize);
-		free(translatedData);
-		entry = translations.insert(key, fresh);
+		return nullptr;
 	}
 
 	return std::make_shared<PrivateLibrary>(shared_from_this(), reinterpret_cast<const char*>(entry->spirv.data()), entry->spirv.size(), functionInfosFromIridium(entry->outputInfo));

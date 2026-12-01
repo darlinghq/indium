@@ -95,6 +95,9 @@ add_subdirectory(physical-pointer)
 add_subdirectory(wide-vector-bitcast)
 add_subdirectory(pipeline-bench)
 add_subdirectory(pipeline-cache)
+add_subdirectory(cache-files)
+add_subdirectory(translation-record)
+add_subdirectory(translation-store)
 add_subdirectory(quad-functions)
 add_subdirectory(diagnostics)
 
@@ -195,3 +198,6 @@ add_subdirectory(framebuffer-fetch)
 add_subdirectory(float-controls-library)
 
 add_test(NAME render-attachment-slices COMMAND indium-test-render-attachment-slices)
+# the identity of the translator that the translation store keys its files by
+add_test(NAME translator-id COMMAND "${CMAKE_COMMAND}" "-DSCRIPT=${INDIUM_ROOT}/cmake/translator-id.cmake" "-DWORKDIR=${CMAKE_CURRENT_BINARY_DIR}/translator-id-work"
+	"-DREAL_HEADERS=INDIUM_TRANSLATOR_ID=${CMAKE_BINARY_DIR}/generated/iridium/iridium-id.hpp;INDIUM_RECORD_ID=${CMAKE_BINARY_DIR}/generated/indium/record-id.hpp" -P "${CMAKE_CURRENT_SOURCE_DIR}/translator-id/check.cmake")

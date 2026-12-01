@@ -2,6 +2,7 @@
 
 #include <indium/pipeline-cache.private.hpp>
 #include <indium/dynamic-vk.hpp>
+#include <indium/cache-files.private.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -30,69 +31,17 @@ constexpr auto saveInterval = std::chrono::seconds(2);
 constexpr time_t staleTemporaryAge = 60 * 60;
 constexpr time_t staleCacheAge = 30 * 24 * 60 * 60;
 
-void put32(uint8_t* out, uint32_t value) {
-	for (int i = 0; i < 4; ++i) {
-		out[i] = static_cast<uint8_t>(value >> (i * 8));
-	}
+using namespace Indium::CacheFiles;
+
+// what every cache of the process loaded and wrote
+std::mutex& totalsMutex() {
+	static auto* mutex = new std::mutex;
+	return *mutex;
 }
 
-void put64(uint8_t* out, uint64_t value) {
-	for (int i = 0; i < 8; ++i) {
-		out[i] = static_cast<uint8_t>(value >> (i * 8));
-	}
-}
-
-uint32_t get32(const uint8_t* in) {
-	uint32_t value = 0;
-	for (int i = 0; i < 4; ++i) {
-		value |= uint32_t(in[i]) << (i * 8);
-	}
-	return value;
-}
-
-uint64_t get64(const uint8_t* in) {
-	uint64_t value = 0;
-	for (int i = 0; i < 8; ++i) {
-		value |= uint64_t(in[i]) << (i * 8);
-	}
-	return value;
-}
-
-std::string hex(const uint8_t* bytes, size_t count) {
-	static const char digits[] = "0123456789abcdef";
-	std::string out;
-	for (size_t i = 0; i < count; ++i) {
-		out += digits[bytes[i] >> 4];
-		out += digits[bytes[i] & 15];
-	}
-	return out;
-}
-
-// mkdir -p, owner-only for what it creates
-bool makeDirectories(const std::string& path) {
-	std::string partial;
-	size_t position = 0;
-	while (position <= path.size()) {
-		size_t slash = path.find('/', position);
-		if (slash == std::string::npos) {
-			slash = path.size();
-		}
-		partial = path.substr(0, slash);
-		if (!partial.empty() && mkdir(partial.c_str(), 0700) != 0 && errno != EEXIST) {
-			return false;
-		}
-		position = slash + 1;
-	}
-	return true;
-}
-
-// The directory must be a real directory (not a link) that only this user can change.
-bool directoryIsPrivate(const std::string& path) {
-	struct stat info;
-	if (lstat(path.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) {
-		return false;
-	}
-	return info.st_uid == geteuid() && (info.st_mode & (S_IWGRP | S_IWOTH)) == 0;
+Indium::PipelineCache::Totals& totalsRef() {
+	static auto* totals = new Indium::PipelineCache::Totals;
+	return *totals;
 }
 
 // All the registered caches are flushed when the process exits, for applications that never release their device.
@@ -140,36 +89,11 @@ std::string Indium::PipelineCache::defaultDirectory() {
 		return value;
 	}
 
-	std::string root;
-#if defined(_CS_DARWIN_USER_CACHE_DIR)
-	char buffer[1024];
-	size_t length = confstr(_CS_DARWIN_USER_CACHE_DIR, buffer, sizeof(buffer));
-	if (length > 1 && length <= sizeof(buffer)) {
-		root = buffer;
-		while (root.size() > 1 && root.back() == '/') {
-			root.pop_back();
-		}
-	}
-#endif
-	if (root.empty()) {
-		auto home = getenv("HOME");
-#if defined(__APPLE__)
-		// confstr has no answer when the system has no per-user cache directory for this process
-		if (home && home[0] == '/') {
-			root = std::string(home) + "/Library/Caches";
-		}
-#else
-		if (auto xdg = getenv("XDG_CACHE_HOME"); xdg && xdg[0] == '/') {
-			root = xdg;
-		} else if (home && home[0] == '/') {
-			root = std::string(home) + "/.cache";
-		}
-#endif
-	}
+	auto root = userCacheRoot();
 	if (root.empty()) {
 		return "";
 	}
-	return root + "/org.darlinghq.indium/pipelines";
+	return root + "/pipelines";
 };
 
 std::string Indium::PipelineCache::currentExecutablePath() {
@@ -301,7 +225,14 @@ Indium::PipelineCache::PipelineCache(VkDevice device, const PipelineCacheIdentit
 			_cache = VK_NULL_HANDLE;
 		}
 	}
+	if (_loadStatus == LoadStatus::Rejected) {
+		std::scoped_lock lock(totalsMutex());
+		++totalsRef().rejected;
+	}
 	if (_loadStatus == LoadStatus::Loaded) {
+		std::scoped_lock lock(totalsMutex());
+		++totalsRef().loaded;
+		totalsRef().loadedBytes += blob.size();
 		_loadedBytes = blob.size();
 		_diskDigest = Sha256::of(blob.data(), blob.size());
 		_haveDiskDigest = true;
@@ -326,32 +257,12 @@ Indium::PipelineCache::~PipelineCache() {
 // reported through `rejected`.
 bool Indium::PipelineCache::readFile(std::vector<uint8_t>& blob, bool& rejected) {
 	rejected = false;
-	int fd = open(_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-	if (fd < 0) {
+	std::vector<uint8_t> bytes;
+	auto result = readPrivateFile(_path, wrapperSize, _maxFileSize + wrapperSize, bytes);
+	if (result == ReadResult::Missing) {
 		return false;
 	}
-
-	bool valid = false;
-	struct stat info;
-	if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == geteuid() && (info.st_mode & (S_IWGRP | S_IWOTH)) == 0 &&
-		info.st_size >= static_cast<off_t>(wrapperSize) && static_cast<uint64_t>(info.st_size) <= _maxFileSize + wrapperSize) {
-		std::vector<uint8_t> bytes(info.st_size);
-		size_t done = 0;
-		while (done < bytes.size()) {
-			ssize_t count = read(fd, bytes.data() + done, bytes.size() - done);
-			if (count < 0 && errno == EINTR) {
-				continue;
-			}
-			if (count <= 0) {
-				break;
-			}
-			done += count;
-		}
-		valid = done == bytes.size() && decodeFile(_identity, bytes.data(), bytes.size(), blob);
-	}
-	close(fd);
-
-	if (!valid) {
+	if (result != ReadResult::Ok || !decodeFile(_identity, bytes.data(), bytes.size(), blob)) {
 		unlink(_path.c_str());
 		rejected = true;
 		return false;
@@ -433,33 +344,15 @@ bool Indium::PipelineCache::saveLocked() {
 		}
 		auto bytes = encodeFile(_identity, blob.data(), blob.size());
 
-		static std::atomic<uint32_t> counter { 0 };
-		std::string temporary = _path + ".tmp." + std::to_string(getpid()) + "." + std::to_string(counter++);
-		int fd = open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-		if (fd < 0) {
-			break;
-		}
-		size_t done = 0;
-		bool ok = true;
-		while (done < bytes.size()) {
-			ssize_t count = write(fd, bytes.data() + done, bytes.size() - done);
-			if (count < 0 && errno == EINTR) {
-				continue;
-			}
-			if (count <= 0) {
-				ok = false;
-				break;
-			}
-			done += count;
-		}
-		ok = (close(fd) == 0) && ok;
-		if (!ok || rename(temporary.c_str(), _path.c_str()) != 0) {
-			unlink(temporary.c_str());
+		if (!writeFileAtomically(_path, bytes.data(), bytes.size())) {
 			break;
 		}
 		_diskDigest = Sha256::of(blob.data(), blob.size());
 		_haveDiskDigest = true;
 		written = true;
+		std::scoped_lock totalsLock(totalsMutex());
+		++totalsRef().written;
+		totalsRef().writtenBytes += bytes.size();
 	} while (false);
 
 	flock(lockFd, LOCK_UN);
@@ -503,4 +396,18 @@ void Indium::PipelineCache::removeStaleFiles() {
 		}
 	}
 	closedir(dir);
+};
+
+Indium::PipelineCache::Totals Indium::PipelineCache::totals() {
+	std::scoped_lock lock(totalsMutex());
+	return totalsRef();
+};
+
+std::string Indium::PipelineCache::statsLine() {
+	auto totals = PipelineCache::totals();
+	char buffer[160];
+	snprintf(buffer, sizeof(buffer), "indium: pipeline cache: %llu files loaded (%.1f KiB), %llu rejected, %llu written (%.1f KiB)",
+		(unsigned long long)totals.loaded, totals.loadedBytes / 1024.0, (unsigned long long)totals.rejected,
+		(unsigned long long)totals.written, totals.writtenBytes / 1024.0);
+	return buffer;
 };

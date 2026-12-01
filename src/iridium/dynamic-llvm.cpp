@@ -1,6 +1,7 @@
 #include <iridium/dynamic-llvm.hpp>
 #include <llvm/Config/llvm-config.h>
 #include <cstdio>
+#include <string>
 
 #ifdef DARLING
 	#include <elfcalls.h>
@@ -8,6 +9,7 @@
 #endif
 
 static void* libraryHandle = NULL;
+static std::string loadedLLVMVersion = "unloaded";
 
 #define DYNAMICLLVM_FUNCTION_DEF(_name) \
 	Iridium::DynamicLLVM::DynamicFunction<decltype(_name)> Iridium::DynamicLLVM::_name(#_name);
@@ -39,10 +41,16 @@ bool Iridium::DynamicLLVM::init() {
 			"; rebuild and reinstall the runtime with matching LLVM headers and library\n", LLVM_VERSION_MAJOR, loaded);
 		return false;
 	}
+	loadedLLVMVersion = std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
 	return true;
 };
 
+std::string Iridium::DynamicLLVM::loadedVersion() {
+	return loadedLLVMVersion;
+};
+
 void Iridium::DynamicLLVM::finit() {
+	loadedLLVMVersion = "unloaded";
 	if (libraryHandle) {
 #ifdef DARLING
 		_elfcalls->dlclose(libraryHandle);

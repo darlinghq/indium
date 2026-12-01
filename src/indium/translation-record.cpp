@@ -1,0 +1,459 @@
+// Copyright (C) 2026 Lubos Dolezel
+
+#include <indium/translation-record.private.hpp>
+#include <indium/cache-files.private.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <limits>
+#include <string>
+
+namespace {
+
+using namespace Indium::CacheFiles;
+
+constexpr char magic[8] = { 'I', 'N', 'D', 'T', 'R', '\0', '\0', '\0' };
+constexpr size_t headerSize = 88;  // magic 8, layout version 4, header size 4, key 32, payload size 8, payload SHA-256 32
+
+// Which values each of Iridium's enumerations has. Every switch names all of its enumerators and is an error
+// (not a warning) when one is missing, so an enumerator added to Iridium stops this from compiling until it is
+// listed here, instead of every record that holds it being refused for good.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch"
+bool known(Iridium::FunctionType value) {
+	switch (value) {
+		case Iridium::FunctionType::Vertex:
+		case Iridium::FunctionType::Fragment:
+		case Iridium::FunctionType::Kernel:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::BindingType value) {
+	switch (value) {
+		case Iridium::BindingType::Buffer:
+		case Iridium::BindingType::Texture:
+		case Iridium::BindingType::Sampler:
+		case Iridium::BindingType::VertexInput:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::TextureAccessType value) {
+	switch (value) {
+		case Iridium::TextureAccessType::Sample:
+		case Iridium::TextureAccessType::Read:
+		case Iridium::TextureAccessType::Write:
+		case Iridium::TextureAccessType::ReadWrite:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::FunctionConstantInfo::Type value) {
+	switch (value) {
+		case Iridium::FunctionConstantInfo::Type::Bool:
+		case Iridium::FunctionConstantInfo::Type::Int:
+		case Iridium::FunctionConstantInfo::Type::UInt:
+		case Iridium::FunctionConstantInfo::Type::Float:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::EmbeddedSampler::AddressMode value) {
+	switch (value) {
+		case Iridium::EmbeddedSampler::AddressMode::ClampToZero:
+		case Iridium::EmbeddedSampler::AddressMode::ClampToEdge:
+		case Iridium::EmbeddedSampler::AddressMode::Repeat:
+		case Iridium::EmbeddedSampler::AddressMode::MirrorRepeat:
+		case Iridium::EmbeddedSampler::AddressMode::ClampToBorderColor:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::EmbeddedSampler::Filter value) {
+	switch (value) {
+		case Iridium::EmbeddedSampler::Filter::Nearest:
+		case Iridium::EmbeddedSampler::Filter::Linear:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::EmbeddedSampler::MipFilter value) {
+	switch (value) {
+		case Iridium::EmbeddedSampler::MipFilter::None:
+		case Iridium::EmbeddedSampler::MipFilter::Nearest:
+		case Iridium::EmbeddedSampler::MipFilter::Linear:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::EmbeddedSampler::CompareFunction value) {
+	switch (value) {
+		case Iridium::EmbeddedSampler::CompareFunction::None:
+		case Iridium::EmbeddedSampler::CompareFunction::Less:
+		case Iridium::EmbeddedSampler::CompareFunction::LessEqual:
+		case Iridium::EmbeddedSampler::CompareFunction::Greater:
+		case Iridium::EmbeddedSampler::CompareFunction::GreaterEqual:
+		case Iridium::EmbeddedSampler::CompareFunction::Equal:
+		case Iridium::EmbeddedSampler::CompareFunction::NotEqual:
+		case Iridium::EmbeddedSampler::CompareFunction::Always:
+		case Iridium::EmbeddedSampler::CompareFunction::Never:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::EmbeddedSampler::BorderColor value) {
+	switch (value) {
+		case Iridium::EmbeddedSampler::BorderColor::TransparentBlack:
+		case Iridium::EmbeddedSampler::BorderColor::OpaqueBlack:
+		case Iridium::EmbeddedSampler::BorderColor::OpaqueWhite:
+			return true;
+	}
+	return false;
+}
+#pragma GCC diagnostic pop
+
+class Writer {
+public:
+	std::vector<uint8_t> bytes;
+
+	void u8(uint8_t value) { bytes.push_back(value); };
+	void u32(uint32_t value) {
+		uint8_t buffer[4];
+		put32(buffer, value);
+		bytes.insert(bytes.end(), buffer, buffer + 4);
+	};
+	void u64(uint64_t value) {
+		uint8_t buffer[8];
+		put64(buffer, value);
+		bytes.insert(bytes.end(), buffer, buffer + 8);
+	};
+	void f32(float value) { uint32_t bits; memcpy(&bits, &value, 4); u32(bits); };
+	void boolean(bool value) { u8(value ? 1 : 0); };
+	void string(const std::string& value) {
+		u32(static_cast<uint32_t>(value.size()));
+		bytes.insert(bytes.end(), value.begin(), value.end());
+	};
+	template<class E>
+	void enumerator(E value) { u8(static_cast<uint8_t>(value)); };
+};
+
+class Reader {
+public:
+	Reader(const uint8_t* begin, const uint8_t* end): _position(begin), _end(end) {};
+
+	bool ok() const { return _ok; };
+	bool atEnd() const { return _position == _end; };
+
+	uint8_t u8() { return take(1) ? *(_position - 1) : 0; };
+	uint32_t u32() { return take(4) ? get32(_position - 4) : 0; };
+	uint64_t u64() { return take(8) ? get64(_position - 8) : 0; };
+	float f32() { uint32_t bits = u32(); float value; memcpy(&value, &bits, 4); return value; };
+	bool boolean() { uint8_t value = u8(); _ok = _ok && value <= 1; return value == 1; };
+	size_t size() {
+		uint64_t value = u64();
+		_ok = _ok && value <= std::numeric_limits<size_t>::max();
+		return _ok ? static_cast<size_t>(value) : 0;
+	};
+	// The next `length` bytes, or nullptr if there are fewer left
+	const uint8_t* raw(size_t length) { return take(length) ? _position - length : nullptr; };
+	std::string string() {
+		uint32_t length = u32();
+		if (!take(length)) {
+			return "";
+		}
+		return std::string(reinterpret_cast<const char*>(_position - length), length);
+	};
+	// An element count, which cannot be more than what is left if each element takes `minimumBytes`
+	// (this keeps a corrupt count from allocating more than the file holds).
+	size_t count(size_t minimumBytes) {
+		uint32_t value = u32();
+		if (_ok && static_cast<uint64_t>(value) * minimumBytes > static_cast<uint64_t>(_end - _position)) {
+			_ok = false;
+		}
+		return _ok ? value : 0;
+	};
+	template<class E>
+	E enumerator() {
+		auto value = static_cast<E>(u8());
+		_ok = _ok && known(value);
+		return value;
+	};
+
+private:
+	const uint8_t* _position;
+	const uint8_t* _end;
+	bool _ok = true;
+
+	bool take(size_t length) {
+		if (!_ok || static_cast<size_t>(_end - _position) < length) {
+			_ok = false;
+			return false;
+		}
+		_position += length;
+		return true;
+	};
+};
+
+// The members are bound by name so that a field added to a struct stops this from compiling (a
+// structured binding must name every member), instead of leaving the field out of the record.
+
+void write(Writer& out, const Iridium::FunctionConstantInfo& value) {
+	const auto& [name, type, index, specializationID, definedSpecializationID] = value;
+	out.string(name);
+	out.enumerator(type);
+	out.u64(index);
+	out.u32(specializationID);
+	out.u32(definedSpecializationID);
+}
+
+void write(Writer& out, const Iridium::BindingInfo& value) {
+	const auto& [type, index, internalIndex, textureAccessType, embeddedSamplerIndex, texelBuffer] = value;
+	out.enumerator(type);
+	out.u64(index);
+	out.u64(internalIndex);
+	out.enumerator(textureAccessType);
+	out.u64(embeddedSamplerIndex);
+	out.boolean(texelBuffer);
+}
+
+void write(Writer& out, const Iridium::EmbeddedSampler& value) {
+	const auto& [widthAddressMode, heightAddressMode, depthAddressMode, magnificationFilter, minificationFilter, mipmapFilter,
+		usesNormalizedCoordinates, compareFunction, anisotropyLevel, borderColor, lodMin, lodMax] = value;
+	out.enumerator(widthAddressMode);
+	out.enumerator(heightAddressMode);
+	out.enumerator(depthAddressMode);
+	out.enumerator(magnificationFilter);
+	out.enumerator(minificationFilter);
+	out.enumerator(mipmapFilter);
+	out.boolean(usesNormalizedCoordinates);
+	out.enumerator(compareFunction);
+	out.u8(anisotropyLevel);
+	out.enumerator(borderColor);
+	out.f32(lodMin);
+	out.f32(lodMax);
+}
+
+void write(Writer& out, const Iridium::StructMemberInfo& value) {
+	const auto& [offset, typeName, name] = value;
+	out.u64(offset);
+	out.string(typeName);
+	out.string(name);
+}
+
+void write(Writer& out, const Iridium::ArgumentInfo& value) {
+	const auto& [type, index, name, typeName, size, alignment, members] = value;
+	out.enumerator(type);
+	out.u64(index);
+	out.string(name);
+	out.string(typeName);
+	out.u64(size);
+	out.u64(alignment);
+	out.u32(static_cast<uint32_t>(members.size()));
+	for (const auto& member: members) {
+		write(out, member);
+	}
+}
+
+void write(Writer& out, const Iridium::FunctionInfo& value) {
+	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs] = value;
+	out.enumerator(type);
+	out.u32(static_cast<uint32_t>(functionConstants.size()));
+	for (const auto& item: functionConstants) {
+		write(out, item);
+	}
+	out.u32(static_cast<uint32_t>(bindings.size()));
+	for (const auto& item: bindings) {
+		write(out, item);
+	}
+	out.u32(static_cast<uint32_t>(embeddedSamplers.size()));
+	for (const auto& item: embeddedSamplers) {
+		write(out, item);
+	}
+	out.u32(static_cast<uint32_t>(arguments.size()));
+	for (const auto& item: arguments) {
+		write(out, item);
+	}
+	out.u64(maxTotalThreadsPerThreadgroup);
+	out.boolean(stageInRegionSpecializationIDs.has_value());
+	if (stageInRegionSpecializationIDs) {
+		for (auto id: *stageInRegionSpecializationIDs) {
+			out.u32(id);
+		}
+	}
+}
+
+void write(Writer& out, const Iridium::OutputInfo& value) {
+	const auto& [functionInfos] = value;
+	// sorted, so that one translation always gives the same bytes
+	std::vector<const std::pair<const std::string, Iridium::FunctionInfo>*> sorted;
+	for (const auto& entry: functionInfos) {
+		sorted.push_back(&entry);
+	}
+	std::sort(sorted.begin(), sorted.end(), [](const auto* a, const auto* b) { return a->first < b->first; });
+	out.u32(static_cast<uint32_t>(sorted.size()));
+	for (const auto* entry: sorted) {
+		out.string(entry->first);
+		write(out, entry->second);
+	}
+}
+
+// The smallest a serialized element can be, for Reader::count
+constexpr size_t minFunctionConstantBytes = 4 + 1 + 8 + 4 + 4;
+constexpr size_t minBindingBytes = 1 + 8 + 8 + 1 + 8 + 1;
+constexpr size_t minEmbeddedSamplerBytes = 3 + 2 + 1 + 1 + 1 + 1 + 1 + 4 + 4;
+constexpr size_t minMemberBytes = 8 + 4 + 4;
+constexpr size_t minArgumentBytes = 1 + 8 + 4 + 4 + 8 + 8 + 4;
+constexpr size_t minFunctionBytes = 1 + 4 * 4 + 8 + 1;
+
+void read(Reader& in, Iridium::FunctionConstantInfo& value) {
+	value.name = in.string();
+	value.type = in.enumerator<Iridium::FunctionConstantInfo::Type>();
+	value.index = in.size();
+	value.specializationID = in.u32();
+	value.definedSpecializationID = in.u32();
+}
+
+void read(Reader& in, Iridium::BindingInfo& value) {
+	value.type = in.enumerator<Iridium::BindingType>();
+	value.index = in.size();
+	value.internalIndex = in.size();
+	value.textureAccessType = in.enumerator<Iridium::TextureAccessType>();
+	value.embeddedSamplerIndex = in.size();
+	value.texelBuffer = in.boolean();
+}
+
+void read(Reader& in, Iridium::EmbeddedSampler& value) {
+	using S = Iridium::EmbeddedSampler;
+	value.widthAddressMode = in.enumerator<S::AddressMode>();
+	value.heightAddressMode = in.enumerator<S::AddressMode>();
+	value.depthAddressMode = in.enumerator<S::AddressMode>();
+	value.magnificationFilter = in.enumerator<S::Filter>();
+	value.minificationFilter = in.enumerator<S::Filter>();
+	value.mipmapFilter = in.enumerator<S::MipFilter>();
+	value.usesNormalizedCoordinates = in.boolean();
+	value.compareFunction = in.enumerator<S::CompareFunction>();
+	value.anisotropyLevel = in.u8();
+	value.borderColor = in.enumerator<S::BorderColor>();
+	value.lodMin = in.f32();
+	value.lodMax = in.f32();
+}
+
+void read(Reader& in, Iridium::StructMemberInfo& value) {
+	value.offset = in.size();
+	value.typeName = in.string();
+	value.name = in.string();
+}
+
+void read(Reader& in, Iridium::ArgumentInfo& value) {
+	value.type = in.enumerator<Iridium::BindingType>();
+	value.index = in.size();
+	value.name = in.string();
+	value.typeName = in.string();
+	value.size = in.size();
+	value.alignment = in.size();
+	value.members.resize(in.count(minMemberBytes));
+	for (auto& member: value.members) {
+		read(in, member);
+	}
+}
+
+template<class T>
+void readList(Reader& in, std::vector<T>& list, size_t minimumBytes) {
+	list.resize(in.count(minimumBytes));
+	for (auto& item: list) {
+		read(in, item);
+	}
+}
+
+void read(Reader& in, Iridium::FunctionInfo& value) {
+	value.type = in.enumerator<Iridium::FunctionType>();
+	readList(in, value.functionConstants, minFunctionConstantBytes);
+	readList(in, value.bindings, minBindingBytes);
+	readList(in, value.embeddedSamplers, minEmbeddedSamplerBytes);
+	readList(in, value.arguments, minArgumentBytes);
+	value.maxTotalThreadsPerThreadgroup = in.size();
+	if (in.boolean()) {
+		std::array<uint32_t, 6> ids;
+		for (auto& id: ids) {
+			id = in.u32();
+		}
+		value.stageInRegionSpecializationIDs = ids;
+	}
+}
+
+void read(Reader& in, Iridium::OutputInfo& value) {
+	size_t functions = in.count(4 + minFunctionBytes);
+	for (size_t i = 0; i < functions && in.ok(); ++i) {
+		auto name = in.string();
+		Iridium::FunctionInfo info;
+		read(in, info);
+		value.functionInfos.emplace(std::move(name), std::move(info));
+	}
+}
+
+}
+
+std::vector<uint8_t> Indium::TranslationRecord::encode(const Sha256Digest& key, const TranslationCache::Entry& entry, uint64_t translateNanos) {
+	Writer payload;
+	payload.u64(translateNanos);
+	payload.u64(entry.spirv.size());
+	payload.bytes.insert(payload.bytes.end(), entry.spirv.begin(), entry.spirv.end());
+	write(payload, entry.outputInfo);
+
+	std::vector<uint8_t> out(headerSize);
+	memcpy(&out[0], magic, 8);
+	put32(&out[8], layoutVersion);
+	put32(&out[12], headerSize);
+	memcpy(&out[16], key.data(), key.size());
+	put64(&out[48], payload.bytes.size());
+	auto digest = Sha256::of(payload.bytes.data(), payload.bytes.size());
+	memcpy(&out[56], digest.data(), digest.size());
+	out.insert(out.end(), payload.bytes.begin(), payload.bytes.end());
+	return out;
+};
+
+bool Indium::TranslationRecord::decode(const Sha256Digest& key, const uint8_t* bytes, size_t size, TranslationCache::Entry& entry, uint64_t& translateNanos) {
+	if (size < headerSize || memcmp(bytes, magic, 8) != 0 || get32(bytes + 8) != layoutVersion || get32(bytes + 12) != headerSize) {
+		return false;
+	}
+	if (memcmp(bytes + 16, key.data(), key.size()) != 0 || get64(bytes + 48) != size - headerSize) {
+		return false;
+	}
+	const uint8_t* payload = bytes + headerSize;
+	size_t payloadSize = size - headerSize;
+	auto digest = Sha256::of(payload, payloadSize);
+	if (memcmp(digest.data(), bytes + 56, digest.size()) != 0) {
+		return false;
+	}
+
+	Reader in(payload, payload + payloadSize);
+	uint64_t nanos = in.u64();
+	size_t spirvSize = in.size();
+	if (!in.ok() || spirvSize > payloadSize || spirvSize < 5 * sizeof(uint32_t) || spirvSize % sizeof(uint32_t) != 0) {
+		return false;
+	}
+	TranslationCache::Entry decoded;
+	auto module = in.raw(spirvSize);
+	if (!module || get32(module) != 0x07230203) {
+		return false;
+	}
+	decoded.spirv.assign(module, module + spirvSize);
+	read(in, decoded.outputInfo);
+	if (!in.ok() || !in.atEnd()) {
+		return false;
+	}
+
+	entry = std::move(decoded);
+	translateNanos = nanos;
+	return true;
+};

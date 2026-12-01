@@ -71,6 +71,19 @@ namespace Indium {
 		 */
 		bool save();
 
+		/**
+		 * What every cache of this process loaded and wrote, for the statistics line (INDIUM_CACHE_STATS).
+		 */
+		struct Totals {
+			uint64_t loaded = 0;        // files handed to the driver
+			uint64_t loadedBytes = 0;
+			uint64_t rejected = 0;      // files that failed validation, or that the driver refused
+			uint64_t written = 0;       // files written
+			uint64_t writtenBytes = 0;
+		};
+		static Totals totals();
+		static std::string statsLine();
+
 		LoadStatus loadStatus() const { return _loadStatus; };
 		size_t loadedBytes() const { return _loadedBytes; };
 		bool persistent() const { return !_path.empty(); };

@@ -176,6 +176,13 @@ namespace Iridium {
 	};
 
 	/**
+	 * Identifies this build of the translator: its sources and flags, the LLVM it was built against and the
+	 * LLVM it loaded (after init()). Two builds with the same id translate the same AIR to the same SPIR-V, so
+	 * it is what a cache of translations is keyed by.
+	 */
+	std::string translatorId();
+
+	/**
 	 * @returns A pointer allocated with `malloc`, or `nullptr` if translation failed.
 	 */
 	void* translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo);
