@@ -35,6 +35,12 @@ namespace Indium {
 		bool _completed = false;
 
 	public:
+		/**
+		 * For tests: when set, called on the submission thread right before a submission is finished (its drawables are
+		 * presented), which is where a command buffer that the GPU already completed has been retired by another thread.
+		 */
+		static std::function<void()> beforeFinishSubmissionForTests;
+
 		PrivateCommandBuffer(std::shared_ptr<PrivateCommandQueue> commandQueue);
 		~PrivateCommandBuffer();
 
@@ -196,7 +202,7 @@ namespace Indium {
 		void prepareSubmission();
 		void freeSegments(VkCommandPool pool, const std::vector<VkCommandBuffer>& segments);
 		/** Runs on the submission thread right after the last batch has been submitted. */
-		void finishSubmission(const std::vector<std::shared_ptr<Texture>>& readWriteTextures, const std::vector<std::shared_ptr<BinarySemaphore>>& presentationSemaphores);
+		void finishSubmission(const std::vector<std::shared_ptr<Texture>>& readWriteTextures, const std::vector<std::shared_ptr<BinarySemaphore>>& presentationSemaphores, const std::vector<std::shared_ptr<Drawable>>& drawablesToPresent);
 
 		uint64_t _completionValue = 0;
 		std::vector<std::shared_ptr<BinarySemaphore>> _retainedSemaphores;

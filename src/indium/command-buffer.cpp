@@ -328,6 +328,8 @@ void Indium::PrivateCommandBuffer::enqueue() {
 	_privateCommandQueue->enqueue(shared_from_this());
 };
 
+std::function<void()> Indium::PrivateCommandBuffer::beforeFinishSubmissionForTests;
+
 bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>>& afterSubmit) {
 	std::unique_lock lock(_mutex);
 
@@ -421,13 +423,20 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
 	auto self = shared_from_this();
 	auto readWriteTextures = std::move(submission.readWriteTextures);
 	auto presentationSemaphores = std::move(submission.presentationSemaphores);
+	// What this command buffer presents is taken here, while the mutex is held, and not when the submission is finished
+	// below: a command buffer the GPU completes quickly is retired (which releases _drawablesToPresent) by another
+	// thread before this one gets to finish, and its drawables would never be presented.
+	auto drawablesToPresent = _drawablesToPresent;
 	_submission.reset();
 
 	queueLock.unlock();
 	lock.unlock();
 
-	afterSubmit.push_back([self, readWriteTextures = std::move(readWriteTextures), presentationSemaphores = std::move(presentationSemaphores)]() {
-		self->finishSubmission(readWriteTextures, presentationSemaphores);
+	afterSubmit.push_back([self, readWriteTextures = std::move(readWriteTextures), presentationSemaphores = std::move(presentationSemaphores), drawablesToPresent = std::move(drawablesToPresent)]() {
+		if (beforeFinishSubmissionForTests) {
+			beforeFinishSubmissionForTests();
+		}
+		self->finishSubmission(readWriteTextures, presentationSemaphores, drawablesToPresent);
 	});
 	return true;
 };
@@ -634,7 +643,7 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 	_submission = std::move(submissionPtr);
 };
 
-void Indium::PrivateCommandBuffer::finishSubmission(const std::vector<std::shared_ptr<Texture>>& readWriteTextures, const std::vector<std::shared_ptr<BinarySemaphore>>& presentationSemaphores) {
+void Indium::PrivateCommandBuffer::finishSubmission(const std::vector<std::shared_ptr<Texture>>& readWriteTextures, const std::vector<std::shared_ptr<BinarySemaphore>>& presentationSemaphores, const std::vector<std::shared_ptr<Drawable>>& drawablesToPresent) {
 	// now that the binary semaphore signals are pending, we can allow them to be used
 	for (size_t i = 0; i < readWriteTextures.size(); ++i) {
 		if (presentationSemaphores[i]) {
@@ -643,12 +652,7 @@ void Indium::PrivateCommandBuffer::finishSubmission(const std::vector<std::share
 	}
 
 	// we can now queue drawables for presentation and they'll be synchronized properly
-	std::vector<std::shared_ptr<Drawable>> drawables;
-	{
-		std::scoped_lock lock(_mutex);
-		drawables = _drawablesToPresent;
-	}
-	for (const auto& drawable: drawables) {
+	for (const auto& drawable: drawablesToPresent) {
 		drawable->present();
 	}
 };
