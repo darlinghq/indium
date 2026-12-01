@@ -196,7 +196,7 @@ namespace Indium {
 		void prepareSubmission();
 		void freeSegments(VkCommandPool pool, const std::vector<VkCommandBuffer>& segments);
 		/** Runs on the submission thread right after the last batch has been submitted. */
-		void finishSubmission(const std::vector<std::shared_ptr<Texture>>& readWriteTextures, const std::vector<std::shared_ptr<BinarySemaphore>>& presentationSemaphores);
+		void finishSubmission(const std::vector<std::shared_ptr<Texture>>& readWriteTextures, const std::vector<std::shared_ptr<BinarySemaphore>>& presentationSemaphores, const std::vector<std::shared_ptr<Drawable>>& drawablesToPresent);
 
 		uint64_t _completionValue = 0;
 		std::vector<std::shared_ptr<BinarySemaphore>> _retainedSemaphores;
