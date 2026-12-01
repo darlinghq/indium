@@ -19,12 +19,15 @@
 #include <vulkan/vulkan_core.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <mutex>
+#include <string>
 
 Indium::RenderCommandEncoder::~RenderCommandEncoder() {};
 
-Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr<PrivateCommandBuffer> commandBuffer, const RenderPassDescriptor& descriptor):
+Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr<PrivateCommandBuffer> commandBuffer, const RenderPassDescriptor& inDescriptor):
 	_privateCommandBuffer(commandBuffer),
-	_descriptor(descriptor),
+	_descriptor(inDescriptor),
 	_privateDevice(commandBuffer->privateDevice()),
 	_descriptorPools(_privateDevice->device())
 {
@@ -34,9 +37,66 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 	auto vkCmdBuf = buf->commandBuffer();
 	_tracked = buf->hazardsTracked();
 
+	// An attachment is one level of one slice of its texture (colorAttachments[n].level and .slice), but the
+	// framebuffer takes the image view of the whole texture: all six faces of a cube, every level of a mipmapped
+	// texture, all slices of an array. A pass that renders to face 3 of a cube would render to its first layer, and
+	// one that renders to a level above 0 to level 0. Attach a view of the level and slice instead. A pass with
+	// renderTargetArrayLength > 1 renders to that many layers, taken to start at the attachment's slice, so its view
+	// is an array view of them; an attachment that is resolved takes no level or slice.
+	// Only two-dimensional textures, cubes and arrays of them have such a view. A texture of another type (3D, where
+	// the attachment names a depth plane, or 1D) is attached whole, as every attachment was before.
+	// `which` names the attachment in the error for a level or slice the texture does not have.
+	auto attachSubresource = [&](auto& attachment, bool resolves, const std::string& which) {
+		if (!attachment.texture || resolves) {
+			return;
+		}
+		auto type = attachment.texture->textureType();
+		bool hasSlices = type == TextureType::eCube || type == TextureType::eCubeArray || type == TextureType::e2DArray || type == TextureType::e2DMultisampleArray;
+		if (!hasSlices && type != TextureType::e2D && type != TextureType::e2DMultisample) {
+			return;
+		}
+		size_t slices = hasSlices ? std::dynamic_pointer_cast<PrivateTexture>(attachment.texture)->vulkanArrayLength() : 1;
+		if (attachment.level >= attachment.texture->mipmapLevelCount() || attachment.slice >= slices) {
+			throw std::runtime_error("The " + which + " of a render pass names level " + std::to_string(attachment.level) + ", slice " +
+				std::to_string(attachment.slice) + " of a texture with " + std::to_string(attachment.texture->mipmapLevelCount()) +
+				" levels and " + std::to_string(slices) + " slices");
+		}
+		bool layered = hasSlices && _descriptor.renderTargetArrayLength > 1;
+		size_t layers = layered ? std::min(_descriptor.renderTargetArrayLength, slices - attachment.slice) : 1;
+		bool wholeTexture = attachment.level == 0 && attachment.slice == 0 && attachment.texture->mipmapLevelCount() == 1 &&
+			(!hasSlices || (layered && layers == slices));
+		if (wholeTexture) {
+			return;
+		}
+		auto viewType = attachment.texture->sampleCount() > 1
+			? (layered ? TextureType::e2DMultisampleArray : TextureType::e2DMultisample)
+			: (layered ? TextureType::e2DArray : TextureType::e2D);
+		auto view = attachment.texture->newTextureView(attachment.texture->pixelFormat(), viewType, Range<size_t> { attachment.level, 1 }, Range<size_t> { attachment.slice, layers });
+		if (!view) {
+			throw std::runtime_error("The texture of a render pass attachment has no view of its level and slice");
+		}
+		attachment.texture = view;
+		attachment.level = 0;
+		attachment.slice = 0;
+	};
+	for (size_t i = 0; i < _descriptor.colorAttachments.size(); ++i) {
+		auto& color = _descriptor.colorAttachments[i];
+		attachSubresource(color, color.storeAction == StoreAction::MultisampleResolve || color.storeAction == StoreAction::StoreAndMultisampleResolve, "color attachment " + std::to_string(i));
+	}
+	if (_descriptor.depthAttachment) {
+		attachSubresource(*_descriptor.depthAttachment, false, "depth attachment");
+	}
+	if (_descriptor.stencilAttachment) {
+		attachSubresource(*_descriptor.stencilAttachment, false, "stencil attachment");
+	}
+	const auto& descriptor = _descriptor;
+
 	// A pass may have no color attachments (a depth-only pass) and gaps between them; unused color
 	// attachments stay in the subpass as VK_ATTACHMENT_UNUSED so the pipeline's indices still match.
-	// Depth and stencil share one Vulkan attachment, so when both are given they must be the same image.
+	// Depth and stencil share one Vulkan attachment, so when both are given they must be the same image. Each has a
+	// view of its own by now, which starts at the level and slice it names; when those differ the pass renders both to
+	// the depth attachment's, because one attachment cannot be two subresources. Code that sets the slice of the
+	// depth attachment only is the likely case, and it rendered (to slice 0) before attachments named a slice at all.
 	auto depthStencilTexture = descriptor.depthAttachment ? descriptor.depthAttachment->texture :
 		(descriptor.stencilAttachment ? descriptor.stencilAttachment->texture : nullptr);
 	if (descriptor.depthAttachment && descriptor.stencilAttachment && descriptor.depthAttachment->texture != descriptor.stencilAttachment->texture) {
@@ -44,6 +104,15 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 		auto stencilImage = std::dynamic_pointer_cast<PrivateTexture>(descriptor.stencilAttachment->texture);
 		if (!depthImage || !stencilImage || depthImage->image() != stencilImage->image()) {
 			throw std::runtime_error("Separate depth and stencil textures are unsupported");
+		}
+		if (depthImage->imageBaseLevel() != stencilImage->imageBaseLevel() || depthImage->imageBaseLayer() != stencilImage->imageBaseLayer()) {
+			static std::once_flag warned;
+			std::call_once(warned, [&] {
+				fprintf(stderr, "Indium: a render pass has its depth attachment at level %zu, slice %zu and its stencil attachment at "
+					"level %zu, slice %zu of one texture; both are rendered to the depth attachment's (said once)\n",
+					depthImage->imageBaseLevel(), depthImage->imageBaseLayer(), stencilImage->imageBaseLevel(), stencilImage->imageBaseLayer());
+			});
+			_descriptor.stencilAttachment->texture = descriptor.depthAttachment->texture;
 		}
 	}
 
