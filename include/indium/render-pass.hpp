@@ -47,13 +47,13 @@ namespace Indium {
 	};
 
 	struct RenderPassDepthAttachmentDescriptor: public RenderPassAttachmentDescriptor {
-		double clearDepth;
-		MultisampleDepthResolveFilter depthResolveFilter;
+		double clearDepth = 1.0;
+		MultisampleDepthResolveFilter depthResolveFilter = MultisampleDepthResolveFilter::Sample0;
 	};
 
 	struct RenderPassStencilAttachmentDescriptor: public RenderPassAttachmentDescriptor {
-		uint32_t clearStencil;
-		MultisampleStencilResolveFilter stencilResolveFilter;
+		uint32_t clearStencil = 0;
+		MultisampleStencilResolveFilter stencilResolveFilter = MultisampleStencilResolveFilter::Sample0;
 	};
 
 	struct RenderPassSampleBufferAttachmentDescriptor {
@@ -69,14 +69,14 @@ namespace Indium {
 		std::optional<RenderPassDepthAttachmentDescriptor> depthAttachment;
 		std::optional<RenderPassStencilAttachmentDescriptor> stencilAttachment;
 		std::shared_ptr<Buffer> visibilityResultBuffer;
-		size_t renderTargetArrayLength;
-		size_t imageblockSampleLength;
-		size_t threadgroupMemoryLength;
-		size_t tileWidth;
-		size_t tileHeight;
-		size_t defaultRasterSampleCount;
-		size_t renderTargetWidth;
-		size_t renderTargetHeight;
+		size_t renderTargetArrayLength = 0;
+		size_t imageblockSampleLength = 0;
+		size_t threadgroupMemoryLength = 0;
+		size_t tileWidth = 0;
+		size_t tileHeight = 0;
+		size_t defaultRasterSampleCount = 0;
+		size_t renderTargetWidth = 0;
+		size_t renderTargetHeight = 0;
 		std::shared_ptr<RasterizationRateMap> rasterizationRateMap;
 		std::unordered_map<size_t, RenderPassSampleBufferAttachmentDescriptor> sampleBufferAttachments;
 		std::vector<SamplePosition> samplePositions;
