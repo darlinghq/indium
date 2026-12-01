@@ -10,4 +10,6 @@ add_test(NAME translation-record COMMAND indium-test-translation-record
 	"${CMAKE_CURRENT_SOURCE_DIR}/../basic-compute/add.metallib"
 	"${CMAKE_CURRENT_SOURCE_DIR}/../function-constants/function-constants.metallib"
 	"${CMAKE_CURRENT_SOURCE_DIR}/../sampler/AAPLShaders.metallib"
-	"${CMAKE_CURRENT_SOURCE_DIR}/../texturing/shaders.metallib")
+	"${CMAKE_CURRENT_SOURCE_DIR}/../texturing/shaders.metallib"
+	"${CMAKE_CURRENT_SOURCE_DIR}/../lighting/shaders.metallib"
+	"${CMAKE_CURRENT_SOURCE_DIR}/../triangle/AAPLShaders.metallib")

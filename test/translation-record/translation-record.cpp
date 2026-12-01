@@ -88,6 +88,8 @@ Indium::TranslationCache::Entry handMade() {
 	argument.members.push_back(StructMemberInfo { 32, "float4", "color" });
 	argument.members.push_back(StructMemberInfo { 48, "int", "count" });
 	vertex.arguments.push_back(argument);
+	vertex.stageInterface.push_back(Iridium::FunctionInfo::StageInterfaceField { "position", "Dv4_f", 0 });
+	vertex.stageInterface.push_back(Iridium::FunctionInfo::StageInterfaceField { "uv", "Dv2_f", 3 });
 	vertex.maxTotalThreadsPerThreadgroup = 1024;
 	vertex.stageInRegionSpecializationIDs = std::array<uint32_t, 6> { 1, 2, 3, 4, 5, 6 };
 	entry.outputInfo.functionInfos["vertex_main"] = vertex;
@@ -126,6 +128,7 @@ void testHandMade() {
 	report(vertex.arguments.size() == 1 && vertex.arguments[0].name == "uniforms" && vertex.arguments[0].typeName == "Uniforms" && vertex.arguments[0].size == 64 &&
 		vertex.arguments[0].alignment == 16 && vertex.arguments[0].members.size() == 2 && vertex.arguments[0].members[1].name == "count" &&
 		vertex.arguments[0].members[1].offset == 48, "arguments and their members");
+	report(vertex.stageInterface.size() == 2 && vertex.stageInterface[1].name == "uv" && vertex.stageInterface[1].type == "Dv2_f" && vertex.stageInterface[1].location == 3 && vertex.stageInterface[0].name == "position", "stage interface");
 	report(vertex.maxTotalThreadsPerThreadgroup == 1024 && vertex.stageInRegionSpecializationIDs && (*vertex.stageInRegionSpecializationIDs)[5] == 6, "thread limit and stage-in region");
 	report(!decoded.outputInfo.functionInfos.at("a_kernel").stageInRegionSpecializationIDs && decoded.outputInfo.functionInfos.size() == 2, "an absent stage-in region stays absent");
 }
@@ -157,6 +160,10 @@ void testRefusals(const Indium::Sha256Digest& key, const std::vector<uint8_t>& b
 	auto version = bytes;
 	version[8] += 1;
 	report(!accepts(key, version), name + ": another layout version is refused");
+
+	auto versionOne = bytes;
+	versionOne[8] = 1;
+	report(!accepts(key, versionOne), name + ": a record of layout version 1, from before the stage interface, is refused");
 
 	// checksum right, contents wrong
 	std::vector<uint8_t> payload(bytes.begin() + headerSize, bytes.end());
@@ -216,6 +223,15 @@ void testLibrary(const char* path) {
 	bool ok = Indium::TranslationRecord::decode(key, bytes.data(), bytes.size(), decoded, nanos);
 	report(ok && decoded.spirv == first.spirv && decoded.outputInfo.functionInfos.size() == first.outputInfo.functionInfos.size(), name + ": the record decodes to the translation");
 	report(ok && Indium::TranslationRecord::encode(key, decoded, 42) == bytes, name + ": and encodes again to the same bytes");
+	size_t interfaceFields = 0;
+	for (const auto& [function, info]: decoded.outputInfo.functionInfos) {
+		interfaceFields += info.stageInterface.size();
+	}
+	size_t expectedFields = 0;
+	for (const auto& [function, info]: first.outputInfo.functionInfos) {
+		expectedFields += info.stageInterface.size();
+	}
+	report(interfaceFields == expectedFields, name + ": and keeps the stage interface (" + std::to_string(expectedFields) + " fields)");
 	testRefusals(key, bytes, name);
 }
 
