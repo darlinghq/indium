@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <mutex>
+#include <string>
 
 Indium::RenderCommandEncoder::~RenderCommandEncoder() {};
 
@@ -42,15 +43,26 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 	// one that renders to a level above 0 to level 0. Attach a view of the level and slice instead. A pass with
 	// renderTargetArrayLength > 1 renders to that many layers, taken to start at the attachment's slice, so its view
 	// is an array view of them; an attachment that is resolved takes no level or slice.
-	auto attachSubresource = [&](auto& attachment, bool resolves) {
+	// Only two-dimensional textures, cubes and arrays of them have such a view. A texture of another type (3D, where
+	// the attachment names a depth plane, or 1D) is attached whole, as every attachment was before.
+	// `which` names the attachment in the error for a level or slice the texture does not have.
+	auto attachSubresource = [&](auto& attachment, bool resolves, const std::string& which) {
 		if (!attachment.texture || resolves) {
 			return;
 		}
 		auto type = attachment.texture->textureType();
 		bool hasSlices = type == TextureType::eCube || type == TextureType::eCubeArray || type == TextureType::e2DArray || type == TextureType::e2DMultisampleArray;
+		if (!hasSlices && type != TextureType::e2D && type != TextureType::e2DMultisample) {
+			return;
+		}
 		size_t slices = hasSlices ? std::dynamic_pointer_cast<PrivateTexture>(attachment.texture)->vulkanArrayLength() : 1;
+		if (attachment.level >= attachment.texture->mipmapLevelCount() || attachment.slice >= slices) {
+			throw std::runtime_error("The " + which + " of a render pass names level " + std::to_string(attachment.level) + ", slice " +
+				std::to_string(attachment.slice) + " of a texture with " + std::to_string(attachment.texture->mipmapLevelCount()) +
+				" levels and " + std::to_string(slices) + " slices");
+		}
 		bool layered = hasSlices && _descriptor.renderTargetArrayLength > 1;
-		size_t layers = layered ? std::min(_descriptor.renderTargetArrayLength, slices - std::min(attachment.slice, slices - 1)) : 1;
+		size_t layers = layered ? std::min(_descriptor.renderTargetArrayLength, slices - attachment.slice) : 1;
 		bool wholeTexture = attachment.level == 0 && attachment.slice == 0 && attachment.texture->mipmapLevelCount() == 1 &&
 			(!hasSlices || (layered && layers == slices));
 		if (wholeTexture) {
@@ -67,14 +79,15 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 		attachment.level = 0;
 		attachment.slice = 0;
 	};
-	for (auto& color: _descriptor.colorAttachments) {
-		attachSubresource(color, color.storeAction == StoreAction::MultisampleResolve || color.storeAction == StoreAction::StoreAndMultisampleResolve);
+	for (size_t i = 0; i < _descriptor.colorAttachments.size(); ++i) {
+		auto& color = _descriptor.colorAttachments[i];
+		attachSubresource(color, color.storeAction == StoreAction::MultisampleResolve || color.storeAction == StoreAction::StoreAndMultisampleResolve, "color attachment " + std::to_string(i));
 	}
 	if (_descriptor.depthAttachment) {
-		attachSubresource(*_descriptor.depthAttachment, false);
+		attachSubresource(*_descriptor.depthAttachment, false, "depth attachment");
 	}
 	if (_descriptor.stencilAttachment) {
-		attachSubresource(*_descriptor.stencilAttachment, false);
+		attachSubresource(*_descriptor.stencilAttachment, false, "stencil attachment");
 	}
 	const auto& descriptor = _descriptor;
 

@@ -348,7 +348,48 @@ int main() {
 				report(warnings == 1 && log.find("level 0, slice 1 and its stencil attachment at level 0, slice 2") != std::string::npos,
 					"the four passes that differ are warned about once, with the levels and slices of the first");
 				report(!separate && what.find("Separate depth and stencil textures") != std::string::npos, "depth and stencil of two textures are refused");
+				what.clear();
+				bool beyond = rendersTo(depthStencil, 0, 4, 0, 4, 0, 4, what);
+				report(!beyond && what.find("The depth attachment of a render pass names level 0, slice 4") != std::string::npos,
+					"a depth attachment of a slice the texture does not have is refused by name");
 			}
+		}
+
+		// a level or slice the texture does not have is refused, and the error names the attachment
+		{
+			auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, side, side, false);
+			descriptor.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
+			auto plain = device->newTexture(descriptor);
+			descriptor.textureType = Indium::TextureType::e2DArray;
+			descriptor.arrayLength = 4;
+			auto array = device->newTexture(descriptor);
+			// the error of a pass with `texture` as its second color attachment, or "" when it renders
+			auto refusal = [&](const std::shared_ptr<Indium::Texture>& texture, size_t level, size_t slice, size_t layers = 0) {
+				Indium::RenderPassDescriptor pass {};
+				pass.renderTargetArrayLength = layers;
+				pass.colorAttachments.resize(2);
+				pass.colorAttachments[1].texture = texture;
+				pass.colorAttachments[1].level = level;
+				pass.colorAttachments[1].slice = slice;
+				pass.colorAttachments[1].loadAction = Indium::LoadAction::Clear;
+				pass.colorAttachments[1].storeAction = Indium::StoreAction::Store;
+				auto commandBuffer = queue->commandBuffer();
+				try {
+					auto encoder = commandBuffer->renderCommandEncoder(pass);
+					encoder->endEncoding();
+				} catch (const std::runtime_error& e) {
+					return std::string(e.what());
+				}
+				commandBuffer->commit();
+				commandBuffer->waitUntilCompleted();
+				return std::string();
+			};
+			report(refusal(array, 0, 3).empty(), "the last slice of an array is rendered to");
+			report(refusal(array, 0, 4) == "The color attachment 1 of a render pass names level 0, slice 4 of a texture with 1 levels and 4 slices",
+				"a slice past the last is refused, with the attachment and what the texture has");
+			report(refusal(array, 0, 7, 2).find("slice 7") != std::string::npos, "also in a pass that renders to several layers");
+			report(refusal(array, 1, 0).find("level 1, slice 0") != std::string::npos, "a level the texture does not have is refused");
+			report(refusal(plain, 0, 1).find("level 0, slice 1") != std::string::npos, "a slice of a texture that has none is refused");
 		}
 
 		Indium::DynamicVK::vkCreateImageView.pointer = reinterpret_cast<void*>(originalCreateImageView);
