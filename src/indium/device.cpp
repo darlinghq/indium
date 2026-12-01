@@ -1388,6 +1388,22 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		functionInfo.embeddedSamplers = functionReflection.embeddedSamplers;
 
 		{
+			std::set<std::pair<ArgumentKind, size_t>> seenArguments;
+			for (const auto& argument: functionReflection.arguments) {
+				if (static_cast<size_t>(argument.kind) > static_cast<size_t>(ArgumentKind::VertexInput)) {
+					return fail("function '" + name + "' has an argument of an unknown kind");
+				}
+				if (argument.kind == ArgumentKind::VertexInput && functionReflection.functionType != FunctionType::Vertex) {
+					return fail("function '" + name + "' is not a vertex function and has a vertex input argument");
+				}
+				if (!seenArguments.emplace(argument.kind, argument.index).second) {
+					return fail("function '" + name + "' has two arguments of the same kind with index " + std::to_string(argument.index));
+				}
+				functionInfo.arguments.push_back(argument);
+			}
+		}
+
+		{
 			std::unordered_set<std::string> interfaceNames;
 			for (const auto& field: functionReflection.stageInterface) {
 				if (!interfaceNames.insert(field.name).second) {

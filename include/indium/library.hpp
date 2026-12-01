@@ -357,6 +357,13 @@ namespace Indium {
 		 * function allows no more than this.
 		 */
 		size_t maxTotalThreadsPerThreadgroup = 0;
+
+		/**
+		 * The buffers, textures, samplers and vertex inputs the function declares, which
+		 * Function::argumentInfo() returns. Two arguments of a function may not have the same kind and
+		 * index, and a vertex input belongs to a vertex function only.
+		 */
+		std::vector<ArgumentInfo> arguments;
 	};
 
 	/**

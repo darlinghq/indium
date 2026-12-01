@@ -13,3 +13,4 @@ compile_commands.*.json
 !test/function-constant-types/function-constant-types.spv
 *.air
 *.bak
+!test/mslc-argument-reflection/shaders.spv
