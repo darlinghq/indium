@@ -884,59 +884,11 @@ Indium::Size Indium::PrivateDevice::sparseTileSize(TextureType textureType, Pixe
 	if (textureType == TextureType::eTextureBuffer) {
 		return { 0, 0, 0 };
 	}
-	const PixelFormat originalFormat = pixelFormat;
-	VkImageAspectFlags queryAspect = pixelFormatToVkImageAspectFlags(pixelFormat);
-	if (pixelFormatIsStencilView(pixelFormat)) {
-		pixelFormat = stencilViewParentFormat(pixelFormat);
-	}
-	VkImageAspectFlags aspect = pixelFormatToVkImageAspectFlags(pixelFormat);
-	if (aspect == VK_IMAGE_ASPECT_NONE_KHR) {
-		return { 0, 0, 0 };
-	}
-	VkFormat vkFormat = VK_FORMAT_UNDEFINED;
-	VkImageType vkImgType = VK_IMAGE_TYPE_2D;
-	VkSampleCountFlagBits vkSamples = VK_SAMPLE_COUNT_1_BIT;
-	try {
-		vkFormat = textureVkFormat(pixelFormat);
-		vkImgType = textureTypeToVkImageType(textureType);
-		vkSamples = sampleCountToVk(sampleCount);
-	} catch (const BadEnumValue&) {
-		return { 0, 0, 0 };
-	}
-	if (vkFormat == VK_FORMAT_UNDEFINED) {
-		return { 0, 0, 0 };
-	}
-
-	const TexelBlock block = sparseTileBlock(originalFormat);
-
-	if (tileSizeInBytes == 65536 && vkImgType != VK_IMAGE_TYPE_1D && DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties.isAvailable()) {
-		VkImageUsageFlags usage = (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
-			? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-			: VK_IMAGE_USAGE_SAMPLED_BIT;
-		uint32_t propCount = 0;
-		DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties(_physicalDevice, vkFormat, vkImgType, vkSamples, usage, VK_IMAGE_TILING_OPTIMAL, &propCount, nullptr);
-		if (propCount > 0) {
-			std::vector<VkSparseImageFormatProperties> props(propCount);
-			DynamicVK::vkGetPhysicalDeviceSparseImageFormatProperties(_physicalDevice, vkFormat, vkImgType, vkSamples, usage, VK_IMAGE_TILING_OPTIMAL, &propCount, props.data());
-			// a combined format's tile is of its depth plane, like sparseTileBlock() counts
-			const VkImageAspectFlags wanted = (queryAspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : queryAspect;
-			const VkSparseImageFormatProperties* chosen = nullptr;
-			for (uint32_t i = 0; i < propCount; ++i) {
-				if ((props[i].aspectMask & wanted) != 0 && props[i].imageGranularity.width > 0) {
-					chosen = &props[i];
-					break;
-				}
-			}
-			if (!chosen && propCount > 0 && props[0].imageGranularity.width > 0) {
-				chosen = &props[0];
-			}
-			if (chosen) {
-				return sparseTileSizeInPixels({ chosen->imageGranularity.width, chosen->imageGranularity.height, chosen->imageGranularity.depth }, block);
-			}
-		}
-	}
-
-	return sparseTileSizeFromBytes(textureType, block, sampleCount, tileSizeInBytes);
+	// Metal's tile is the blocks of one plane that fit the page, whatever the device: a function of the block size and
+	// the page alone (see sparseTileSizeFromBytes). The granularity Vulkan reports for a sparse image is not used: it
+	// is the device's own and differs from Metal's (a combined depth-stencil image reports one granularity for both
+	// planes, and a compressed format's is not in the units this answer is in).
+	return sparseTileSizeFromBytes(textureType, sparseTileBlock(pixelFormat), sampleCount, tileSizeInBytes);
 };
 
 size_t Indium::PrivateDevice::minimumLinearTextureAlignment(PixelFormat format) const {
