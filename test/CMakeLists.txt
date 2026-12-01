@@ -209,3 +209,4 @@ add_test(NAME translator-id COMMAND "${CMAKE_COMMAND}" "-DSCRIPT=${INDIUM_ROOT}/
 	"-DREAL_HEADERS=INDIUM_TRANSLATOR_ID=${CMAKE_BINARY_DIR}/generated/iridium/iridium-id.hpp;INDIUM_RECORD_ID=${CMAKE_BINARY_DIR}/generated/indium/record-id.hpp" -P "${CMAKE_CURRENT_SOURCE_DIR}/translator-id/check.cmake")
 add_iridium_check(indium-test-air-memcpy air-memcpy/air-memcpy.cpp)
 add_test(NAME air-memcpy COMMAND indium-test-air-memcpy "${SPIRV_VAL}")
+add_subdirectory(air-memcpy-run)
