@@ -178,8 +178,9 @@ namespace Indium {
 		 * (IndiumKit, QuartzCore), and one that got no semaphore would be shown before its rendering is done. The
 		 * textures that indium makes itself, which nothing presents, say no.
 		 *
-		 * Declared last so that it is the last entry of the class's virtual table and no other virtual moves: code
-		 * that was built against the class without it still calls every other one correctly.
+		 * Declared after the virtuals the class had before it, so that none of those moves in the virtual table: code
+		 * that was built against the class without it still calls every older one correctly. Append new virtuals
+		 * after this one, never before it, for the same reason.
 		 */
 		virtual bool isPresentable() const { return true; }
 	};
