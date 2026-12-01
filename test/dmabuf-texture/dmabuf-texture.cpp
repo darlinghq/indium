@@ -18,6 +18,9 @@
 #include <memory>
 #include <thread>
 
+#include <cstring>
+#include <type_traits>
+
 #include <poll.h>
 #include <unistd.h>
 
@@ -26,6 +29,31 @@ using namespace Indium;
 namespace {
 
 unsigned failures = 0;
+
+// The vtable offset of a virtual member function. A pointer to one holds the byte offset into the vtable plus one in its
+// first word on x86 (Itanium C++ ABI), and the offset itself with the low bit of the second word set on ARM. -1 for
+// anything else.
+template<typename F>
+intptr_t slotOf(F function) {
+	static_assert(sizeof(F) == 2 * sizeof(intptr_t), "a pointer to a member function is two words");
+	intptr_t words[2];
+	std::memcpy(words, &function, sizeof(function));
+#if defined(__aarch64__) || defined(__arm__)
+	return (words[1] & 1) ? words[0] : -1;
+#else
+	return (words[0] & 1) ? words[0] - 1 : -1;
+#endif
+}
+
+template<typename T, typename = void>
+struct HasIsPresentable: std::false_type {};
+template<typename T>
+struct HasIsPresentable<T, std::void_t<decltype(&T::isPresentable)>>: std::true_type {};
+
+template<typename T>
+intptr_t isPresentableSlot(std::true_type) { return slotOf(&T::isPresentable); }
+template<typename T>
+intptr_t isPresentableSlot(std::false_type) { return -1; }
 
 void report(bool ok, const char* what) {
 	std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
@@ -175,6 +203,18 @@ int main() {
 			device.reset();
 			Indium::finit();
 			return 0;
+		}
+
+		// A library built against an older header calls the slots it knows: a new virtual function of PrivateTexture goes after all
+		// the others. When #114 (isPresentable) and this change are both merged, whichever came second has to be declared last.
+		{
+			const intptr_t exportSlot = slotOf(&PrivateTexture::presentationSemaphoreExport);
+			const intptr_t lastOther = slotOf(&PrivateTexture::mayBeWrittenByShader);
+			std::printf("INFO vtable offsets: presentationSemaphoreExport %ld, mayBeWrittenByShader %ld\n", (long)exportSlot, (long)lastOther);
+			report(exportSlot >= 0 && lastOther >= 0 && exportSlot > lastOther, "presentationSemaphoreExport() is declared after mayBeWrittenByShader()");
+			if (HasIsPresentable<PrivateTexture>::value) {
+				report(exportSlot > isPresentableSlot<PrivateTexture>(HasIsPresentable<PrivateTexture>()), "presentationSemaphoreExport() is declared after isPresentable() (move the declaration down by hand when rebasing over it)");
+			}
 		}
 
 		bool keepPolling = true;
