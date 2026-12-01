@@ -208,3 +208,4 @@ add_test(NAME render-attachment-slices COMMAND indium-test-render-attachment-sli
 add_test(NAME translator-id COMMAND "${CMAKE_COMMAND}" "-DSCRIPT=${INDIUM_ROOT}/cmake/translator-id.cmake" "-DWORKDIR=${CMAKE_CURRENT_BINARY_DIR}/translator-id-work"
 	"-DREAL_HEADERS=INDIUM_TRANSLATOR_ID=${CMAKE_BINARY_DIR}/generated/iridium/iridium-id.hpp;INDIUM_RECORD_ID=${CMAKE_BINARY_DIR}/generated/indium/record-id.hpp" -P "${CMAKE_CURRENT_SOURCE_DIR}/translator-id/check.cmake")
 add_subdirectory(mslc-argument-reflection)
+add_subdirectory(spirv-scan)
