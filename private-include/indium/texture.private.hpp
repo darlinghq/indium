@@ -153,12 +153,6 @@ namespace Indium {
 		virtual bool needsExportablePresentationSemaphore() const;
 
 		/**
-		 * What the semaphore that a submission signals when it has rendered to the texture has to be exportable as, for a
-		 * consumer outside Vulkan. By default an OPAQUE_FD semaphore when needsExportablePresentationSemaphore() says so.
-		 */
-		virtual SemaphoreExportKind presentationSemaphoreExport() const;
-
-		/**
 		 * Makes the next submission that uses the texture wait for `semaphore` (a binary semaphore that is signalled
 		 * or has a pending signal, such as one imported from a sync file), before it touches the texture. This is how
 		 * a consumer outside Vulkan that read the texture hands it back. A wait that was not consumed yet is replaced,
@@ -177,6 +171,15 @@ namespace Indium {
 		virtual void recordImageToBuffer(VkCommandBuffer commandBuffer) {}
 		/** Whether a shader may write the texture (it was made with ShaderWrite usage). */
 		virtual bool mayBeWrittenByShader() { return false; }
+
+		/**
+		 * What the semaphore that a submission signals when it has rendered to the texture has to be exportable as, for a
+		 * consumer outside Vulkan. By default an OPAQUE_FD semaphore when needsExportablePresentationSemaphore() says so.
+		 *
+		 * Declared after every other virtual function of this class on purpose: a library built against an older header
+		 * (QuartzCore, darling-metal) calls the slots it knows, so a new virtual function goes last.
+		 */
+		virtual SemaphoreExportKind presentationSemaphoreExport() const;
 
 		// Declared here so this class has a complete vtable. The readback that has an
 		// image to copy from lives in ConcreteTexture and TextureView, which override
