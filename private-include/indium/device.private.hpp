@@ -132,6 +132,16 @@ namespace Indium {
 			PresentWait         = 1 << 10,
 			HdrMetadata         = 1 << 11,
 			ShaderStencilExport = 1 << 12,
+			// Descriptor indexing, for arrays of textures and samplers in argument buffers (all core Vulkan 1.2 or 1.0
+			// features that createLogicalDevice() enables with everything else the device has). An array whose
+			// descriptors the app writes only in part needs PartiallyBoundDescriptors.
+			PartiallyBoundDescriptors             = 1 << 13,
+			DynamicSampledImageArrays             = 1 << 14, // shaderSampledImageArrayDynamicIndexing
+			DynamicStorageImageArrays             = 1 << 15, // shaderStorageImageArrayDynamicIndexing
+			NonUniformSampledImageArrays          = 1 << 16, // shaderSampledImageArrayNonUniformIndexing
+			NonUniformStorageImageArrays          = 1 << 17, // shaderStorageImageArrayNonUniformIndexing
+			NonUniformUniformTexelBufferArrays    = 1 << 18, // shaderUniformTexelBufferArrayNonUniformIndexing
+			NonUniformStorageTexelBufferArrays    = 1 << 19, // shaderStorageTexelBufferArrayNonUniformIndexing
 		};
 
 		friend inline Feature operator|(Feature lhs, Feature rhs) {

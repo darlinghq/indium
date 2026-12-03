@@ -5,6 +5,7 @@
 #include <indium/dynamic-vk.hpp>
 
 #include <array>
+#include <set>
 
 namespace Indium {
 	template<size_t count>
@@ -35,6 +36,8 @@ namespace Indium {
 
 		void processFunction(std::shared_ptr<PrivateFunction> function, size_t layoutIndex) {
 			std::vector<VkDescriptorSetLayoutBinding> bindings;
+			// the bindings that are arrays of resources, which newLibrary() only accepts where the device has the feature
+			std::set<uint32_t> partiallyBound;
 
 			if (function) {
 				bool needUBO = false;
@@ -74,8 +77,12 @@ namespace Indium {
 						auto& binding = bindings.emplace_back();
 						binding.binding = member.internalIndex;
 						binding.descriptorType = member.kind == ArgumentBufferMemberKind::Sampler ? VK_DESCRIPTOR_TYPE_SAMPLER : textureDescriptorType(bindingOfMember(member));
-						binding.descriptorCount = 1;
+						// an array is one binding of arrayLength descriptors, of which an app writes the ones it encoded
+						binding.descriptorCount = member.arrayLength;
 						binding.stageFlags = stageFlags;
+						if (member.arrayLength > 1) {
+							partiallyBound.insert(binding.binding);
+						}
 					}
 				}
 
@@ -93,6 +100,18 @@ namespace Indium {
 			layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
 			layoutInfo.bindingCount = bindings.size();
 			layoutInfo.pBindings = bindings.data();
+
+			std::vector<VkDescriptorBindingFlags> bindingFlags;
+			VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo {};
+			if (!partiallyBound.empty()) {
+				for (const auto& binding: bindings) {
+					bindingFlags.push_back(partiallyBound.count(binding.binding) ? VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT : 0);
+				}
+				flagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+				flagsInfo.bindingCount = bindingFlags.size();
+				flagsInfo.pBindingFlags = bindingFlags.data();
+				layoutInfo.pNext = &flagsInfo;
+			}
 
 			VkDescriptorSetLayout layout;
 

@@ -7,6 +7,7 @@
 namespace {
 	constexpr uint32_t spirvMagic = 0x07230203;
 	constexpr size_t spirvHeaderWords = 5;
+	constexpr uint32_t opCapability = 17;
 	constexpr uint32_t opEntryPoint = 15;
 	constexpr uint32_t opTypeBool = 20;
 	constexpr uint32_t opTypeInt = 21;
@@ -145,6 +146,11 @@ std::optional<Indium::SpirvScan> Indium::scanSpirv(const void* data, size_t leng
 			return std::nullopt;
 		}
 		switch (opcode) {
+			case opCapability:
+				if (count == 2) {
+					scan.capabilities.insert(words[at + 1]);
+				}
+				break;
 			case opEntryPoint: {
 				if (count < 4) {
 					return std::nullopt;
