@@ -203,11 +203,20 @@ int main() {
 			refuses("two members with the same id are refused", "ids that another member has", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].members[1].id = 0;
 			});
-			refuses("an array member that covers the id of the next member is refused", "ids that another member has", [](Indium::FunctionReflection& function) {
+			refuses("an array of resources is refused until the device can index descriptors", "descriptor indexing", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].members[0].arrayLength = 2;
 			});
 			refuses("a member with no elements is refused", "no elements", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].members[0].arrayLength = 0;
+			});
+			refuses("a buffer without an address block member next to pointer members is refused", "has to say which member of the address block", [](Indium::FunctionReflection& function) {
+				function.bindings[0].addressBlockMember.reset();
+			});
+			refuses("an address block member past what a uniform buffer holds is refused", "which holds", [](Indium::FunctionReflection& function) {
+				function.bindings[0].addressBlockMember = 100000000;
+			});
+			refuses("a buffer and a pointer member at one address block member are refused", "member 0 of the address block", [](Indium::FunctionReflection& function) {
+				function.bindings[0].addressBlockMember = 0;
 			});
 			refuses("a sampled texture described as a texel buffer is refused, naming the member", "has the member 'tex' described as a sampled texel buffer", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].members[0].texelBuffer = true;

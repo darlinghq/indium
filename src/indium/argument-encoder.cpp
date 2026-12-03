@@ -49,6 +49,54 @@ Indium::ArgumentTable::BufferEntry Indium::ArgumentTable::buffer(size_t id) cons
 	return it == _buffers.end() ? BufferEntry {} : BufferEntry { it->second.buffer.lock(), it->second.offset };
 };
 
+void Indium::ArgumentTable::collect(std::vector<std::shared_ptr<Texture>>& textures, std::vector<std::shared_ptr<void>>& others) const {
+	std::lock_guard lock(_mutex);
+	for (const auto& [id, texture]: _textures) {
+		if (auto strong = texture.lock()) {
+			textures.push_back(std::move(strong));
+		}
+	}
+	for (const auto& [id, sampler]: _samplers) {
+		if (auto strong = sampler.lock()) {
+			others.push_back(std::move(strong));
+		}
+	}
+	for (const auto& [id, entry]: _buffers) {
+		if (auto strong = entry.buffer.lock()) {
+			others.push_back(std::move(strong));
+		}
+	}
+};
+
+void Indium::ArgumentRetention::retain(const std::shared_ptr<ArgumentTable>& table) {
+	auto revision = table->revision();
+	auto [seen, inserted] = _seen.emplace(table.get(), revision);
+	if (!inserted && seen->second == revision) {
+		return;
+	}
+	if (inserted) {
+		// so the address the table is keyed by cannot be reused by another one
+		_others.push_back(table);
+	}
+	seen->second = revision;
+
+	// what an earlier draw bound has to stay alive until the command buffer completes, so nothing is dropped when a
+	// table changes; what is already held is not added again
+	std::vector<std::shared_ptr<Texture>> textures;
+	std::vector<std::shared_ptr<void>> others;
+	table->collect(textures, others);
+	for (auto& texture: textures) {
+		if (_held.insert(texture.get()).second) {
+			_textures.push_back(std::move(texture));
+		}
+	}
+	for (auto& other: others) {
+		if (_held.insert(other.get()).second) {
+			_others.push_back(std::move(other));
+		}
+	}
+};
+
 uint64_t Indium::ArgumentTable::revision() const {
 	std::lock_guard lock(_mutex);
 	return _revision;

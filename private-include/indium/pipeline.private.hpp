@@ -63,6 +63,22 @@ namespace Indium {
 					}
 				}
 
+				// the members of the argument buffers, each a binding of its own
+				const auto stageFlags = functionTypeToVkShaderStageFlags(function->functionInfo().functionType);
+				for (const auto& argumentBuffer: function->functionInfo().argumentBuffers) {
+					for (const auto& member: argumentBuffer.members) {
+						if (member.kind == ArgumentBufferMemberKind::Pointer) {
+							needUBO = true;
+							continue;
+						}
+						auto& binding = bindings.emplace_back();
+						binding.binding = member.internalIndex;
+						binding.descriptorType = member.kind == ArgumentBufferMemberKind::Sampler ? VK_DESCRIPTOR_TYPE_SAMPLER : textureDescriptorType(bindingOfMember(member));
+						binding.descriptorCount = 1;
+						binding.stageFlags = stageFlags;
+					}
+				}
+
 				if (needUBO) {
 					// we need a UBO to store the buffer addresses
 					auto& binding = bindings.emplace_back();

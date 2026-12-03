@@ -266,6 +266,7 @@ inline Indium::LibraryReflection read(const std::string& document) {
 				descriptor.type = Indium::BindingType::Buffer;
 				descriptor.index = binding.at("metal_index").size_t_();
 				descriptor.internalIndex = binding.at("descriptor").at("binding").size_t_();
+				descriptor.addressBlockMember = binding.at("member").size_t_();
 				function.bindings.push_back(descriptor);
 			} else {
 				throw std::runtime_error("binding kind '" + kind + "' is not read by this helper");

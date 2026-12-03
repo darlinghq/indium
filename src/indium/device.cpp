@@ -1420,9 +1420,28 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 
 		{
 			std::unordered_set<size_t> bufferIndices;
+			std::unordered_set<size_t> blockMembers;
+			// the address block is a uniform buffer of 8-byte addresses
+			const size_t maxBlockMembers = _properties.limits.maxUniformBufferRange / sizeof(uint64_t);
+			bool hasPointerMembers = false;
+			for (const auto& argumentBuffer: functionReflection.argumentBuffers) {
+				for (const auto& member: argumentBuffer.members) {
+					hasPointerMembers = hasPointerMembers || member.kind == ArgumentBufferMemberKind::Pointer;
+				}
+			}
 			for (const auto& binding: functionReflection.bindings) {
-				if (binding.type == BindingType::Buffer) {
-					bufferIndices.insert(binding.index);
+				if (binding.type != BindingType::Buffer) {
+					continue;
+				}
+				bufferIndices.insert(binding.index);
+				if (hasPointerMembers && !binding.addressBlockMember) {
+					return fail("function '" + name + "' has argument buffers with pointer members, so its buffer " + std::to_string(binding.index) + " has to say which member of the address block it is");
+				}
+				if (binding.addressBlockMember && *binding.addressBlockMember >= maxBlockMembers) {
+					return fail("function '" + name + "' has its buffer " + std::to_string(binding.index) + " at member " + std::to_string(*binding.addressBlockMember) + " of the address block, which holds " + std::to_string(maxBlockMembers) + " addresses on this device");
+				}
+				if (binding.addressBlockMember && !blockMembers.insert(*binding.addressBlockMember).second) {
+					return fail("function '" + name + "' has two buffers at member " + std::to_string(*binding.addressBlockMember) + " of the address block");
 				}
 			}
 
@@ -1448,6 +1467,9 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 					}
 					if (member.arrayLength == 0) {
 						return fail(where + " has the member '" + member.name + "' with no elements");
+					}
+					if (member.kind != ArgumentBufferMemberKind::Pointer && member.arrayLength != 1) {
+						return fail(where + " has the member '" + member.name + "', an array of " + std::to_string(member.arrayLength) + " resources, which needs descriptor indexing that indium does not support yet");
 					}
 					if (member.id > std::numeric_limits<size_t>::max() - member.arrayLength) {
 						return fail(where + " has the member '" + member.name + "' with ids that do not fit");
@@ -1480,7 +1502,12 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 						}
 					} else if (member.arrayLength != 1) {
 						return fail(where + " has the pointer member '" + member.name + "' with " + std::to_string(member.arrayLength) + " elements, and a pointer member is one");
+					} else if (member.addressBlockMember >= maxBlockMembers) {
+						return fail(where + " has the pointer member '" + member.name + "' at member " + std::to_string(member.addressBlockMember) + " of the address block, which holds " + std::to_string(maxBlockMembers) + " addresses on this device");
+					} else if (!blockMembers.insert(member.addressBlockMember).second) {
+						return fail(where + " has the pointer member '" + member.name + "' at member " + std::to_string(member.addressBlockMember) + " of the address block, which another buffer has");
 					}
+
 				}
 
 				functionInfo.argumentBuffers.push_back(argumentBuffer);

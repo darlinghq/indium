@@ -40,7 +40,9 @@ void Indium::PrivateComputeCommandEncoder::endEncoding() {
 		} else {
 			commandBuffer->endUntrackedEncoder();
 		}
-		commandBuffer->endEncoderSegment(_functionResources.usedTextures, {});
+		auto used = _functionResources.usedTextures;
+		used.insert(used.end(), _scratch.arguments.textures().begin(), _scratch.arguments.textures().end());
+		commandBuffer->endEncoderSegment(used, {});
 	}
 };
 

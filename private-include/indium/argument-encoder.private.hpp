@@ -11,6 +11,8 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace Indium {
 	class PrivateDevice;
@@ -37,6 +39,9 @@ namespace Indium {
 		std::shared_ptr<SamplerState> sampler(size_t id) const;
 		BufferEntry buffer(size_t id) const;
 
+		/** Adds every resource the table references to `textures` (the textures) and `others` (the samplers and buffers). */
+		void collect(std::vector<std::shared_ptr<Texture>>& textures, std::vector<std::shared_ptr<void>>& others) const;
+
 		/** A number that changes with every set, so a holder of a copy of what the table references can tell it is stale. */
 		uint64_t revision() const;
 
@@ -53,6 +58,26 @@ namespace Indium {
 		std::unordered_map<size_t, std::weak_ptr<Texture>> _textures;
 		std::unordered_map<size_t, std::weak_ptr<SamplerState>> _samplers;
 		std::unordered_map<size_t, WeakBufferEntry> _buffers;
+	};
+
+	/**
+	 * Keeps what the draws and dispatches of an encoder bound through argument buffers alive until the encoder is gone,
+	 * which is after its command buffer has completed. The table does not retain what it references, so a table is
+	 * read again whenever it changed since the last draw, and every resource it holds is retained once.
+	 */
+	class ArgumentRetention {
+	public:
+		void retain(const std::shared_ptr<ArgumentTable>& table);
+
+		/** Every texture retained, for the encoder to tell its command buffer which it used. */
+		const std::vector<std::shared_ptr<Texture>>& textures() const { return _textures; }
+
+	private:
+		std::unordered_map<const ArgumentTable*, uint64_t> _seen;
+		// what _textures and _others hold, so a resource that is in several tables or in the table after several changes is held once
+		std::unordered_set<const void*> _held;
+		std::vector<std::shared_ptr<Texture>> _textures;
+		std::vector<std::shared_ptr<void>> _others;
 	};
 
 	class PrivateArgumentEncoder: public ArgumentEncoder {

@@ -27,6 +27,12 @@ namespace Indium {
 	 * not retained: the app keeps them alive for as long as a command buffer that uses them can run, and one that
 	 * was released reads as not set.
 	 *
+	 * The recorded resources are read when a draw or dispatch is encoded, not when the command buffer runs, which is
+	 * when Metal reads the memory of the argument buffer. An encode made after a dispatch call and before the
+	 * command buffer is committed is therefore not seen by that dispatch (it is by the next one). The memory is
+	 * never read: an argument buffer whose bytes were copied (memcpy, a blit) or written by the app (resource IDs)
+	 * has no recorded resources at its buffer and offset, and its members are not bound.
+	 *
 	 * An id that the argument buffer has no member of, or one that holds another kind of resource than the call
 	 * sets, is a programming error: the calls throw std::invalid_argument. So does any call made before the
 	 * encoder was given a buffer.
