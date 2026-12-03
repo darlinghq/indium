@@ -1103,7 +1103,7 @@ std::array<uint8_t, 16> Indium::PrivateDevice::deviceUUID() const {
 };
 
 std::optional<uint32_t> Indium::PrivateDevice::memoryTypeIndex(uint32_t memoryTypeBits, StorageMode storageMode) const {
-	auto index = findMemoryType(memoryTypeBits, storageMode);
+	auto index = findMemoryType(memoryTypeBits, storageMode, CPUCacheMode::DefaultCache);
 	if (index == SIZE_MAX) {
 		return std::nullopt;
 	}
@@ -1309,8 +1309,8 @@ void Indium::PrivateDevice::syncShadowBuffers(bool toDevice) {
 	}
 };
 
-size_t Indium::PrivateDevice::findMemoryType(uint32_t memoryTypeBits, StorageMode storageMode) const {
-	return chooseMemoryType(memoryProperties(), memoryTypeBits, storageMode);
+size_t Indium::PrivateDevice::findMemoryType(uint32_t memoryTypeBits, StorageMode storageMode, CPUCacheMode cacheMode) const {
+	return chooseMemoryType(memoryProperties(), memoryTypeBits, storageMode, cacheMode);
 };
 
 VkRenderPass Indium::PrivateDevice::acquireRenderPass(const VkRenderPassCreateInfo& info, bool& deviceOwned) {

@@ -907,13 +907,14 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		DynamicVK::vkBindImageMemory(_device->device(), _image, _memory, 0);
 		_hazardRange = HazardRange::memory(_memory, 0, reqs.size);
 	} else {
-		size_t targetIndex = _device->findMemoryType(reqs.memoryTypeBits, _storageMode);
+		auto cacheMode = static_cast<CPUCacheMode>(static_cast<size_t>(_descriptor.resourceOptions) & 0xf);
+		size_t targetIndex = _device->findMemoryType(reqs.memoryTypeBits, _storageMode, cacheMode);
 
 		// The memory of an optimally tiled image is never mapped: replaceRegion and getBytes go through a
 		// temporary buffer. Some drivers (NVIDIA) allow host-visible memory for linear images only, so a
 		// shared or managed image falls back to device-local memory instead of failing.
 		if (targetIndex == SIZE_MAX && info.tiling == VK_IMAGE_TILING_OPTIMAL && _storageMode != StorageMode::Private) {
-			targetIndex = _device->findMemoryType(reqs.memoryTypeBits, StorageMode::Private);
+			targetIndex = _device->findMemoryType(reqs.memoryTypeBits, StorageMode::Private, cacheMode);
 		}
 
 		if (targetIndex == SIZE_MAX) {
