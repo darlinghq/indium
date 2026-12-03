@@ -25,6 +25,8 @@ namespace IndiumKit {
 		VkSwapchainKHR swapchain = VK_NULL_HANDLE;
 		std::vector<VkImage> images;
 		std::vector<VkImageView> imageViews;
+		// Replaced only after the same image is reacquired, or released at swapchain destruction.
+		std::vector<std::shared_ptr<Indium::BinarySemaphore>> presentWaitSemaphores;
 		size_t width = 0;
 		size_t height = 0;
 		Indium::PixelFormat pixelFormat = Indium::PixelFormat::BGRA8Unorm;
@@ -53,12 +55,9 @@ namespace IndiumKit {
 		uint32_t _swapchainImageIndex;
 		std::function<void(bool)> _presentCallback;
 		bool _presented = false;
-		// the semaphore the presentation engine signals when the image is free, of a layer whose drawables render to
-		// a texture of their own (the conversion into the image waits for it)
-		std::shared_ptr<Indium::BinarySemaphore> _acquireSemaphore;
 
 	public:
-		PrivateDrawable(std::shared_ptr<PrivateLayer> layer, std::shared_ptr<SwapchainState> state, uint32_t swapchainImageIndex, std::shared_ptr<Indium::BinarySemaphore> extraWaitSemaphore);
+		PrivateDrawable(std::shared_ptr<PrivateLayer> layer, std::shared_ptr<SwapchainState> state, uint32_t swapchainImageIndex);
 		~PrivateDrawable();
 
 		virtual std::shared_ptr<Indium::Texture> texture() override;
@@ -113,7 +112,6 @@ namespace IndiumKit {
 		VkFence _acquireFence = VK_NULL_HANDLE;
 		bool _acquirePending = false;
 		uint32_t _acquiredIndex = 0;
-		std::shared_ptr<Indium::BinarySemaphore> _acquiredSemaphore;
 		std::shared_ptr<SwapchainState> _acquiredState;
 
 		// Presents that VK_KHR_present_wait can tell about: the waiter thread waits for each in turn and then runs the
