@@ -385,7 +385,7 @@ namespace Indium {
 		 * The memory type a resource with the given storage mode is allocated from, among those
 		 * `memoryTypeBits` allows; SIZE_MAX if none fits.
 		 */
-		size_t findMemoryType(uint32_t memoryTypeBits, StorageMode storageMode) const;
+		size_t findMemoryType(uint32_t memoryTypeBits, StorageMode storageMode, CPUCacheMode cacheMode) const;
 
 		/**
 		 * The Vulkan device and its queues. They are created by the first call to any of these or to

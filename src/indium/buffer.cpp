@@ -55,7 +55,7 @@ Indium::PrivateBuffer::PrivateBuffer(std::shared_ptr<PrivateDevice> device, size
 	DynamicVK::vkGetBufferMemoryRequirements(_privateDevice->device(), _buffer, &requirements);
 	_requiredSize = requirements.size;
 
-	size_t targetIndex = _privateDevice->findMemoryType(requirements.memoryTypeBits, _storageMode);
+	size_t targetIndex = _privateDevice->findMemoryType(requirements.memoryTypeBits, _storageMode, static_cast<CPUCacheMode>(static_cast<size_t>(options) & 0xf));
 
 	if (targetIndex == SIZE_MAX) {
 		throw std::runtime_error("No suitable memory region found for buffer with requested storage mode");
@@ -186,7 +186,7 @@ Indium::PrivateBuffer::PrivateBuffer(std::shared_ptr<PrivateDevice> device, void
 	DynamicVK::vkGetBufferMemoryRequirements(_privateDevice->device(), _buffer, &requirements);
 
 	// A shared buffer's memory is coherent, so the CPU and the GPU see each other's writes without flushes.
-	size_t typeIndex = _privateDevice->findMemoryType(requirements.memoryTypeBits & pointerProperties.memoryTypeBits, StorageMode::Shared);
+	size_t typeIndex = _privateDevice->findMemoryType(requirements.memoryTypeBits & pointerProperties.memoryTypeBits, StorageMode::Shared, static_cast<CPUCacheMode>(static_cast<size_t>(options) & 0xf));
 	if (typeIndex == SIZE_MAX || requirements.size > importSize) {
 		DynamicVK::vkDestroyBuffer(_privateDevice->device(), _buffer, nullptr);
 		throw std::runtime_error("The device cannot use this memory as a buffer");
