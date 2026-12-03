@@ -79,7 +79,6 @@ namespace Indium {
 		ArgumentBufferInfo _info;
 		// the first id of each member, to the member's index in _info.members
 		std::map<size_t, size_t> _memberByFirstId;
-		size_t _encodedLength = 0;
 
 		std::shared_ptr<PrivateBuffer> _buffer;
 		size_t _offset = 0;

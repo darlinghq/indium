@@ -155,6 +155,13 @@ namespace Indium {
 		/** Texture members only: a texture_buffer, bound as a texel buffer (see BindingDescriptor::texelBuffer). */
 		bool texelBuffer = false;
 
+		/**
+		 * The member's byte offset in the argument buffer's memory, as the compiler lays it out: 8 bytes for each
+		 * element, in declaration order. It is not `id * 8`, as ids may be sparse. Element `j` of an array is at
+		 * `offset + 8 * j`.
+		 */
+		size_t offset = 0;
+
 		/** Pointer members only: the index of the member of the address block that holds the buffer's address. */
 		size_t addressBlockMember = 0;
 		/** Pointer members only: the function may write through the pointer (it is not `constant` or `const`). */
@@ -170,6 +177,10 @@ namespace Indium {
 		/** The Metal buffer index the app binds the argument buffer at. */
 		size_t index = 0;
 		std::string name;
+		/** The bytes the argument buffer takes (MTLArgumentEncoder's encodedLength): every member lies inside it. */
+		size_t encodedLength = 0;
+		/** The alignment of the argument buffer's offset in a buffer. A power of two. */
+		size_t alignment = 8;
 		std::vector<ArgumentBufferMember> members;
 	};
 
@@ -420,7 +431,7 @@ namespace Indium {
 		 * The argument buffers the function takes, which Function::argumentBuffers() returns and
 		 * Function::newArgumentEncoder() makes encoders for. Their buffer indices must be distinct from each
 		 * other and from the index of every Buffer binding; their members' ids must not overlap (an array
-		 * member owns a range of ids) and their descriptor bindings (Texture and Sampler members) must be
+		 * member owns a range of ids), nor their byte ranges, which have to lie inside the encoded length, and their descriptor bindings (Texture and Sampler members) must be
 		 * distinct from those of the other bindings. A member has an arrayLength of at least 1.
 		 */
 		std::vector<ArgumentBufferInfo> argumentBuffers;

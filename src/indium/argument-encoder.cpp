@@ -59,9 +59,7 @@ Indium::PrivateArgumentEncoder::PrivateArgumentEncoder(std::shared_ptr<PrivateDe
 	_info(std::move(info))
 {
 	for (size_t i = 0; i < _info.members.size(); ++i) {
-		const auto& member = _info.members[i];
-		_memberByFirstId.emplace(member.id, i);
-		_encodedLength = std::max(_encodedLength, (member.id + member.arrayLength) * idSize);
+		_memberByFirstId.emplace(_info.members[i].id, i);
 	}
 };
 
@@ -70,11 +68,11 @@ std::shared_ptr<Indium::Device> Indium::PrivateArgumentEncoder::device() {
 };
 
 size_t Indium::PrivateArgumentEncoder::encodedLength() const {
-	return _encodedLength;
+	return _info.encodedLength;
 };
 
 size_t Indium::PrivateArgumentEncoder::alignment() const {
-	return idSize;
+	return _info.alignment;
 };
 
 const Indium::ArgumentBufferMember& Indium::PrivateArgumentEncoder::memberAt(size_t id, ArgumentBufferMemberKind kind) const {
@@ -103,8 +101,8 @@ void Indium::PrivateArgumentEncoder::setArgumentBuffer(std::shared_ptr<Buffer> b
 	if (!privateBuffer) {
 		throw std::invalid_argument("argument buffer '" + _info.name + "' needs a buffer");
 	}
-	if (offset > privateBuffer->length() || privateBuffer->length() - offset < _encodedLength) {
-		throw std::invalid_argument("argument buffer '" + _info.name + "' takes " + std::to_string(_encodedLength) + " bytes, which do not fit in the buffer at offset " + std::to_string(offset));
+	if (offset > privateBuffer->length() || privateBuffer->length() - offset < _info.encodedLength) {
+		throw std::invalid_argument("argument buffer '" + _info.name + "' takes " + std::to_string(_info.encodedLength) + " bytes, which do not fit in the buffer at offset " + std::to_string(offset));
 	}
 	_table = privateBuffer->argumentTable(offset);
 	_buffer = std::move(privateBuffer);
@@ -112,16 +110,17 @@ void Indium::PrivateArgumentEncoder::setArgumentBuffer(std::shared_ptr<Buffer> b
 };
 
 void Indium::PrivateArgumentEncoder::setBuffer(std::shared_ptr<Buffer> buffer, size_t offset, size_t index) {
-	memberAt(index, ArgumentBufferMemberKind::Pointer);
+	const auto& member = memberAt(index, ArgumentBufferMemberKind::Pointer);
 	auto& argumentTable = table();
 
 	argumentTable.setBuffer(index, buffer, offset);
 
 	// the address is also where Metal puts it, for an app that reads the argument buffer back
 	if (auto memory = static_cast<char*>(_buffer->contents())) {
+		const size_t at = _offset + member.offset + (index - member.id) * idSize;
 		uint64_t address = buffer ? buffer->gpuAddress() + offset : 0;
-		std::memcpy(memory + _offset + index * idSize, &address, idSize);
-		_buffer->didModifyRange({ _offset + index * idSize, idSize });
+		std::memcpy(memory + at, &address, idSize);
+		_buffer->didModifyRange({ at, idSize });
 	}
 };
 

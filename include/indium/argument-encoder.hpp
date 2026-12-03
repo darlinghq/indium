@@ -37,7 +37,7 @@ namespace Indium {
 
 		virtual std::shared_ptr<Device> device() = 0;
 
-		/** The number of bytes of a buffer the argument buffer takes: 8 for every id, texture, sampler or pointer. */
+		/** The number of bytes of a buffer the argument buffer takes, as the compiler lays it out: 8 for every element of every member. */
 		virtual size_t encodedLength() const = 0;
 
 		/** The alignment of the offset the argument buffer has in a buffer. */
