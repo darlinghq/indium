@@ -142,6 +142,8 @@ namespace Indium {
 			NonUniformStorageImageArrays          = 1 << 17, // shaderStorageImageArrayNonUniformIndexing
 			NonUniformUniformTexelBufferArrays    = 1 << 18, // shaderUniformTexelBufferArrayNonUniformIndexing
 			NonUniformStorageTexelBufferArrays    = 1 << 19, // shaderStorageTexelBufferArrayNonUniformIndexing
+			DynamicUniformTexelBufferArrays       = 1 << 20, // shaderUniformTexelBufferArrayDynamicIndexing
+			DynamicStorageTexelBufferArrays       = 1 << 21, // shaderStorageTexelBufferArrayDynamicIndexing
 		};
 
 		friend inline Feature operator|(Feature lhs, Feature rhs) {

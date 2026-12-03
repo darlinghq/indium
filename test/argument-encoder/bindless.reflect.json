@@ -8,7 +8,7 @@
 			"bindings": [
 				{ "kind": "Buffer", "metal_index": 1, "descriptor": { "set": 0, "binding": 0 }, "member": 0, "param_index": 1, "name": "out" },
 				{ "kind": "Buffer", "metal_index": 2, "descriptor": { "set": 0, "binding": 0 }, "member": 1, "param_index": 2, "name": "picks" },
-				{ "kind": "ArgumentBuffer", "metal_index": 0, "param_index": 0, "name": "bindless", "address_space": "constant", "members": [ { "name": "textures", "kind": "Texture", "id": 0, "array_length": 16384, "descriptor": { "set": 0, "binding": 1 }, "descriptor_type": "SampledImage", "texture_access": "Sample" }, { "name": "samplers", "kind": "Sampler", "id": 16384, "array_length": 512, "descriptor": { "set": 0, "binding": 2 }, "descriptor_type": "Sampler" } ] }
+				{ "kind": "ArgumentBuffer", "metal_index": 0, "param_index": 0, "name": "bindless", "address_space": "constant", "encoded_length": 135168, "alignment": 8, "members": [ { "name": "textures", "kind": "Texture", "id": 0, "array_length": 16384, "offset": 0, "size": 131072, "descriptor": { "set": 0, "binding": 1 }, "descriptor_type": "SampledImage", "texture_access": "Sample" }, { "name": "samplers", "kind": "Sampler", "id": 16384, "array_length": 512, "offset": 131072, "size": 4096, "descriptor": { "set": 0, "binding": 2 }, "descriptor_type": "Sampler" } ] }
 			],
 			"embedded_samplers": []
 		}

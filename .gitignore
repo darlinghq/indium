@@ -16,3 +16,4 @@ compile_commands.*.json
 *.bak
 !test/mslc-argument-reflection/shaders.spv
 !test/argument-encoder/args.spv
+!test/argument-encoder/bindless.spv

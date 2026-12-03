@@ -83,21 +83,11 @@ namespace {
 		using Feature = Indium::PrivateDevice::Feature;
 		using Kind = Indium::ArgumentBufferMemberKind;
 
-		enum DescriptorClass { SampledImages, Samplers, StorageImages, ClassCount };
-		const auto classOf = [](const Indium::BindingDescriptor& binding) {
-			return binding.type == Indium::BindingType::Sampler ? Samplers
-				: (binding.textureAccessType != Indium::TextureAccessType::Sample && binding.textureAccessType != Indium::TextureAccessType::Fetch) ? StorageImages
-				: SampledImages;
-		};
-
-		size_t totals[ClassCount] = {};
-		for (const auto& binding: function.bindings) {
-			if (binding.type == Indium::BindingType::Texture || binding.type == Indium::BindingType::Sampler) {
-				++totals[classOf(binding)];
-			}
+		if (!Indium::hasResourceArrays(function)) {
+			return {};
 		}
 
-		bool hasArrays = false;
+		const auto totals = Indium::descriptorTotals(function);
 		std::string reason;
 		const auto require = [&](Feature feature, const char* featureName, const std::string& what) {
 			if (reason.empty() && !(device.features() & feature)) {
@@ -105,65 +95,55 @@ namespace {
 			}
 		};
 
+		bool textureArrays = false;
 		for (const auto& argumentBuffer: function.argumentBuffers) {
 			for (const auto& member: argumentBuffer.members) {
-				if (member.kind == Kind::Pointer) {
+				if (member.kind == Kind::Pointer || member.arrayLength == 1) {
 					continue;
 				}
-				const auto binding = Indium::bindingOfMember(member);
-				totals[classOf(binding)] += member.arrayLength;
-
-				if (member.arrayLength == 1) {
-					continue;
-				}
-				hasArrays = true;
-				const std::string what = "the array '" + member.name + "' of " + std::to_string(member.arrayLength) + (member.kind == Kind::Sampler ? " samplers" : " textures");
-				require(Feature::PartiallyBoundDescriptors, "descriptorBindingPartiallyBound", what);
-				if (classOf(binding) == StorageImages) {
-					require(Feature::DynamicStorageImageArrays, "shaderStorageImageArrayDynamicIndexing", what);
-				} else {
-					require(Feature::DynamicSampledImageArrays, "shaderSampledImageArrayDynamicIndexing", what);
-				}
+				textureArrays = textureArrays || member.kind == Kind::Texture;
+				require(Feature::PartiallyBoundDescriptors, "descriptorBindingPartiallyBound",
+					"the array '" + member.name + "' of " + std::to_string(member.arrayLength) + (member.kind == Kind::Sampler ? " samplers" : " textures"));
 			}
 		}
-
-		if (!hasArrays) {
-			return {};
+		// the elements the app did not encode (or all of them, for an argument buffer whose bytes were copied) are empty descriptors
+		if (textureArrays && reason.empty() && !device.nullDescriptorEnabled()) {
+			reason = "function '" + name + "' has an array of textures, which needs the device feature nullDescriptor (VK_EXT_robustness2) so that the elements the app did not encode are empty, and the device does not have it";
 		}
 
-		// the capabilities of the module say which kinds of non-uniform indexing it does
+		// the capabilities of the module say which kinds of dynamic and non-uniform indexing it does
 		const std::string module = "an array in the module of function '" + name + "'";
-		if (scan.capabilities.count(5307)) {
-			require(Feature::NonUniformSampledImageArrays, "shaderSampledImageArrayNonUniformIndexing", module);
-		}
-		if (scan.capabilities.count(5309)) {
-			require(Feature::NonUniformStorageImageArrays, "shaderStorageImageArrayNonUniformIndexing", module);
-		}
-		if (scan.capabilities.count(5311)) {
-			require(Feature::NonUniformUniformTexelBufferArrays, "shaderUniformTexelBufferArrayNonUniformIndexing", module);
-		}
-		if (scan.capabilities.count(5312)) {
-			require(Feature::NonUniformStorageTexelBufferArrays, "shaderStorageTexelBufferArrayNonUniformIndexing", module);
+		const struct { uint32_t capability; Feature feature; const char* name; } indexing[] = {
+			{ 29, Feature::DynamicSampledImageArrays, "shaderSampledImageArrayDynamicIndexing" },
+			{ 31, Feature::DynamicStorageImageArrays, "shaderStorageImageArrayDynamicIndexing" },
+			{ 5304, Feature::DynamicUniformTexelBufferArrays, "shaderUniformTexelBufferArrayDynamicIndexing" },
+			{ 5305, Feature::DynamicStorageTexelBufferArrays, "shaderStorageTexelBufferArrayDynamicIndexing" },
+			{ 5307, Feature::NonUniformSampledImageArrays, "shaderSampledImageArrayNonUniformIndexing" },
+			{ 5309, Feature::NonUniformStorageImageArrays, "shaderStorageImageArrayNonUniformIndexing" },
+			{ 5311, Feature::NonUniformUniformTexelBufferArrays, "shaderUniformTexelBufferArrayNonUniformIndexing" },
+			{ 5312, Feature::NonUniformStorageTexelBufferArrays, "shaderStorageTexelBufferArrayNonUniformIndexing" },
+		};
+		for (const auto& entry: indexing) {
+			if (scan.capabilities.count(entry.capability)) {
+				require(entry.feature, entry.name, module);
+			}
 		}
 		if (!reason.empty()) {
 			return reason;
 		}
 
 		const auto& limits = device.properties().limits;
-		const struct { DescriptorClass kind; const char* what; uint32_t perStage; const char* perStageName; uint32_t perSet; const char* perSetName; } checks[] = {
-			{ SampledImages, "sampled images", limits.maxPerStageDescriptorSampledImages, "maxPerStageDescriptorSampledImages", limits.maxDescriptorSetSampledImages, "maxDescriptorSetSampledImages" },
-			{ Samplers, "samplers", limits.maxPerStageDescriptorSamplers, "maxPerStageDescriptorSamplers", limits.maxDescriptorSetSamplers, "maxDescriptorSetSamplers" },
-			{ StorageImages, "storage images", limits.maxPerStageDescriptorStorageImages, "maxPerStageDescriptorStorageImages", limits.maxDescriptorSetStorageImages, "maxDescriptorSetStorageImages" },
+		const struct { size_t count; const char* what; uint32_t perStage; const char* perStageName; } checks[] = {
+			{ totals.sampledImages, "sampled images", limits.maxPerStageDescriptorSampledImages, "maxPerStageDescriptorSampledImages" },
+			{ totals.samplers, "samplers", limits.maxPerStageDescriptorSamplers, "maxPerStageDescriptorSamplers" },
+			{ totals.storageImages, "storage images", limits.maxPerStageDescriptorStorageImages, "maxPerStageDescriptorStorageImages" },
 		};
 		for (const auto& check: checks) {
-			if (totals[check.kind] > check.perStage) {
-				return "function '" + name + "' has " + std::to_string(totals[check.kind]) + " " + check.what + " in its descriptor set, and the device allows " + std::to_string(check.perStage) + " per stage (" + check.perStageName + ")";
-			}
-			if (totals[check.kind] > check.perSet) {
-				return "function '" + name + "' has " + std::to_string(totals[check.kind]) + " " + check.what + " in its descriptor set, and the device allows " + std::to_string(check.perSet) + " per set (" + check.perSetName + ")";
+			if (check.count > check.perStage) {
+				return "function '" + name + "' has " + std::to_string(check.count) + " " + check.what + " in its descriptor set, and the device allows " + std::to_string(check.perStage) + " per stage (" + check.perStageName + ")";
 			}
 		}
-		return {};
+		return Indium::exceedsDescriptorSetLimits(limits, totals, "function '" + name + "'");
 	}
 
 	/**
@@ -538,6 +518,8 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		add(supported.features.shaderStorageImageArrayDynamicIndexing, Feature::DynamicStorageImageArrays);
 		add(supported12.shaderSampledImageArrayNonUniformIndexing, Feature::NonUniformSampledImageArrays);
 		add(supported12.shaderStorageImageArrayNonUniformIndexing, Feature::NonUniformStorageImageArrays);
+		add(supported12.shaderUniformTexelBufferArrayDynamicIndexing, Feature::DynamicUniformTexelBufferArrays);
+		add(supported12.shaderStorageTexelBufferArrayDynamicIndexing, Feature::DynamicStorageTexelBufferArrays);
 		add(supported12.shaderUniformTexelBufferArrayNonUniformIndexing, Feature::NonUniformUniformTexelBufferArrays);
 		add(supported12.shaderStorageTexelBufferArrayNonUniformIndexing, Feature::NonUniformStorageTexelBufferArrays);
 	}
