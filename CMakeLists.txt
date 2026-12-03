@@ -48,6 +48,7 @@ else()
 endif()
 
 set(indium_sources
+	src/indium/argument-encoder.cpp
 	src/indium/blit-command-encoder.cpp
 	src/indium/buffer.cpp
 	src/indium/cache-files.cpp

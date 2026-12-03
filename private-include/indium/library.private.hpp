@@ -68,6 +68,7 @@ namespace Indium {
 		// known for a module whose entry points list their resources (SPIR-V 1.4 and later).
 		std::unordered_map<size_t, ImageShape> imageShapes;
 		std::vector<ArgumentInfo> arguments;
+		std::vector<ArgumentBufferInfo> argumentBuffers;
 		std::vector<FunctionConstantInfo> functionConstants;
 		// see FunctionReflection::stageInterface
 		std::vector<StageInterfaceField> stageInterface;
@@ -148,6 +149,8 @@ namespace Indium {
 		virtual FunctionType functionType() const override;
 		virtual const std::vector<ArgumentInfo>& argumentInfo() const override;
 		virtual const std::vector<FunctionConstantInfo>& functionConstants() const override;
+		virtual const std::vector<ArgumentBufferInfo>& argumentBuffers() const override;
+		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(size_t bufferIndex) override;
 
 		/**
 		 * Gives the function the values of its function constants. Every declared constant gets its

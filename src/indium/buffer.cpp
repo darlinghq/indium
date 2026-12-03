@@ -1,4 +1,5 @@
 #include <indium/buffer.private.hpp>
+#include <indium/argument-encoder.private.hpp>
 #include <indium/texture.private.hpp>
 #include <indium/device.private.hpp>
 #include <indium/dynamic-vk.hpp>
@@ -417,4 +418,19 @@ void Indium::PrivateBuffer::makeAliasable() {
 
 bool Indium::PrivateBuffer::isAliasable() {
 	return _heapAllocation && _heapAllocation->isAliasable();
+};
+
+std::shared_ptr<Indium::ArgumentTable> Indium::PrivateBuffer::argumentTable(size_t offset) {
+	std::lock_guard lock(_argumentTablesMutex);
+	auto& table = _argumentTables[offset];
+	if (!table) {
+		table = std::make_shared<ArgumentTable>();
+	}
+	return table;
+};
+
+std::shared_ptr<Indium::ArgumentTable> Indium::PrivateBuffer::existingArgumentTable(size_t offset) {
+	std::lock_guard lock(_argumentTablesMutex);
+	auto it = _argumentTables.find(offset);
+	return it == _argumentTables.end() ? nullptr : it->second;
 };

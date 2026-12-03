@@ -10,10 +10,13 @@
 
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 namespace Indium {
+	class ArgumentTable;
 	class PrivateDevice;
 
 	/** The creation parameters of every buffer: all the usages Metal lets a buffer be used for. */
@@ -94,6 +97,15 @@ namespace Indium {
 		 */
 		VkDeviceSize bufferOffset() const { return _bufferOffset; }
 
+		/**
+		 * What an ArgumentEncoder encoded into the argument buffer that starts at `offset` of this buffer. Made on
+		 * the first call for an offset, so every encoder of that argument buffer shares it.
+		 */
+		std::shared_ptr<ArgumentTable> argumentTable(size_t offset);
+
+		/** The table of the argument buffer at `offset`, or nullptr if nothing was ever encoded there. */
+		std::shared_ptr<ArgumentTable> existingArgumentTable(size_t offset);
+
 		/** Whether the buffer has memory of its own that stands in for the caller's memory (the copying fallback). */
 		bool isShadow() const { return _shadow != nullptr; }
 		/** Copies the caller's memory to the buffer's own memory (isShadow() only), or the other way round. */
@@ -125,5 +137,7 @@ namespace Indium {
 		void* _shadowDeviceMapped = nullptr;
 		void* _importedPointer = nullptr;
 		std::function<void(void*, size_t)> _deallocator;
+		std::mutex _argumentTablesMutex;
+		std::map<size_t, std::shared_ptr<ArgumentTable>> _argumentTables;
 	};
 };

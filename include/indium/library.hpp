@@ -15,6 +15,7 @@
 #include <vector>
 
 namespace Indium {
+	class ArgumentEncoder;
 	class Device;
 	class Library;
 
@@ -122,6 +123,65 @@ namespace Indium {
 		 * MTLTextureTypeTextureBuffer texture.
 		 */
 		bool texelBuffer = false;
+	};
+
+	enum class ArgumentBufferMemberKind: uint8_t {
+		Texture = 0,
+		Sampler = 1,
+		/** A `device T*` or `constant T*` member: the address of a buffer. */
+		Pointer = 2,
+	};
+
+	/**
+	 * A member of an argument buffer, one resource (or an array of them) the app encodes with an
+	 * ArgumentEncoder at `[[id(n)]]`.
+	 */
+	struct ArgumentBufferMember {
+		std::string name;
+		ArgumentBufferMemberKind kind = ArgumentBufferMemberKind::Texture;
+
+		/** The `[[id]]` of element 0. An array member of `arrayLength` elements owns the ids `id` to `id + arrayLength - 1`. */
+		size_t id = 0;
+		size_t arrayLength = 1;
+
+		/**
+		 * Texture and Sampler members: the Vulkan descriptor binding the member occupies, in the descriptor set of
+		 * the function's stage. A member that is an array is one binding with `arrayLength` descriptors.
+		 */
+		size_t internalIndex = 0;
+
+		/** Texture members only: how the function uses the texture (see BindingDescriptor). */
+		TextureAccessType textureAccessType = TextureAccessType::Sample;
+		/** Texture members only: a texture_buffer, bound as a texel buffer (see BindingDescriptor::texelBuffer). */
+		bool texelBuffer = false;
+
+		/**
+		 * The member's byte offset in the argument buffer's memory, as the compiler lays it out: 8 bytes for each
+		 * element, in declaration order. It is not `id * 8`, as ids may be sparse. Element `j` of an array is at
+		 * `offset + 8 * j`.
+		 */
+		size_t offset = 0;
+
+		/** Pointer members only: the index of the member of the address block that holds the buffer's address. */
+		size_t addressBlockMember = 0;
+		/** Pointer members only: the function may write through the pointer (it is not `constant` or `const`). */
+		bool writable = false;
+	};
+
+	/**
+	 * An argument buffer a function takes, `constant S& s [[buffer(n)]]` or `device S& s [[buffer(n)]]` with
+	 * members that have an `[[id]]`. It has no buffer binding of its own: the shader does not read its memory, and
+	 * indium binds each member from what the app encoded into the buffer with an ArgumentEncoder.
+	 */
+	struct ArgumentBufferInfo {
+		/** The Metal buffer index the app binds the argument buffer at. */
+		size_t index = 0;
+		std::string name;
+		/** The bytes the argument buffer takes (MTLArgumentEncoder's encodedLength): every member lies inside it. */
+		size_t encodedLength = 0;
+		/** The alignment of the argument buffer's offset in a buffer. A power of two. */
+		size_t alignment = 8;
+		std::vector<ArgumentBufferMember> members;
 	};
 
 	/**
@@ -366,6 +426,15 @@ namespace Indium {
 		 * `texture2d<float, sample>`), when the module tells.
 		 */
 		std::vector<ArgumentInfo> arguments;
+
+		/**
+		 * The argument buffers the function takes, which Function::argumentBuffers() returns and
+		 * Function::newArgumentEncoder() makes encoders for. Their buffer indices must be distinct from each
+		 * other and from the index of every Buffer binding; their members' ids must not overlap (an array
+		 * member owns a range of ids), nor their byte ranges, which have to lie inside the encoded length, and their descriptor bindings (Texture and Sampler members) must be
+		 * distinct from those of the other bindings. A member has an arrayLength of at least 1.
+		 */
+		std::vector<ArgumentBufferInfo> argumentBuffers;
 	};
 
 	/**
@@ -402,6 +471,17 @@ namespace Indium {
 
 		/** The function constants the function declares, in no particular order. */
 		virtual const std::vector<FunctionConstantInfo>& functionConstants() const = 0;
+
+		/** The argument buffers the function takes (FunctionReflection::argumentBuffers); none for a library made from AIR. */
+		virtual const std::vector<ArgumentBufferInfo>& argumentBuffers() const = 0;
+
+		/**
+		 * An encoder for the argument buffer the function takes at the Metal buffer index `bufferIndex`
+		 * (MTLFunction's newArgumentEncoderWithBufferIndex:).
+		 *
+		 * @returns nullptr if the function takes no argument buffer at that index.
+		 */
+		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(size_t bufferIndex) = 0;
 
 		INDIUM_PROPERTY_READONLY(std::string, n, N,ame);
 	};
