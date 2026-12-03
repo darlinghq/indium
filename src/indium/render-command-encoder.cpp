@@ -1129,6 +1129,7 @@ void Indium::PrivateRenderCommandEncoder::endEncoding() {
 	auto used = _functionResources[0].usedTextures;
 	used.insert(used.end(), _functionResources[1].usedTextures.begin(), _functionResources[1].usedTextures.end());
 	used.insert(used.end(), _readOnlyTextures.begin(), _readOnlyTextures.end());
+	used.insert(used.end(), _scratch.arguments.textures().begin(), _scratch.arguments.textures().end());
 	buf->endEncoderSegment(used, _readWriteTextures, barriers);
 };
 

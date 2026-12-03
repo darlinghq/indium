@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <optional>
 
@@ -55,6 +56,16 @@ namespace Indium {
 		return storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 	};
 
+	/** The binding that stands for a Texture member of an argument buffer, for the code that binds textures. */
+	inline BindingDescriptor bindingOfMember(const ArgumentBufferMember& member) {
+		BindingDescriptor binding;
+		binding.type = member.kind == ArgumentBufferMemberKind::Sampler ? BindingType::Sampler : BindingType::Texture;
+		binding.internalIndex = member.internalIndex;
+		binding.textureAccessType = member.textureAccessType;
+		binding.texelBuffer = member.texelBuffer;
+		return binding;
+	}
+
 	struct FunctionInfo {
 		FunctionType functionType;
 		// note that these bindings use the same set of indices between different resource types (e.g. stage-ins, buffers, and textures)
@@ -95,6 +106,29 @@ namespace Indium {
 		// the SpecIds of the stage-in region's origin and size (x, y, z each), for a kernel that reads them
 		std::optional<std::array<uint32_t, 6>> stageInRegionSpecializationIDs;
 	};
+
+	/**
+	 * The number of members of the address block of a function: the uniform buffer at descriptor binding 0 that holds
+	 * the addresses of its buffers and of the pointer members of its argument buffers. 0 when it has none.
+	 */
+	inline size_t addressBlockSize(const FunctionInfo& info) {
+		size_t size = 0;
+		size_t ordinal = 0;
+		for (const auto& binding: info.bindings) {
+			if (binding.type == BindingType::Buffer) {
+				size = std::max(size, binding.addressBlockMember.value_or(ordinal) + 1);
+				++ordinal;
+			}
+		}
+		for (const auto& argumentBuffer: info.argumentBuffers) {
+			for (const auto& member: argumentBuffer.members) {
+				if (member.kind == ArgumentBufferMemberKind::Pointer) {
+					size = std::max(size, member.addressBlockMember + 1);
+				}
+			}
+		}
+		return size;
+	}
 
 	/**
 	 * Rewrites a module that declares the StencilExportEXT capability for a device without VK_EXT_shader_stencil_export,

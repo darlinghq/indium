@@ -49,6 +49,40 @@ Indium::ArgumentTable::BufferEntry Indium::ArgumentTable::buffer(size_t id) cons
 	return it == _buffers.end() ? BufferEntry {} : it->second;
 };
 
+void Indium::ArgumentTable::collect(std::vector<std::shared_ptr<Texture>>& textures, std::vector<std::shared_ptr<void>>& others) const {
+	std::lock_guard lock(_mutex);
+	for (const auto& [id, texture]: _textures) {
+		if (texture) {
+			textures.push_back(texture);
+		}
+	}
+	for (const auto& [id, sampler]: _samplers) {
+		if (sampler) {
+			others.push_back(sampler);
+		}
+	}
+	for (const auto& [id, entry]: _buffers) {
+		if (entry.buffer) {
+			others.push_back(entry.buffer);
+		}
+	}
+};
+
+void Indium::ArgumentRetention::retain(const std::shared_ptr<ArgumentTable>& table) {
+	auto revision = table->revision();
+	auto [seen, inserted] = _seen.emplace(table.get(), revision);
+	if (!inserted && seen->second == revision) {
+		return;
+	}
+	if (inserted) {
+		// so the address the table is keyed by cannot be reused by another one
+		_others.push_back(table);
+	}
+	seen->second = revision;
+	// the table is read again after its revision, so a set in between is copied by the next draw at the latest
+	table->collect(_textures, _others);
+};
+
 uint64_t Indium::ArgumentTable::revision() const {
 	std::lock_guard lock(_mutex);
 	return _revision;

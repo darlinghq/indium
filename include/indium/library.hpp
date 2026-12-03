@@ -123,6 +123,15 @@ namespace Indium {
 		 * MTLTextureTypeTextureBuffer texture.
 		 */
 		bool texelBuffer = false;
+
+		/**
+		 * Only meaningful for BindingType::Buffer: the member of the address block (the uniform buffer at descriptor
+		 * binding 0 that holds the buffer addresses) this buffer's address is written to. When it is not set the
+		 * buffer takes the member after the one the previous Buffer binding has, from 0, so the Buffer bindings
+		 * have to be in the order of the block. A function that has argument buffers with pointer members needs it
+		 * set for every Buffer binding, as their members share the block.
+		 */
+		std::optional<size_t> addressBlockMember;
 	};
 
 	enum class ArgumentBufferMemberKind: uint8_t {
