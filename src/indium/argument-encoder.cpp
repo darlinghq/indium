@@ -27,43 +27,43 @@ void Indium::ArgumentTable::setSampler(size_t id, std::shared_ptr<SamplerState> 
 
 void Indium::ArgumentTable::setBuffer(size_t id, std::shared_ptr<Buffer> buffer, size_t offset) {
 	std::lock_guard lock(_mutex);
-	_buffers[id] = BufferEntry { std::move(buffer), offset };
+	_buffers[id] = WeakBufferEntry { buffer, offset };
 	++_revision;
 };
 
 std::shared_ptr<Indium::Texture> Indium::ArgumentTable::texture(size_t id) const {
 	std::lock_guard lock(_mutex);
 	auto it = _textures.find(id);
-	return it == _textures.end() ? nullptr : it->second;
+	return it == _textures.end() ? nullptr : it->second.lock();
 };
 
 std::shared_ptr<Indium::SamplerState> Indium::ArgumentTable::sampler(size_t id) const {
 	std::lock_guard lock(_mutex);
 	auto it = _samplers.find(id);
-	return it == _samplers.end() ? nullptr : it->second;
+	return it == _samplers.end() ? nullptr : it->second.lock();
 };
 
 Indium::ArgumentTable::BufferEntry Indium::ArgumentTable::buffer(size_t id) const {
 	std::lock_guard lock(_mutex);
 	auto it = _buffers.find(id);
-	return it == _buffers.end() ? BufferEntry {} : it->second;
+	return it == _buffers.end() ? BufferEntry {} : BufferEntry { it->second.buffer.lock(), it->second.offset };
 };
 
 void Indium::ArgumentTable::collect(std::vector<std::shared_ptr<Texture>>& textures, std::vector<std::shared_ptr<void>>& others) const {
 	std::lock_guard lock(_mutex);
 	for (const auto& [id, texture]: _textures) {
-		if (texture) {
-			textures.push_back(texture);
+		if (auto strong = texture.lock()) {
+			textures.push_back(std::move(strong));
 		}
 	}
 	for (const auto& [id, sampler]: _samplers) {
-		if (sampler) {
-			others.push_back(sampler);
+		if (auto strong = sampler.lock()) {
+			others.push_back(std::move(strong));
 		}
 	}
 	for (const auto& [id, entry]: _buffers) {
-		if (entry.buffer) {
-			others.push_back(entry.buffer);
+		if (auto strong = entry.buffer.lock()) {
+			others.push_back(std::move(strong));
 		}
 	}
 };
@@ -79,8 +79,22 @@ void Indium::ArgumentRetention::retain(const std::shared_ptr<ArgumentTable>& tab
 		_others.push_back(table);
 	}
 	seen->second = revision;
-	// the table is read again after its revision, so a set in between is copied by the next draw at the latest
-	table->collect(_textures, _others);
+
+	// what an earlier draw bound has to stay alive until the command buffer completes, so nothing is dropped when a
+	// table changes; what is already held is not added again
+	std::vector<std::shared_ptr<Texture>> textures;
+	std::vector<std::shared_ptr<void>> others;
+	table->collect(textures, others);
+	for (auto& texture: textures) {
+		if (_held.insert(texture.get()).second) {
+			_textures.push_back(std::move(texture));
+		}
+	}
+	for (auto& other: others) {
+		if (_held.insert(other.get()).second) {
+			_others.push_back(std::move(other));
+		}
+	}
 };
 
 uint64_t Indium::ArgumentTable::revision() const {
