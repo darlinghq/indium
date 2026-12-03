@@ -21,3 +21,11 @@ target_link_libraries(indium-test-argument-encoder PRIVATE indium indium_private
 set_target_properties(indium-test-argument-encoder PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 
 add_test(NAME argument-encoder COMMAND indium-test-argument-encoder)
+
+add_executable(indium-test-argument-buffer-dispatch dispatch.cpp)
+target_sources(indium-test-argument-buffer-dispatch PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/args_spv.h" "${CMAKE_CURRENT_BINARY_DIR}/args_reflect_json.h")
+target_include_directories(indium-test-argument-buffer-dispatch PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(indium-test-argument-buffer-dispatch PRIVATE indium indium_private)
+set_target_properties(indium-test-argument-buffer-dispatch PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+add_test(NAME argument-buffer-dispatch COMMAND indium-test-argument-buffer-dispatch)
