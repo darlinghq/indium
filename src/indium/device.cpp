@@ -1418,6 +1418,58 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 			functionInfo.bindings.push_back(binding);
 		}
 
+		{
+			std::unordered_set<size_t> bufferIndices;
+			for (const auto& binding: functionReflection.bindings) {
+				if (binding.type == BindingType::Buffer) {
+					bufferIndices.insert(binding.index);
+				}
+			}
+
+			for (const auto& argumentBuffer: functionReflection.argumentBuffers) {
+				const std::string where = "argument buffer '" + argumentBuffer.name + "' of function '" + name + "'";
+
+				if (!bufferIndices.insert(argumentBuffer.index).second) {
+					return fail(where + " is at buffer index " + std::to_string(argumentBuffer.index) + ", which another buffer has");
+				}
+
+				// the ids an array member owns, as [first, end), of every member so far
+				std::map<size_t, size_t> idRanges;
+
+				for (const auto& member: argumentBuffer.members) {
+					if (static_cast<size_t>(member.kind) > static_cast<size_t>(ArgumentBufferMemberKind::Pointer)) {
+						return fail(where + " has a member of an unknown kind");
+					}
+					if (member.arrayLength == 0) {
+						return fail(where + " has the member '" + member.name + "' with no elements");
+					}
+					if (member.id > std::numeric_limits<size_t>::max() - member.arrayLength) {
+						return fail(where + " has the member '" + member.name + "' with ids that do not fit");
+					}
+					if (static_cast<size_t>(member.textureAccessType) > static_cast<size_t>(TextureAccessType::Fetch)) {
+						return fail(where + " has the member '" + member.name + "' with an unknown texture access type");
+					}
+
+					auto next = idRanges.lower_bound(member.id);
+					if ((next != idRanges.end() && next->first < member.id + member.arrayLength)
+						|| (next != idRanges.begin() && std::prev(next)->second > member.id)) {
+						return fail(where + " has the member '" + member.name + "' with ids that another member has");
+					}
+					idRanges.emplace(member.id, member.id + member.arrayLength);
+
+					if (member.kind != ArgumentBufferMemberKind::Pointer) {
+						if (!usedInternalIndices.insert(member.internalIndex).second) {
+							return fail(where + " has the member '" + member.name + "' at descriptor binding " + std::to_string(member.internalIndex) + ", which another binding has");
+						}
+					} else if (member.arrayLength != 1) {
+						return fail(where + " has the pointer member '" + member.name + "' with " + std::to_string(member.arrayLength) + " elements, and a pointer member is one");
+					}
+				}
+
+				functionInfo.argumentBuffers.push_back(argumentBuffer);
+			}
+		}
+
 		functionInfo.embeddedSamplers = functionReflection.embeddedSamplers;
 
 		{

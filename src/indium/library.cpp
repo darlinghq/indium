@@ -1,4 +1,5 @@
 #include <indium/library.private.hpp>
+#include <indium/argument-encoder.private.hpp>
 #include <indium/device.private.hpp>
 #include <indium/sampler.hpp>
 #include <indium/dynamic-vk.hpp>
@@ -36,6 +37,19 @@ const std::vector<Indium::ArgumentInfo>& Indium::PrivateFunction::argumentInfo()
 
 const std::vector<Indium::FunctionConstantInfo>& Indium::PrivateFunction::functionConstants() const {
 	return _functionInfo.functionConstants;
+};
+
+const std::vector<Indium::ArgumentBufferInfo>& Indium::PrivateFunction::argumentBuffers() const {
+	return _functionInfo.argumentBuffers;
+};
+
+std::shared_ptr<Indium::ArgumentEncoder> Indium::PrivateFunction::newArgumentEncoder(size_t bufferIndex) {
+	for (const auto& info: _functionInfo.argumentBuffers) {
+		if (info.index == bufferIndex) {
+			return std::make_shared<PrivateArgumentEncoder>(_privateDevice, info);
+		}
+	}
+	return nullptr;
 };
 
 const VkSpecializationInfo* Indium::PrivateFunction::specializationInfo() const {

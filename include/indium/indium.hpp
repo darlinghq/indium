@@ -1,5 +1,6 @@
 #pragma once
 
+#include <indium/argument-encoder.hpp>
 #include <indium/base.hpp>
 #include <indium/binary-archive.hpp>
 #include <indium/blit-command-encoder.hpp>
