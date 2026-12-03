@@ -1530,6 +1530,8 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		{
 			std::unordered_set<size_t> bufferIndices;
 			std::unordered_set<size_t> blockMembers;
+			// the address block is a uniform buffer of 8-byte addresses
+			const size_t maxBlockMembers = _properties.limits.maxUniformBufferRange / sizeof(uint64_t);
 			bool hasPointerMembers = false;
 			for (const auto& argumentBuffer: functionReflection.argumentBuffers) {
 				for (const auto& member: argumentBuffer.members) {
@@ -1544,6 +1546,9 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				if (hasPointerMembers && !binding.addressBlockMember) {
 					return fail("function '" + name + "' has argument buffers with pointer members, so its buffer " + std::to_string(binding.index) + " has to say which member of the address block it is");
 				}
+				if (binding.addressBlockMember && *binding.addressBlockMember >= maxBlockMembers) {
+					return fail("function '" + name + "' has its buffer " + std::to_string(binding.index) + " at member " + std::to_string(*binding.addressBlockMember) + " of the address block, which holds " + std::to_string(maxBlockMembers) + " addresses on this device");
+				}
 				if (binding.addressBlockMember && !blockMembers.insert(*binding.addressBlockMember).second) {
 					return fail("function '" + name + "' has two buffers at member " + std::to_string(*binding.addressBlockMember) + " of the address block");
 				}
@@ -1556,8 +1561,14 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 					return fail(where + " is at buffer index " + std::to_string(argumentBuffer.index) + ", which another buffer has");
 				}
 
+				if (argumentBuffer.alignment == 0 || (argumentBuffer.alignment & (argumentBuffer.alignment - 1)) != 0) {
+					return fail(where + " has an alignment of " + std::to_string(argumentBuffer.alignment) + ", which is not a power of two");
+				}
+
 				// the ids an array member owns, as [first, end), of every member so far
 				std::map<size_t, size_t> idRanges;
+				// and the bytes, which have to lie inside the encoded length
+				std::map<size_t, size_t> byteRanges;
 
 				for (const auto& member: argumentBuffer.members) {
 					if (static_cast<size_t>(member.kind) > static_cast<size_t>(ArgumentBufferMemberKind::Pointer)) {
@@ -1580,12 +1591,25 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 					}
 					idRanges.emplace(member.id, member.id + member.arrayLength);
 
+					const size_t bytes = member.arrayLength * sizeof(uint64_t);
+					if (member.offset > argumentBuffer.encodedLength || bytes > argumentBuffer.encodedLength - member.offset) {
+						return fail(where + " has the member '" + member.name + "' at bytes " + std::to_string(member.offset) + " to " + std::to_string(member.offset + bytes) + ", outside its encoded length of " + std::to_string(argumentBuffer.encodedLength));
+					}
+					auto nextBytes = byteRanges.lower_bound(member.offset);
+					if ((nextBytes != byteRanges.end() && nextBytes->first < member.offset + bytes)
+						|| (nextBytes != byteRanges.begin() && std::prev(nextBytes)->second > member.offset)) {
+						return fail(where + " has the member '" + member.name + "' at bytes that another member has");
+					}
+					byteRanges.emplace(member.offset, member.offset + bytes);
+
 					if (member.kind != ArgumentBufferMemberKind::Pointer) {
 						if (!usedInternalIndices.insert(member.internalIndex).second) {
 							return fail(where + " has the member '" + member.name + "' at descriptor binding " + std::to_string(member.internalIndex) + ", which another binding has");
 						}
 					} else if (member.arrayLength != 1) {
 						return fail(where + " has the pointer member '" + member.name + "' with " + std::to_string(member.arrayLength) + " elements, and a pointer member is one");
+					} else if (member.addressBlockMember >= maxBlockMembers) {
+						return fail(where + " has the pointer member '" + member.name + "' at member " + std::to_string(member.addressBlockMember) + " of the address block, which holds " + std::to_string(maxBlockMembers) + " addresses on this device");
 					} else if (!blockMembers.insert(member.addressBlockMember).second) {
 						return fail(where + " has the pointer member '" + member.name + "' at member " + std::to_string(member.addressBlockMember) + " of the address block, which another buffer has");
 					}
@@ -1593,6 +1617,33 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				}
 
 				functionInfo.argumentBuffers.push_back(argumentBuffer);
+
+				// a descriptor of another type than the module's image is a GPU fault, not an error Vulkan reports
+				const auto entryIt = spirvScan->entryPoints.find({ spirvExecutionModelForFunctionType(functionReflection.functionType), name });
+				for (const auto& member: argumentBuffer.members) {
+					if (member.kind != ArgumentBufferMemberKind::Texture || member.internalIndex > std::numeric_limits<uint32_t>::max()) {
+						continue;
+					}
+					const auto key = static_cast<uint32_t>(member.internalIndex);
+					const SpirvImageType* image = nullptr;
+					if (entryIt != spirvScan->entryPoints.end()) {
+						if (auto found = entryIt->second.images.find(key); found != entryIt->second.images.end()) {
+							image = &found->second;
+						}
+					}
+					if (!image && spirvScan->version < 0x00010400u) {
+						if (auto found = spirvScan->moduleImages.find(key); found != spirvScan->moduleImages.end()) {
+							image = &found->second;
+						}
+					}
+					if (!image) {
+						continue;
+					}
+					const bool storage = member.textureAccessType != TextureAccessType::Sample && member.textureAccessType != TextureAccessType::Fetch;
+					if ((image->dim == 5) != member.texelBuffer || (image->sampled != 0 && (image->sampled == 2) != storage)) {
+						return fail(where + " has the member '" + member.name + "' described as " + (storage ? "a storage " : "a sampled ") + (member.texelBuffer ? "texel buffer" : "image") + ", and the module declares " + (image->sampled == 2 ? "a storage " : "a sampled ") + (image->dim == 5 ? "texel buffer" : "image") + " at descriptor binding " + std::to_string(member.internalIndex));
+					}
+				}
 			}
 
 			if (auto reason = unsupportedResourceArrays(*this, functionInfo, name, *spirvScan); !reason.empty()) {

@@ -7,11 +7,13 @@
 #include "mslc-reflection.hpp"
 
 #include <indium/indium.hpp>
+#include <indium/dynamic-vk.hpp>
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -24,6 +26,25 @@ void report(bool ok, const char* what) {
 	std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
 	std::fflush(stdout);
 	failures += !ok;
+}
+
+// compute-to-compute barriers recorded since the last reset, to see that the resources of an argument buffer are ordered
+PFN_vkCmdPipelineBarrier2 originalBarrier2;
+std::mutex barrierLock;
+size_t computeBarriers = 0;
+
+void VKAPI_CALL recordBarrier2(VkCommandBuffer commandBuffer, const VkDependencyInfo* info) {
+	{
+		std::scoped_lock lock(barrierLock);
+		for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+			const auto& barrier = info->pMemoryBarriers[i];
+			if ((barrier.srcStageMask & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) && (barrier.dstStageMask & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+				&& !(barrier.srcStageMask & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) && (barrier.srcAccessMask & VK_ACCESS_2_SHADER_WRITE_BIT)) {
+				++computeBarriers;
+			}
+		}
+	}
+	originalBarrier2(commandBuffer, info);
 }
 
 constexpr size_t width = 4;
@@ -151,6 +172,79 @@ int main() {
 			encoder->setBuffer(scaleB, 0, 3);
 			dispatch(0);
 			report(matches(resultA, texelsB, 0.5f, 10.0f), "resources encoded after an earlier dispatch are used by the next one");
+
+			// what an encode after a dispatch call but before the commit does: the dispatch is not changed (documented in
+			// argument-encoder.hpp), the next one sees it
+			{
+				encoder->setArgumentBuffer(argumentBuffer, 0);
+				encoder->setTexture(textureA, 0);
+				encoder->setBuffer(scaleA, 0, 3);
+				std::fill_n(static_cast<float*>(outA->contents()), 16, poison);
+				auto commandBuffer = queue->commandBuffer();
+				auto compute = commandBuffer->computeCommandEncoder();
+				compute->setComputePipelineState(pipeline);
+				compute->setBuffer(argumentBuffer, 0, 0);
+				compute->setBytes(&widthValue, sizeof(widthValue), 1);
+				compute->dispatchThreadgroups(Indium::Size { width, 1, 1 }, Indium::Size { 1, 1, 1 });
+				encoder->setTexture(textureB, 0);
+				compute->endEncoding();
+				commandBuffer->commit();
+				commandBuffer->waitUntilCompleted();
+				report(matches(static_cast<const float*>(outA->contents()), texelsA, 2.0f, 3.0f),
+					"an encode after the dispatch call and before the commit is not seen by that dispatch");
+			}
+
+			// the buffers an argument buffer points to are ordered like the ones bound by index: one dispatch writes
+			// outA through its argument buffer, and the next reads it through the pointer of another one
+			{
+				Indium::DynamicVK::vkCmdPipelineBarrier2.resolve();
+				originalBarrier2 = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(Indium::DynamicVK::vkCmdPipelineBarrier2.pointer);
+				Indium::DynamicVK::vkCmdPipelineBarrier2.pointer = reinterpret_cast<void*>(recordBarrier2);
+
+				auto otherArguments = device->newBuffer(256, Indium::ResourceOptions::StorageModeShared);
+				auto unrelated = makeFloats(1.0f, 1.0f);
+				// a buffer for each dispatch, as a buffer bound by index counts as written, and one shared by both would order them
+				auto widthBuffers = { device->newBuffer(16, Indium::ResourceOptions::StorageModeShared), device->newBuffer(16, Indium::ResourceOptions::StorageModeShared) };
+				for (const auto& widthBuffer: widthBuffers) {
+					std::memcpy(widthBuffer->contents(), &widthValue, sizeof(widthValue));
+				}
+				auto run = [&](const std::shared_ptr<Indium::Buffer>& readThrough) {
+					// the first dispatch writes through outA, the second reads readThrough as its scale
+					encoder->setArgumentBuffer(argumentBuffer, 0);
+					encoder->setTexture(textureA, 0);
+					encoder->setBuffer(outA, 0, 2);
+					encoder->setBuffer(scaleA, 0, 3);
+					encoder->setArgumentBuffer(otherArguments, 0);
+					encoder->setTexture(textureA, 0);
+					encoder->setSamplerState(sampler, 1);
+					encoder->setBuffer(outB, 0, 2);
+					encoder->setBuffer(readThrough, 0, 3);
+
+					{
+						std::scoped_lock lock(barrierLock);
+						computeBarriers = 0;
+					}
+					auto commandBuffer = queue->commandBuffer();
+					auto compute = commandBuffer->computeCommandEncoder();
+					compute->setComputePipelineState(pipeline);
+					compute->setBuffer(*widthBuffers.begin(), 0, 1);
+					compute->setBuffer(argumentBuffer, 0, 0);
+					compute->dispatchThreadgroups(Indium::Size { width, 1, 1 }, Indium::Size { 1, 1, 1 });
+					compute->setBuffer(otherArguments, 0, 0);
+					compute->setBuffer(*(widthBuffers.begin() + 1), 0, 1);
+					compute->dispatchThreadgroups(Indium::Size { width, 1, 1 }, Indium::Size { 1, 1, 1 });
+					compute->endEncoding();
+					commandBuffer->commit();
+					commandBuffer->waitUntilCompleted();
+					std::scoped_lock lock(barrierLock);
+					return computeBarriers;
+				};
+				auto ordered = run(outA);
+				auto unordered = run(unrelated);
+				Indium::DynamicVK::vkCmdPipelineBarrier2.pointer = reinterpret_cast<void*>(originalBarrier2);
+				report(ordered >= 1, "a buffer written through one argument buffer and read through another is ordered by a barrier");
+				report(unordered == 0, "negative control: no barrier between dispatches of unrelated buffers");
+			}
 		}
 
 		keepPolling = false;

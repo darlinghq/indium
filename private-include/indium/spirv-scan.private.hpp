@@ -26,6 +26,8 @@ namespace Indium {
 		uint32_t depth = 0;
 		bool arrayed = false;
 		bool multisampled = false;
+		/** The Sampled operand: 0 known only at run time, 1 sampled (a texture), 2 storage. Not part of ==. */
+		uint32_t sampled = 0;
 
 		bool operator==(const SpirvImageType& other) const {
 			return sampledType == other.sampledType && dim == other.dim && depth == other.depth &&

@@ -192,6 +192,10 @@ inline Indium::ArgumentBufferMember readMember(const Json& json) {
 	member.name = json.at("name").str();
 	member.id = json.at("id").size_t_();
 	member.arrayLength = json.at("array_length").size_t_();
+	member.offset = json.at("offset").size_t_();
+	if (json.at("size").size_t_() != member.arrayLength * 8) {
+		throw std::runtime_error("a member whose size is not 8 bytes for each element");
+	}
 	member.internalIndex = json.at("descriptor").at("binding").size_t_();
 
 	const auto& kind = json.at("kind").str();
@@ -199,11 +203,21 @@ inline Indium::ArgumentBufferMember readMember(const Json& json) {
 	if (kind == "Texture") {
 		member.kind = Indium::ArgumentBufferMemberKind::Texture;
 		member.textureAccessType = textureAccess(json.at("texture_access").str());
-		if (descriptorType == "UniformTexelBuffer" || descriptorType == "StorageTexelBuffer") {
-			member.texelBuffer = true;
-		} else if (descriptorType != "SampledImage" && descriptorType != "StorageImage") {
+		// descriptor_type decides what is bound, not texture_access: a read-only texture or texture_buffer is a sampled
+		// image or a uniform texel buffer, which indium binds for the access Sample (read by sampling) or Fetch (read by
+		// coordinate)
+		if (descriptorType == "SampledImage" || descriptorType == "UniformTexelBuffer") {
+			if (member.textureAccessType != Indium::TextureAccessType::Sample) {
+				member.textureAccessType = Indium::TextureAccessType::Fetch;
+			}
+		} else if (descriptorType == "StorageImage" || descriptorType == "StorageTexelBuffer") {
+			if (member.textureAccessType == Indium::TextureAccessType::Sample) {
+				throw std::runtime_error("a storage descriptor with the access Sample");
+			}
+		} else {
 			throw std::runtime_error("unknown descriptor type '" + descriptorType + "'");
 		}
+		member.texelBuffer = descriptorType == "UniformTexelBuffer" || descriptorType == "StorageTexelBuffer";
 	} else if (kind == "Sampler") {
 		member.kind = Indium::ArgumentBufferMemberKind::Sampler;
 	} else if (kind == "Pointer") {
@@ -241,6 +255,8 @@ inline Indium::LibraryReflection read(const std::string& document) {
 				Indium::ArgumentBufferInfo info;
 				info.index = binding.at("metal_index").size_t_();
 				info.name = binding.at("name").str();
+				info.encodedLength = binding.at("encoded_length").size_t_();
+				info.alignment = binding.at("alignment").size_t_();
 				for (const auto& member: binding.at("members").array) {
 					info.members.push_back(readMember(member));
 				}

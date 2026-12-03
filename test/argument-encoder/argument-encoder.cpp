@@ -151,6 +151,41 @@ int main() {
 				report(throws<std::invalid_argument>([&]() { encoder->setTextures({}, { 0, 1 }); }), "too few resources for a range are refused");
 			}
 
+			// a buffer that is its own argument buffer and the target of one of its pointers is not kept alive by the table
+			{
+				std::weak_ptr<Indium::Buffer> weak;
+				{
+					auto self = device->newBuffer(1024, Indium::ResourceOptions::StorageModeShared);
+					weak = self;
+					auto selfEncoder = function->newArgumentEncoder(0);
+					selfEncoder->setArgumentBuffer(self, 0);
+					selfEncoder->setBuffer(self, 512, 2);
+				}
+				report(weak.expired(), "an argument buffer that points into itself is released with the app's last reference");
+			}
+
+			// sparse ids name the slot, not the byte: the layout comes from the reflection
+			{
+				auto sparse = reflection;
+				auto& members = sparse.functions.at("sampleThrough").argumentBuffers[0].members;
+				members[2].id = 100;
+				members[3].id = 200;
+				auto sparseLibrary = device->newLibrary(args_spv, args_spv_len, sparse, &error);
+				auto sparseEncoder = sparseLibrary ? sparseLibrary->newFunction("sampleThrough")->newArgumentEncoder(0) : nullptr;
+				report(sparseEncoder && sparseEncoder->encodedLength() == 32 && sparseEncoder->alignment() == 8,
+					"an argument buffer with sparse ids takes the encoded length of the reflection");
+				if (sparseEncoder) {
+					auto target = device->newBuffer(64, Indium::ResourceOptions::StorageModeShared);
+					auto pointee = device->newBuffer(64, Indium::ResourceOptions::StorageModeShared);
+					std::memset(target->contents(), 0, 64);
+					sparseEncoder->setArgumentBuffer(target, 8);
+					sparseEncoder->setBuffer(pointee, 4, 200);
+					uint64_t written = 0;
+					std::memcpy(&written, static_cast<char*>(target->contents()) + 8 + 24, 8);
+					report(written == pointee->gpuAddress() + 4, "the address of the pointer at id 200 is written at the member's offset 24, not at id * 8");
+				}
+			}
+
 			// reflections that cannot describe the function are refused, each with a reason that names the problem
 			auto refuses = [&](const char* what, const char* reason, const std::function<void(Indium::FunctionReflection&)>& change) {
 				auto broken = reflection;
@@ -184,8 +219,26 @@ int main() {
 			refuses("a buffer without an address block member next to pointer members is refused", "has to say which member of the address block", [](Indium::FunctionReflection& function) {
 				function.bindings[0].addressBlockMember.reset();
 			});
+			refuses("an address block member past what a uniform buffer holds is refused", "which holds", [](Indium::FunctionReflection& function) {
+				function.bindings[0].addressBlockMember = 100000000;
+			});
 			refuses("a buffer and a pointer member at one address block member are refused", "member 0 of the address block", [](Indium::FunctionReflection& function) {
 				function.bindings[0].addressBlockMember = 0;
+			});
+			refuses("a sampled texture described as a texel buffer is refused, naming the member", "has the member 'tex' described as a sampled texel buffer", [](Indium::FunctionReflection& function) {
+				function.argumentBuffers[0].members[0].texelBuffer = true;
+			});
+			refuses("a sampled texture described as a storage image is refused", "described as a storage image, and the module declares a sampled image", [](Indium::FunctionReflection& function) {
+				function.argumentBuffers[0].members[0].textureAccessType = Indium::TextureAccessType::Write;
+			});
+			refuses("a member outside the encoded length is refused", "outside its encoded length", [](Indium::FunctionReflection& function) {
+				function.argumentBuffers[0].encodedLength = 24;
+			});
+			refuses("two members at the same bytes are refused", "at bytes that another member has", [](Indium::FunctionReflection& function) {
+				function.argumentBuffers[0].members[1].offset = 0;
+			});
+			refuses("an alignment that is not a power of two is refused", "power of two", [](Indium::FunctionReflection& function) {
+				function.argumentBuffers[0].alignment = 12;
 			});
 			refuses("two members at one descriptor binding are refused", "descriptor binding 1", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].members[1].internalIndex = 1;

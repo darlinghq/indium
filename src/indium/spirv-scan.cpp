@@ -16,6 +16,7 @@ namespace {
 	constexpr uint32_t opTypeMatrix = 24;
 	constexpr uint32_t opTypeImage = 25;
 	constexpr uint32_t opTypeSampledImage = 27;
+	constexpr uint32_t opTypeArray = 28;
 	constexpr uint32_t opTypePointer = 32;
 	constexpr uint32_t opVariable = 59;
 	constexpr uint32_t opDecorate = 71;
@@ -40,6 +41,7 @@ namespace {
 		uint32_t depth;
 		uint32_t arrayed;
 		uint32_t multisampled;
+		uint32_t sampled;
 	};
 
 	struct Pointer {
@@ -133,6 +135,7 @@ std::optional<Indium::SpirvScan> Indium::scanSpirv(const void* data, size_t leng
 	std::unordered_map<uint32_t, MatrixType> matrices;
 	std::unordered_map<uint32_t, RawImage> images;
 	std::unordered_map<uint32_t, uint32_t> imageOfSampledImage;
+	std::unordered_map<uint32_t, uint32_t> elementOfArray;
 	std::unordered_map<uint32_t, Pointer> pointers;
 	std::unordered_map<uint32_t, Variable> variables;
 	std::unordered_map<uint32_t, uint32_t> locations;
@@ -195,7 +198,12 @@ std::optional<Indium::SpirvScan> Indium::scanSpirv(const void* data, size_t leng
 				break;
 			case opTypeImage:
 				if (count >= 9) {
-					images[words[at + 1]] = { words[at + 2], words[at + 3], words[at + 4], words[at + 5], words[at + 6] };
+					images[words[at + 1]] = { words[at + 2], words[at + 3], words[at + 4], words[at + 5], words[at + 6], words[at + 7] };
+				}
+				break;
+			case opTypeArray:
+				if (count == 4) {
+					elementOfArray[words[at + 1]] = words[at + 2];
 				}
 				break;
 			case opTypeSampledImage:
@@ -237,6 +245,10 @@ std::optional<Indium::SpirvScan> Indium::scanSpirv(const void* data, size_t leng
 			return std::nullopt;
 		}
 		uint32_t imageType = pointer->second.pointee;
+		// an array of images (descriptor indexing) is declared by its element
+		if (auto array = elementOfArray.find(imageType); array != elementOfArray.end()) {
+			imageType = array->second;
+		}
 		if (auto sampled = imageOfSampledImage.find(imageType); sampled != imageOfSampledImage.end()) {
 			imageType = sampled->second;
 		}
@@ -253,6 +265,7 @@ std::optional<Indium::SpirvScan> Indium::scanSpirv(const void* data, size_t leng
 		result.depth = image->second.depth;
 		result.arrayed = image->second.arrayed == 1;
 		result.multisampled = image->second.multisampled == 1;
+		result.sampled = image->second.sampled;
 		return result;
 	};
 
