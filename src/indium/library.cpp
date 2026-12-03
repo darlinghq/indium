@@ -17,7 +17,7 @@
 
 namespace {
 	using ImageShapes = std::unordered_map<std::string, std::unordered_map<uint32_t, Indium::ImageShape>>;
-	ImageShapes spirvImageShapes(const std::vector<uint32_t>& words);
+	ImageShapes spirvImageShapes(const Indium::SpirvScan& scan);
 };
 
 Indium::Function::~Function() {};
@@ -189,6 +189,11 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 		return;
 	}
 
+	auto scanned = scanSpirv(data, dataLength);
+	if (scanned) {
+		_capabilities = scanned->capabilities;
+	}
+
 	// which sampler bindings each function compares through (FunctionInfo::comparisonSamplerBindings)
 	bool samplers = std::any_of(_functionInfos.begin(), _functionInfos.end(), [](const auto& entry) {
 		return std::any_of(entry.second.bindings.begin(), entry.second.bindings.end(), [](const BindingDescriptor& binding) {
@@ -229,9 +234,8 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 			hasTextures = hasTextures || binding.type == BindingType::Texture;
 		}
 	}
-	if (hasTextures) {
-		const auto* words = reinterpret_cast<const uint32_t*>(data);
-		auto shapes = spirvImageShapes(std::vector<uint32_t>(words, words + dataLength / sizeof(uint32_t)));
+	if (hasTextures && scanned) {
+		auto shapes = spirvImageShapes(*scanned);
 		for (auto& [name, funcInfo]: _functionInfos) {
 			auto entry = shapes.find(name);
 			if (entry == shapes.end()) {
@@ -554,14 +558,10 @@ namespace {
 	// The image type of each variable with a Binding that an entry point lists in its interface, by the entry point's name
 	// and the binding number (see scanSpirv). A binding two entry points of one name declare with different image types
 	// is left out.
-	ImageShapes spirvImageShapes(const std::vector<uint32_t>& words) {
-		auto scan = Indium::scanSpirv(words.data(), words.size() * sizeof(uint32_t));
-		if (!scan) {
-			return {};
-		}
+	ImageShapes spirvImageShapes(const Indium::SpirvScan& scan) {
 		ImageShapes result;
 		std::set<std::pair<std::string, uint32_t>> conflicting;
-		for (const auto& [key, entry]: scan->entryPoints) {
+		for (const auto& [key, entry]: scan.entryPoints) {
 			auto& shapes = result[key.second];
 			for (const auto& [binding, image]: entry.images) {
 				Indium::ImageShape shape { image.dim, image.arrayed, image.multisampled };

@@ -1,5 +1,6 @@
 #include <indium/compute-pipeline.private.hpp>
 #include <indium/device.private.hpp>
+#include <indium/shader-capabilities.private.hpp>
 #include <algorithm>
 #include <cstdint>
 #include <stdexcept>
@@ -194,8 +195,10 @@ VkPipeline Indium::PrivateComputePipelineState::createPipeline(Size threadsPerTh
 	}
 
 	if (_privateDevice->createComputePipeline(info, &pipeline) != VK_SUCCESS) {
-		// TODO
-		abort();
+		throw std::runtime_error(formatPipelineCreationFailure(
+			"compute pipeline \"" + funcName + "\"",
+			func->library()->capabilities(),
+			_privateDevice->shaderCapabilityFeatures()));
 	}
 
 	return pipeline;

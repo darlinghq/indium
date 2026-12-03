@@ -198,6 +198,12 @@ target_include_directories(indium-test-view-formats PRIVATE "${INDIUM_ROOT}/incl
 set_target_properties(indium-test-view-formats PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 add_test(NAME view-formats COMMAND indium-test-view-formats)
 
+# missing shader capability diagnosis on pipeline creation failure, on fake devices
+add_executable(indium-test-shader-capabilities shader-capabilities/shader-capabilities.cpp "${INDIUM_ROOT}/src/indium/spirv-scan.cpp")
+target_include_directories(indium-test-shader-capabilities PRIVATE "${INDIUM_ROOT}/include" "${INDIUM_ROOT}/private-include")
+set_target_properties(indium-test-shader-capabilities PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+add_test(NAME shader-capabilities COMMAND indium-test-shader-capabilities)
+
 # the order devices are offered in, on synthetic device lists
 add_executable(indium-test-device-order device-order/device-order.cpp)
 target_include_directories(indium-test-device-order PRIVATE "${INDIUM_ROOT}/include" "${INDIUM_ROOT}/private-include")
