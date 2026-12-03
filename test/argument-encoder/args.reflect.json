@@ -1,0 +1,15 @@
+{
+	"reflection_version": 2,
+	"entry_points": [
+		{
+			"name": "sampleThrough",
+			"stage": "compute",
+			"local_size": [1, 1, 1],
+			"bindings": [
+				{ "kind": "Buffer", "metal_index": 1, "descriptor": { "set": 0, "binding": 0 }, "member": 2, "param_index": 1, "name": "width" },
+				{ "kind": "ArgumentBuffer", "metal_index": 0, "param_index": 0, "name": "args", "address_space": "constant", "members": [ { "name": "tex", "kind": "Texture", "id": 0, "array_length": 1, "descriptor": { "set": 0, "binding": 1 }, "descriptor_type": "SampledImage", "texture_access": "Sample" }, { "name": "smp", "kind": "Sampler", "id": 1, "array_length": 1, "descriptor": { "set": 0, "binding": 2 }, "descriptor_type": "Sampler" }, { "name": "out", "kind": "Pointer", "id": 2, "array_length": 1, "descriptor": { "set": 0, "binding": 0 }, "descriptor_type": "Address", "member": 0, "access": "ReadWrite" }, { "name": "scale", "kind": "Pointer", "id": 3, "array_length": 1, "descriptor": { "set": 0, "binding": 0 }, "descriptor_type": "Address", "member": 1, "access": "Read" } ] }
+			],
+			"embedded_samplers": []
+		}
+	]
+}
