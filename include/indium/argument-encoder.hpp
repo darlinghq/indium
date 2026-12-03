@@ -23,8 +23,9 @@ namespace Indium {
 	 * setArgumentBuffer().
 	 *
 	 * What is recorded belongs to the buffer and its offset, so every encoder that is given the same buffer and
-	 * offset writes the same argument buffer, and it stays when the encoder is gone. The recorded resources are
-	 * retained until they are replaced or the buffer is released, which Metal does not do.
+	 * offset writes the same argument buffer, and it stays when the encoder is gone. As in Metal, the resources are
+	 * not retained: the app keeps them alive for as long as a command buffer that uses them can run, and one that
+	 * was released reads as not set.
 	 *
 	 * An id that the argument buffer has no member of, or one that holds another kind of resource than the call
 	 * sets, is a programming error: the calls throw std::invalid_argument. So does any call made before the

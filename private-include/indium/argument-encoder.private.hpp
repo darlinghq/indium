@@ -18,7 +18,8 @@ namespace Indium {
 
 	/**
 	 * What was encoded into one argument buffer: the resource at each `[[id]]`. It belongs to the buffer and the
-	 * offset the argument buffer is at (PrivateBuffer::argumentTable()), not to an encoder.
+	 * offset the argument buffer is at (PrivateBuffer::argumentTable()), not to an encoder. It does not retain what it
+	 * references: a resource that is gone reads as nothing set.
 	 */
 	class ArgumentTable {
 	public:
@@ -42,9 +43,16 @@ namespace Indium {
 	private:
 		mutable std::mutex _mutex;
 		uint64_t _revision = 0;
-		std::unordered_map<size_t, std::shared_ptr<Texture>> _textures;
-		std::unordered_map<size_t, std::shared_ptr<SamplerState>> _samplers;
-		std::unordered_map<size_t, BufferEntry> _buffers;
+		// Weak, like Metal, which does not retain encoded resources: a strong reference would keep a buffer alive that is
+		// both an argument buffer and what one of its pointers points to. A draw or dispatch keeps what it binds
+		// alive (ArgumentRetention).
+		struct WeakBufferEntry {
+			std::weak_ptr<Buffer> buffer;
+			size_t offset = 0;
+		};
+		std::unordered_map<size_t, std::weak_ptr<Texture>> _textures;
+		std::unordered_map<size_t, std::weak_ptr<SamplerState>> _samplers;
+		std::unordered_map<size_t, WeakBufferEntry> _buffers;
 	};
 
 	class PrivateArgumentEncoder: public ArgumentEncoder {

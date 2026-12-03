@@ -27,26 +27,26 @@ void Indium::ArgumentTable::setSampler(size_t id, std::shared_ptr<SamplerState> 
 
 void Indium::ArgumentTable::setBuffer(size_t id, std::shared_ptr<Buffer> buffer, size_t offset) {
 	std::lock_guard lock(_mutex);
-	_buffers[id] = BufferEntry { std::move(buffer), offset };
+	_buffers[id] = WeakBufferEntry { buffer, offset };
 	++_revision;
 };
 
 std::shared_ptr<Indium::Texture> Indium::ArgumentTable::texture(size_t id) const {
 	std::lock_guard lock(_mutex);
 	auto it = _textures.find(id);
-	return it == _textures.end() ? nullptr : it->second;
+	return it == _textures.end() ? nullptr : it->second.lock();
 };
 
 std::shared_ptr<Indium::SamplerState> Indium::ArgumentTable::sampler(size_t id) const {
 	std::lock_guard lock(_mutex);
 	auto it = _samplers.find(id);
-	return it == _samplers.end() ? nullptr : it->second;
+	return it == _samplers.end() ? nullptr : it->second.lock();
 };
 
 Indium::ArgumentTable::BufferEntry Indium::ArgumentTable::buffer(size_t id) const {
 	std::lock_guard lock(_mutex);
 	auto it = _buffers.find(id);
-	return it == _buffers.end() ? BufferEntry {} : it->second;
+	return it == _buffers.end() ? BufferEntry {} : BufferEntry { it->second.buffer.lock(), it->second.offset };
 };
 
 uint64_t Indium::ArgumentTable::revision() const {

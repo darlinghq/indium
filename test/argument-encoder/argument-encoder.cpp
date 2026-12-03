@@ -151,6 +151,19 @@ int main() {
 				report(throws<std::invalid_argument>([&]() { encoder->setTextures({}, { 0, 1 }); }), "too few resources for a range are refused");
 			}
 
+			// a buffer that is its own argument buffer and the target of one of its pointers is not kept alive by the table
+			{
+				std::weak_ptr<Indium::Buffer> weak;
+				{
+					auto self = device->newBuffer(1024, Indium::ResourceOptions::StorageModeShared);
+					weak = self;
+					auto selfEncoder = function->newArgumentEncoder(0);
+					selfEncoder->setArgumentBuffer(self, 0);
+					selfEncoder->setBuffer(self, 512, 2);
+				}
+				report(weak.expired(), "an argument buffer that points into itself is released with the app's last reference");
+			}
+
 			// reflections that cannot describe the function are refused, each with a reason that names the problem
 			auto refuses = [&](const char* what, const char* reason, const std::function<void(Indium::FunctionReflection&)>& change) {
 				auto broken = reflection;
@@ -173,6 +186,12 @@ int main() {
 			});
 			refuses("a member with no elements is refused", "no elements", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].members[0].arrayLength = 0;
+			});
+			refuses("a sampled texture described as a texel buffer is refused, naming the member", "has the member 'tex' described as a sampled texel buffer", [](Indium::FunctionReflection& function) {
+				function.argumentBuffers[0].members[0].texelBuffer = true;
+			});
+			refuses("a sampled texture described as a storage image is refused", "described as a storage image, and the module declares a sampled image", [](Indium::FunctionReflection& function) {
+				function.argumentBuffers[0].members[0].textureAccessType = Indium::TextureAccessType::Write;
 			});
 			refuses("two members at one descriptor binding are refused", "descriptor binding 1", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].members[1].internalIndex = 1;

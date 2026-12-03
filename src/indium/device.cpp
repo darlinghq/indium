@@ -1467,6 +1467,33 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				}
 
 				functionInfo.argumentBuffers.push_back(argumentBuffer);
+
+				// a descriptor of another type than the module's image is a GPU fault, not an error Vulkan reports
+				const auto entryIt = spirvScan->entryPoints.find({ spirvExecutionModelForFunctionType(functionReflection.functionType), name });
+				for (const auto& member: argumentBuffer.members) {
+					if (member.kind != ArgumentBufferMemberKind::Texture || member.internalIndex > std::numeric_limits<uint32_t>::max()) {
+						continue;
+					}
+					const auto key = static_cast<uint32_t>(member.internalIndex);
+					const SpirvImageType* image = nullptr;
+					if (entryIt != spirvScan->entryPoints.end()) {
+						if (auto found = entryIt->second.images.find(key); found != entryIt->second.images.end()) {
+							image = &found->second;
+						}
+					}
+					if (!image && spirvScan->version < 0x00010400u) {
+						if (auto found = spirvScan->moduleImages.find(key); found != spirvScan->moduleImages.end()) {
+							image = &found->second;
+						}
+					}
+					if (!image) {
+						continue;
+					}
+					const bool storage = member.textureAccessType != TextureAccessType::Sample && member.textureAccessType != TextureAccessType::Fetch;
+					if ((image->dim == 5) != member.texelBuffer || (image->sampled != 0 && (image->sampled == 2) != storage)) {
+						return fail(where + " has the member '" + member.name + "' described as " + (storage ? "a storage " : "a sampled ") + (member.texelBuffer ? "texel buffer" : "image") + ", and the module declares " + (image->sampled == 2 ? "a storage " : "a sampled ") + (image->dim == 5 ? "texel buffer" : "image") + " at descriptor binding " + std::to_string(member.internalIndex));
+					}
+				}
 			}
 		}
 
