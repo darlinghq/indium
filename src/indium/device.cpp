@@ -1452,8 +1452,14 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 					return fail(where + " is at buffer index " + std::to_string(argumentBuffer.index) + ", which another buffer has");
 				}
 
+				if (argumentBuffer.alignment == 0 || (argumentBuffer.alignment & (argumentBuffer.alignment - 1)) != 0) {
+					return fail(where + " has an alignment of " + std::to_string(argumentBuffer.alignment) + ", which is not a power of two");
+				}
+
 				// the ids an array member owns, as [first, end), of every member so far
 				std::map<size_t, size_t> idRanges;
+				// and the bytes, which have to lie inside the encoded length
+				std::map<size_t, size_t> byteRanges;
 
 				for (const auto& member: argumentBuffer.members) {
 					if (static_cast<size_t>(member.kind) > static_cast<size_t>(ArgumentBufferMemberKind::Pointer)) {
@@ -1478,6 +1484,17 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 						return fail(where + " has the member '" + member.name + "' with ids that another member has");
 					}
 					idRanges.emplace(member.id, member.id + member.arrayLength);
+
+					const size_t bytes = member.arrayLength * sizeof(uint64_t);
+					if (member.offset > argumentBuffer.encodedLength || bytes > argumentBuffer.encodedLength - member.offset) {
+						return fail(where + " has the member '" + member.name + "' at bytes " + std::to_string(member.offset) + " to " + std::to_string(member.offset + bytes) + ", outside its encoded length of " + std::to_string(argumentBuffer.encodedLength));
+					}
+					auto nextBytes = byteRanges.lower_bound(member.offset);
+					if ((nextBytes != byteRanges.end() && nextBytes->first < member.offset + bytes)
+						|| (nextBytes != byteRanges.begin() && std::prev(nextBytes)->second > member.offset)) {
+						return fail(where + " has the member '" + member.name + "' at bytes that another member has");
+					}
+					byteRanges.emplace(member.offset, member.offset + bytes);
 
 					if (member.kind != ArgumentBufferMemberKind::Pointer) {
 						if (!usedInternalIndices.insert(member.internalIndex).second) {
