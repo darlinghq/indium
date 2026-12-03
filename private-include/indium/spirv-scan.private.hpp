@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -49,6 +50,8 @@ namespace Indium {
 	/** What Indium reads from a SPIR-V module outside the translation: the image and input types of its entry points. */
 	struct SpirvScan {
 		uint32_t version = 0;
+		/** The capabilities the module declares (OpCapability). */
+		std::set<uint32_t> capabilities;
 		/** By execution model and name. */
 		std::map<std::pair<uint32_t, std::string>, SpirvEntryPoint> entryPoints;
 		/** The image type of every variable of the module with a Binding, by Binding; one declared with several types is left out. */

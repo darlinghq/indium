@@ -203,11 +203,21 @@ int main() {
 			refuses("two members with the same id are refused", "ids that another member has", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].members[1].id = 0;
 			});
-			refuses("an array of resources is refused until the device can index descriptors", "descriptor indexing", [](Indium::FunctionReflection& function) {
+			refuses("an array member that covers the id of the next member is refused", "ids that another member has", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].members[0].arrayLength = 2;
 			});
 			refuses("a member with no elements is refused", "no elements", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].members[0].arrayLength = 0;
+			});
+			refuses("an array of more sampled images than the device has descriptors for is refused, naming the limit", "maxPerStageDescriptorSampledImages", [](Indium::FunctionReflection& function) {
+				auto& members = function.argumentBuffers[0].members;
+				members[0].arrayLength = 1u << 30;
+				const size_t shift = (size_t(1) << 30) * 8 - 8;
+				function.argumentBuffers[0].encodedLength += shift;
+				for (size_t i = 1; i < members.size(); ++i) {
+					members[i].id += (1u << 30);
+					members[i].offset += shift;
+				}
 			});
 			refuses("a buffer without an address block member next to pointer members is refused", "has to say which member of the address block", [](Indium::FunctionReflection& function) {
 				function.bindings[0].addressBlockMember.reset();

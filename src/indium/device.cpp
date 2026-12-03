@@ -72,6 +72,81 @@ namespace {
 	}
 
 	/**
+	 * Why the device cannot bind the arrays of textures and samplers the function's argument buffers have (each is
+	 * one descriptor binding with a descriptor count), or an empty string when it can, or when there are none.
+	 * An array needs the partially bound feature (an app encodes only the ids it uses), the dynamic indexing
+	 * feature of its descriptor type, the non-uniform indexing features of the capabilities the module declares,
+	 * and room for its descriptors, and those of the function's other bindings, in the device's per-stage and
+	 * per-set limits.
+	 */
+	std::string unsupportedResourceArrays(const Indium::PrivateDevice& device, const Indium::FunctionInfo& function, const std::string& name, const Indium::SpirvScan& scan) {
+		using Feature = Indium::PrivateDevice::Feature;
+		using Kind = Indium::ArgumentBufferMemberKind;
+
+		if (!Indium::hasResourceArrays(function)) {
+			return {};
+		}
+
+		const auto totals = Indium::descriptorTotals(function);
+		std::string reason;
+		const auto require = [&](Feature feature, const char* featureName, const std::string& what) {
+			if (reason.empty() && !(device.features() & feature)) {
+				reason = "function '" + name + "' has " + what + ", which needs the device feature " + featureName + ", and the device does not have it";
+			}
+		};
+
+		bool textureArrays = false;
+		for (const auto& argumentBuffer: function.argumentBuffers) {
+			for (const auto& member: argumentBuffer.members) {
+				if (member.kind == Kind::Pointer || member.arrayLength == 1) {
+					continue;
+				}
+				textureArrays = textureArrays || member.kind == Kind::Texture;
+				require(Feature::PartiallyBoundDescriptors, "descriptorBindingPartiallyBound",
+					"the array '" + member.name + "' of " + std::to_string(member.arrayLength) + (member.kind == Kind::Sampler ? " samplers" : " textures"));
+			}
+		}
+		// the elements the app did not encode (or all of them, for an argument buffer whose bytes were copied) are empty descriptors
+		if (textureArrays && reason.empty() && !device.nullDescriptorEnabled()) {
+			reason = "function '" + name + "' has an array of textures, which needs the device feature nullDescriptor (VK_EXT_robustness2) so that the elements the app did not encode are empty, and the device does not have it";
+		}
+
+		// the capabilities of the module say which kinds of dynamic and non-uniform indexing it does
+		const std::string module = "an array in the module of function '" + name + "'";
+		const struct { uint32_t capability; Feature feature; const char* name; } indexing[] = {
+			{ 29, Feature::DynamicSampledImageArrays, "shaderSampledImageArrayDynamicIndexing" },
+			{ 31, Feature::DynamicStorageImageArrays, "shaderStorageImageArrayDynamicIndexing" },
+			{ 5304, Feature::DynamicUniformTexelBufferArrays, "shaderUniformTexelBufferArrayDynamicIndexing" },
+			{ 5305, Feature::DynamicStorageTexelBufferArrays, "shaderStorageTexelBufferArrayDynamicIndexing" },
+			{ 5307, Feature::NonUniformSampledImageArrays, "shaderSampledImageArrayNonUniformIndexing" },
+			{ 5309, Feature::NonUniformStorageImageArrays, "shaderStorageImageArrayNonUniformIndexing" },
+			{ 5311, Feature::NonUniformUniformTexelBufferArrays, "shaderUniformTexelBufferArrayNonUniformIndexing" },
+			{ 5312, Feature::NonUniformStorageTexelBufferArrays, "shaderStorageTexelBufferArrayNonUniformIndexing" },
+		};
+		for (const auto& entry: indexing) {
+			if (scan.capabilities.count(entry.capability)) {
+				require(entry.feature, entry.name, module);
+			}
+		}
+		if (!reason.empty()) {
+			return reason;
+		}
+
+		const auto& limits = device.properties().limits;
+		const struct { size_t count; const char* what; uint32_t perStage; const char* perStageName; } checks[] = {
+			{ totals.sampledImages, "sampled images", limits.maxPerStageDescriptorSampledImages, "maxPerStageDescriptorSampledImages" },
+			{ totals.samplers, "samplers", limits.maxPerStageDescriptorSamplers, "maxPerStageDescriptorSamplers" },
+			{ totals.storageImages, "storage images", limits.maxPerStageDescriptorStorageImages, "maxPerStageDescriptorStorageImages" },
+		};
+		for (const auto& check: checks) {
+			if (check.count > check.perStage) {
+				return "function '" + name + "' has " + std::to_string(check.count) + " " + check.what + " in its descriptor set, and the device allows " + std::to_string(check.perStage) + " per stage (" + check.perStageName + ")";
+			}
+		}
+		return Indium::exceedsDescriptorSetLimits(limits, totals, "function '" + name + "'");
+	}
+
+	/**
 	 * Iridium's reflection, in the terms every other producer's reflection
 	 * arrives in, so that the two entry points to newLibrary() agree on what a
 	 * module's functions are described with and only one of them is Iridium's.
@@ -419,7 +494,8 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 	DynamicVK::vkEnumerateDeviceExtensionProperties(_physicalDevice, nullptr, &count, extProps.data());
 
 	// createLogicalDevice() enables every feature the device has; remember the ones that a per-draw state or
-	// visibility results need
+	// visibility results need, and what arrays of descriptors need
+	auto descriptorIndexing = static_cast<Feature>(0);
 	{
 		VkPhysicalDeviceVulkan12Features supported12 {};
 		supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -431,10 +507,25 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		_depthClamp = supported.features.depthClamp;
 		_occlusionQueryPrecise = supported.features.occlusionQueryPrecise;
 		_hostQueryReset = supported12.hostQueryReset;
+
+		auto add = [&](bool supportedFeature, Feature feature) {
+			if (supportedFeature) {
+				descriptorIndexing = descriptorIndexing | feature;
+			}
+		};
+		add(supported12.descriptorBindingPartiallyBound, Feature::PartiallyBoundDescriptors);
+		add(supported.features.shaderSampledImageArrayDynamicIndexing, Feature::DynamicSampledImageArrays);
+		add(supported.features.shaderStorageImageArrayDynamicIndexing, Feature::DynamicStorageImageArrays);
+		add(supported12.shaderSampledImageArrayNonUniformIndexing, Feature::NonUniformSampledImageArrays);
+		add(supported12.shaderStorageImageArrayNonUniformIndexing, Feature::NonUniformStorageImageArrays);
+		add(supported12.shaderUniformTexelBufferArrayDynamicIndexing, Feature::DynamicUniformTexelBufferArrays);
+		add(supported12.shaderStorageTexelBufferArrayDynamicIndexing, Feature::DynamicStorageTexelBufferArrays);
+		add(supported12.shaderUniformTexelBufferArrayNonUniformIndexing, Feature::NonUniformUniformTexelBufferArrays);
+		add(supported12.shaderStorageTexelBufferArrayNonUniformIndexing, Feature::NonUniformStorageTexelBufferArrays);
 	}
 
 	// put required extensions in _enabledExtensions here
-	auto indiumFeatures = static_cast<Feature>(0);
+	auto indiumFeatures = descriptorIndexing;
 
 	std::vector<std::pair<const char*, Feature>> optionalExtensions {
 		// put optional extensions here
@@ -1468,9 +1559,6 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 					if (member.arrayLength == 0) {
 						return fail(where + " has the member '" + member.name + "' with no elements");
 					}
-					if (member.kind != ArgumentBufferMemberKind::Pointer && member.arrayLength != 1) {
-						return fail(where + " has the member '" + member.name + "', an array of " + std::to_string(member.arrayLength) + " resources, which needs descriptor indexing that indium does not support yet");
-					}
 					if (member.id > std::numeric_limits<size_t>::max() - member.arrayLength) {
 						return fail(where + " has the member '" + member.name + "' with ids that do not fit");
 					}
@@ -1538,6 +1626,10 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 						return fail(where + " has the member '" + member.name + "' described as " + (storage ? "a storage " : "a sampled ") + (member.texelBuffer ? "texel buffer" : "image") + ", and the module declares " + (image->sampled == 2 ? "a storage " : "a sampled ") + (image->dim == 5 ? "texel buffer" : "image") + " at descriptor binding " + std::to_string(member.internalIndex));
 					}
 				}
+			}
+
+			if (auto reason = unsupportedResourceArrays(*this, functionInfo, name, *spirvScan); !reason.empty()) {
+				return fail(reason);
 			}
 		}
 

@@ -107,6 +107,76 @@ namespace Indium {
 		std::optional<std::array<uint32_t, 6>> stageInRegionSpecializationIDs;
 	};
 
+	/** How many descriptors of each class a function's descriptor set has; a texel buffer counts with the images of its access. */
+	struct DescriptorTotals {
+		size_t sampledImages = 0;
+		size_t samplers = 0;
+		size_t storageImages = 0;
+
+		DescriptorTotals& operator+=(const DescriptorTotals& other) {
+			sampledImages += other.sampledImages;
+			samplers += other.samplers;
+			storageImages += other.storageImages;
+			return *this;
+		}
+	};
+
+	inline DescriptorTotals descriptorTotals(const FunctionInfo& info) {
+		DescriptorTotals totals;
+		const auto add = [&](const BindingDescriptor& binding, size_t count) {
+			if (binding.type == BindingType::Sampler) {
+				totals.samplers += count;
+			} else if (textureDescriptorType(binding) == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || textureDescriptorType(binding) == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+				totals.storageImages += count;
+			} else {
+				totals.sampledImages += count;
+			}
+		};
+		for (const auto& binding: info.bindings) {
+			if (binding.type == BindingType::Texture || binding.type == BindingType::Sampler) {
+				add(binding, 1);
+			}
+		}
+		for (const auto& argumentBuffer: info.argumentBuffers) {
+			for (const auto& member: argumentBuffer.members) {
+				if (member.kind != ArgumentBufferMemberKind::Pointer) {
+					add(bindingOfMember(member), member.arrayLength);
+				}
+			}
+		}
+		return totals;
+	}
+
+	/** Whether the function has a member of an argument buffer that is an array of textures or samplers. */
+	inline bool hasResourceArrays(const FunctionInfo& info) {
+		for (const auto& argumentBuffer: info.argumentBuffers) {
+			for (const auto& member: argumentBuffer.members) {
+				if (member.kind != ArgumentBufferMemberKind::Pointer && member.arrayLength > 1) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Why the descriptors of `totals`, which all the descriptor sets of one pipeline layout have, exceed what a
+	 * device allows in a set (empty if they do not): the limits that apply to the whole layout.
+	 */
+	inline std::string exceedsDescriptorSetLimits(const VkPhysicalDeviceLimits& limits, const DescriptorTotals& totals, const std::string& what) {
+		const struct { size_t count; uint32_t limit; const char* kind; const char* limitName; } checks[] = {
+			{ totals.sampledImages, limits.maxDescriptorSetSampledImages, "sampled images", "maxDescriptorSetSampledImages" },
+			{ totals.samplers, limits.maxDescriptorSetSamplers, "samplers", "maxDescriptorSetSamplers" },
+			{ totals.storageImages, limits.maxDescriptorSetStorageImages, "storage images", "maxDescriptorSetStorageImages" },
+		};
+		for (const auto& check: checks) {
+			if (check.count > check.limit) {
+				return what + " has " + std::to_string(check.count) + " " + check.kind + " in its descriptor sets, and the device allows " + std::to_string(check.limit) + " per pipeline layout (" + check.limitName + ")";
+			}
+		}
+		return {};
+	}
+
 	/**
 	 * The number of members of the address block of a function: the uniform buffer at descriptor binding 0 that holds
 	 * the addresses of its buffers and of the pointer members of its argument buffers. 0 when it has none.

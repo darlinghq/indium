@@ -7,6 +7,8 @@
 #include <optional>
 #include <array>
 #include <forward_list>
+#include <functional>
+#include <map>
 #include <cstdint>
 #include <cstring>
 
@@ -260,27 +262,29 @@ namespace Indium {
 				if (member.kind == ArgumentBufferMemberKind::Sampler) {
 					continue;
 				}
-				std::shared_ptr<Resource> resource;
-				size_t offset = 0;
-				VkAccessFlags2 access = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
-				if (member.kind == ArgumentBufferMemberKind::Pointer) {
-					auto entry = table->buffer(member.id);
-					resource = entry.buffer;
-					offset = entry.offset;
-					access = member.writable ? access : VK_ACCESS_2_SHADER_READ_BIT;
-				} else {
-					resource = table->texture(member.id);
-					access = textureAccessFlags(member.textureAccessType);
-				}
-				if (!resource) {
-					continue;
-				}
-				if (resource->hazardTrackingMode() == HazardTrackingMode::HazardTrackingModeUntracked) {
-					untracked = true;
-				} else if (auto buffer = std::dynamic_pointer_cast<PrivateBuffer>(resource)) {
-					fn(buffer->hazardRange(offset), access);
-				} else if (auto texture = std::dynamic_pointer_cast<PrivateTexture>(resource)) {
-					fn(texture->hazardRange(), access);
+				for (size_t element = 0; element < member.arrayLength; ++element) {
+					std::shared_ptr<Resource> resource;
+					size_t offset = 0;
+					VkAccessFlags2 access = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+					if (member.kind == ArgumentBufferMemberKind::Pointer) {
+						auto entry = table->buffer(member.id + element);
+						resource = entry.buffer;
+						offset = entry.offset;
+						access = member.writable ? access : VK_ACCESS_2_SHADER_READ_BIT;
+					} else {
+						resource = table->texture(member.id + element);
+						access = textureAccessFlags(member.textureAccessType);
+					}
+					if (!resource) {
+						continue;
+					}
+					if (resource->hazardTrackingMode() == HazardTrackingMode::HazardTrackingModeUntracked) {
+						untracked = true;
+					} else if (auto buffer = std::dynamic_pointer_cast<PrivateBuffer>(resource)) {
+						fn(buffer->hazardRange(offset), access);
+					} else if (auto texture = std::dynamic_pointer_cast<PrivateTexture>(resource)) {
+						fn(texture->hazardRange(), access);
+					}
 				}
 			}
 		}
@@ -357,12 +361,36 @@ namespace Indium {
 		VkDevice _device;
 		std::vector<VkDescriptorPool> _pools;
 
-		void addPool() {
+		// A pool of the usual size, or, for sets with arrays of descriptors that do not fit one, a pool with room for
+		// several such sets (`needed` is how many descriptors of each type one allocation takes).
+		void addPool(const std::vector<VkDescriptorPoolSize>& needed = {}, uint32_t setsPerAllocation = 1) {
+			std::vector<VkDescriptorPoolSize> sizes(poolSizes.begin(), poolSizes.end());
+			uint32_t maxSets = 64;
+			bool large = false;
+			for (const auto& need: needed) {
+				for (auto& size: sizes) {
+					if (size.type == need.type && need.descriptorCount > size.descriptorCount) {
+						large = true;
+					}
+				}
+			}
+			if (large) {
+				// room for several allocations like this one, of every type, as the sets of a draw have all of them
+				maxSets = largeSetsPerPool * setsPerAllocation;
+				for (const auto& need: needed) {
+					for (auto& size: sizes) {
+						if (size.type == need.type) {
+							size.descriptorCount = std::max(size.descriptorCount, need.descriptorCount * largeSetsPerPool);
+						}
+					}
+				}
+			}
+
 			VkDescriptorPoolCreateInfo createInfo {};
 			createInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-			createInfo.poolSizeCount = poolSizes.size();
-			createInfo.pPoolSizes = poolSizes.data();
-			createInfo.maxSets = 64;
+			createInfo.poolSizeCount = sizes.size();
+			createInfo.pPoolSizes = sizes.data();
+			createInfo.maxSets = maxSets;
 
 			VkDescriptorPool pool = VK_NULL_HANDLE;
 			if (DynamicVK::vkCreateDescriptorPool(_device, &createInfo, nullptr, &pool) != VK_SUCCESS) {
@@ -370,6 +398,8 @@ namespace Indium {
 			}
 			_pools.push_back(pool);
 		};
+
+		static constexpr uint32_t largeSetsPerPool = 8;
 
 	public:
 		explicit DescriptorPoolChain(VkDevice device): _device(device) {
@@ -382,7 +412,7 @@ namespace Indium {
 			}
 		};
 
-		void allocate(const VkDescriptorSetLayout* layouts, uint32_t count, VkDescriptorSet* sets) {
+		void allocate(const VkDescriptorSetLayout* layouts, uint32_t count, VkDescriptorSet* sets, const std::vector<VkDescriptorPoolSize>& needed = {}) {
 			VkDescriptorSetAllocateInfo allocateInfo {};
 			allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 			allocateInfo.descriptorSetCount = count;
@@ -391,7 +421,7 @@ namespace Indium {
 			allocateInfo.descriptorPool = _pools.back();
 			auto result = DynamicVK::vkAllocateDescriptorSets(_device, &allocateInfo, sets);
 			if (result == VK_ERROR_OUT_OF_POOL_MEMORY || result == VK_ERROR_FRAGMENTED_POOL) {
-				addPool();
+				addPool(needed, count);
 				allocateInfo.descriptorPool = _pools.back();
 				result = DynamicVK::vkAllocateDescriptorSets(_device, &allocateInfo, sets);
 			}
@@ -401,11 +431,48 @@ namespace Indium {
 		};
 	};
 
+	/**
+	 * How many descriptors of each type one allocation of the sets of `functionInfos` takes: a pool of the usual size
+	 * may be too small for it when a set has arrays of resources.
+	 */
+	template<size_t count>
+	std::vector<VkDescriptorPoolSize> descriptorCounts(const std::array<std::reference_wrapper<const FunctionInfo>, count>& functionInfos) {
+		std::map<VkDescriptorType, uint32_t> totals;
+		for (const FunctionInfo& info: functionInfos) {
+			if (addressBlockSize(info) > 0) {
+				totals[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER] += 1;
+			}
+			for (const auto& binding: info.bindings) {
+				if (binding.type == BindingType::Texture) {
+					totals[textureDescriptorType(binding)] += 1;
+				} else if (binding.type == BindingType::Sampler) {
+					totals[VK_DESCRIPTOR_TYPE_SAMPLER] += 1;
+				} else if (binding.type == BindingType::InputAttachment) {
+					totals[VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT] += 1;
+				}
+			}
+			for (const auto& argumentBuffer: info.argumentBuffers) {
+				for (const auto& member: argumentBuffer.members) {
+					if (member.kind == ArgumentBufferMemberKind::Pointer) {
+						continue;
+					}
+					auto type = member.kind == ArgumentBufferMemberKind::Sampler ? VK_DESCRIPTOR_TYPE_SAMPLER : textureDescriptorType(bindingOfMember(member));
+					totals[type] += member.arrayLength;
+				}
+			}
+		}
+		std::vector<VkDescriptorPoolSize> sizes;
+		for (const auto& [type, descriptors]: totals) {
+			sizes.push_back(VkDescriptorPoolSize { type, descriptors });
+		}
+		return sizes;
+	}
+
 	template<size_t setCount>
 	std::array<VkDescriptorSet, setCount> createDescriptorSets(std::array<VkDescriptorSetLayout, setCount>& setLayouts, DescriptorPoolChain& pools, std::shared_ptr<PrivateDevice> privateDevice, const std::array<std::reference_wrapper<const FunctionResources>, setCount>& funcResources, const std::array<std::reference_wrapper<const FunctionInfo>, setCount>& functionInfos, std::vector<std::shared_ptr<Buffer>>& keepAliveBuffers, ScratchArena& scratch, const std::vector<std::shared_ptr<Texture>>* inputAttachments = nullptr) {
 		std::array<VkDescriptorSet, setCount> descriptorSets {};
 
-		pools.allocate(setLayouts.data(), descriptorSets.size(), descriptorSets.data());
+		pools.allocate(setLayouts.data(), descriptorSets.size(), descriptorSets.data(), descriptorCounts(functionInfos));
 
 		for (size_t i = 0; i < descriptorSets.size(); ++i) {
 			std::vector<VkWriteDescriptorSet> writeDescSet;
@@ -478,6 +545,37 @@ namespace Indium {
 				descSet.descriptorCount = 1;
 				descSet.pBufferInfo = &info;
 			}
+
+			std::forward_list<std::vector<VkDescriptorImageInfo>> arrayImageInfos;
+			std::forward_list<std::vector<VkBufferView>> arrayBufferViews;
+
+			// writes empty descriptors to every element of an array of resources, which the elements the app encoded overwrite
+			// (the writes are applied in order): an element nothing was encoded at, or all of them for an argument buffer
+			// whose bytes were copied, then reads as empty instead of as a descriptor that was never written
+			auto writeEmptyArray = [&](const ArgumentBufferMember& member) {
+				auto binding = bindingOfMember(member);
+				auto& descSet = writeDescSet.emplace_back();
+				descSet.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+				descSet.dstSet = descriptorSets[i];
+				descSet.dstBinding = member.internalIndex;
+				descSet.dstArrayElement = 0;
+				descSet.descriptorCount = member.arrayLength;
+				if (member.kind == ArgumentBufferMemberKind::Sampler) {
+					auto fallback = std::dynamic_pointer_cast<PrivateSamplerState>(privateDevice->fallbackSampler());
+					VkDescriptorImageInfo info {};
+					info.sampler = fallback->sampler();
+					descSet.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+					descSet.pImageInfo = arrayImageInfos.emplace_front(member.arrayLength, info).data();
+				} else if (member.texelBuffer) {
+					descSet.descriptorType = textureDescriptorType(binding);
+					descSet.pTexelBufferView = arrayBufferViews.emplace_front(member.arrayLength, VkBufferView(VK_NULL_HANDLE)).data();
+				} else {
+					VkDescriptorImageInfo info {};
+					info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+					descSet.descriptorType = textureDescriptorType(binding);
+					descSet.pImageInfo = arrayImageInfos.emplace_front(member.arrayLength, info).data();
+				}
+			};
 
 			// writes `texture` (null when none is bound) to the descriptor of `bindingInfo` at the array element `element`
 			auto writeTexture = [&](const BindingDescriptor& bindingInfo, std::shared_ptr<PrivateTexture> privateTexture, uint32_t element) {
@@ -602,10 +700,25 @@ namespace Indium {
 				}
 
 				for (const auto& member: argumentBuffer.members) {
-					if (member.kind == ArgumentBufferMemberKind::Texture) {
-						writeTexture(bindingOfMember(member), table ? std::dynamic_pointer_cast<PrivateTexture>(table->texture(member.id)) : nullptr, 0);
-					} else if (member.kind == ArgumentBufferMemberKind::Sampler) {
-						writeSampler(member.internalIndex, table ? table->sampler(member.id) : nullptr, 0);
+					if (member.kind == ArgumentBufferMemberKind::Pointer) {
+						continue;
+					}
+					const auto binding = bindingOfMember(member);
+					if (member.arrayLength > 1) {
+						writeEmptyArray(member);
+					}
+					for (size_t element = 0; element < member.arrayLength; ++element) {
+						if (member.kind == ArgumentBufferMemberKind::Texture) {
+							auto texture = table ? std::dynamic_pointer_cast<PrivateTexture>(table->texture(member.id + element)) : nullptr;
+							if (texture || member.arrayLength == 1) {
+								writeTexture(binding, std::move(texture), element);
+							}
+						} else {
+							auto sampler = table ? table->sampler(member.id + element) : nullptr;
+							if (sampler || member.arrayLength == 1) {
+								writeSampler(member.internalIndex, std::move(sampler), element);
+							}
+						}
 					}
 				}
 			}

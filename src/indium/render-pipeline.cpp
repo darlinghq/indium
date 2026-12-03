@@ -32,6 +32,18 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 		throw std::runtime_error("The fragment function writes the stencil reference, which this device cannot do (it has no VK_EXT_shader_stencil_export)");
 	}
 
+	// the descriptor set limits apply to the sets of both stages together
+	if (hasResourceArrays(_vertexFunction->functionInfo()) || (_fragmentFunction && hasResourceArrays(_fragmentFunction->functionInfo()))) {
+		auto totals = descriptorTotals(_vertexFunction->functionInfo());
+		if (_fragmentFunction) {
+			totals += descriptorTotals(_fragmentFunction->functionInfo());
+		}
+		auto reason = exceedsDescriptorSetLimits(_privateDevice->properties().limits, totals, "The render pipeline");
+		if (!reason.empty()) {
+			throw std::runtime_error(reason);
+		}
+	}
+
 	_descriptorSetLayouts.processFunction(_vertexFunction, 0);
 	_descriptorSetLayouts.processFunction(_fragmentFunction, 1);
 
