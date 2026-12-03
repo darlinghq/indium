@@ -22,6 +22,7 @@
 #include <indium/texture-upload.private.hpp>
 #include <indium/pipeline-cache.private.hpp>
 #include <indium/pipeline-timing.private.hpp>
+#include <indium/shader-capabilities.private.hpp>
 
 namespace Indium {
 	class PrivateDevice;
@@ -444,6 +445,8 @@ namespace Indium {
 		VkResult createGraphicsPipeline(const VkGraphicsPipelineCreateInfo& info, VkPipeline* pipeline);
 		VkResult createComputePipeline(const VkComputePipelineCreateInfo& info, VkPipeline* pipeline);
 
+		const ShaderCapabilityFeatures& shaderCapabilityFeatures() const { return _shaderCapabilityFeatures; }
+
 	private:
 		// Kept after every other member: QuartzCore uses this class through pointers only, so
 		// appending members does not move the ones it reads.
@@ -453,5 +456,6 @@ namespace Indium {
 		MemoryPool _memoryPool;
 		TextureUploader _textureUploader { *this };
 		std::unique_ptr<PipelineCache> _pipelineCache;
+		ShaderCapabilityFeatures _shaderCapabilityFeatures {};
 	};
 };
