@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	AirTest::runConvertAndPackTranslationTests(spirvVal);
+	AirTest::runCubeTranslationTests(spirvVal);
 
 	Indium::init(nullptr, 0, false);
 	{
@@ -37,6 +38,7 @@ int main(int argc, char** argv) {
 			auto queue = device->newCommandQueue();
 
 			AirTest::runConvertAndPackGpuTests(*device, *queue);
+			AirTest::runCubeGpuTests(*device, *queue);
 
 			keepPolling = false;
 			device->wakeupEventLoop();
