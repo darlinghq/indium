@@ -2571,6 +2571,9 @@ static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef
 
 	// conversions: air.convert.<destination kind>.<destination type>.<source kind>.<source type>
 	if (parts.size() == 6 && fn == "convert") {
+		if (DynamicLLVM::LLVMGetNumOperands(inst) != 2) {
+			return false;
+		}
 		auto dstKind = parts[2];
 		auto dstType = parts[3];
 		auto srcKind = parts[4];
@@ -2578,11 +2581,59 @@ static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef
 		auto argument = operand(0);
 		auto argumentType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(inst, 0)));
 
-		if (srcType == "i1" || (srcType.size() > 2 && srcType[0] == 'v' && srcType.substr(srcType.size() - 2) == "i1")) {
+		auto isBoolType = [](std::string_view typeName) {
+			return typeName == "i1"
+				|| (typeName.size() == 4 && typeName[0] == 'v' && typeName[1] >= '2' && typeName[1] <= '4' && typeName.substr(2) == "i1");
+		};
+		bool srcIsBool = isBoolType(srcType);
+		bool dstIsBool = isBoolType(dstType);
+
+		if (srcIsBool && dstIsBool) {
+			if (argumentType != type) {
+				return false;
+			}
+			resID = argument;
+			return true;
+		}
+
+		if (srcIsBool) {
 			// a boolean becomes 1 or 0
 			auto one = dstKind == "f" ? floatConstantOfType(builder, type, 1) : integerConstantOfType(builder, type, 1);
 			auto zero = dstKind == "f" ? floatConstantOfType(builder, type, 0) : integerConstantOfType(builder, type, 0);
 			resID = builder.encodeOp(Opcode::Select, type, { argument, one, zero });
+			return true;
+		}
+
+		if (dstIsBool) {
+			if (dstKind != "u" && dstKind != "s") {
+				return false;
+			}
+			auto dstTypeInfo = builder.reverseLookupType(type);
+			auto srcTypeInfo = builder.reverseLookupType(argumentType);
+			if (!dstTypeInfo || !srcTypeInfo) {
+				return false;
+			}
+			size_t dstLanes = dstTypeInfo->backingType == Type::BackingType::Vector ? dstTypeInfo->entryCount : 1;
+			size_t srcLanes = srcTypeInfo->backingType == Type::BackingType::Vector ? srcTypeInfo->entryCount : 1;
+			auto dstElem = dstTypeInfo->backingType == Type::BackingType::Vector ? builder.reverseLookupType(dstTypeInfo->targetType) : dstTypeInfo;
+			auto srcElem = srcTypeInfo->backingType == Type::BackingType::Vector ? builder.reverseLookupType(srcTypeInfo->targetType) : srcTypeInfo;
+			if (!dstElem || !srcElem || dstElem->backingType != Type::BackingType::Boolean || dstLanes != srcLanes) {
+				return false;
+			}
+			// a conversion to a boolean is a comparison with zero (a NaN is not zero, as in C++)
+			if (srcKind == "f") {
+				if (srcElem->backingType != Type::BackingType::FloatingPoint) {
+					return false;
+				}
+				resID = builder.encodeOp(Opcode::FUnordNotEqual, type, { argument, floatConstantOfType(builder, argumentType, 0) });
+			} else if (srcKind == "s" || srcKind == "u") {
+				if (srcElem->backingType != Type::BackingType::Integer) {
+					return false;
+				}
+				resID = builder.encodeOp(Opcode::INotEqual, type, { argument, integerConstantOfType(builder, argumentType, 0) });
+			} else {
+				return false;
+			}
 			return true;
 		}
 
@@ -2668,6 +2719,99 @@ static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef
 		}
 
 		resID = type == vectorType ? unpacked : builder.encodeFConvert(type, unpacked);
+		return true;
+	}
+
+	// float vector to packed integer: air.pack.<format>[.srgb].<source type>, the MSL pack_float_to_* and
+	// pack_half_to_* functions, the inverse of air.unpack. The sRGB variant encodes the first three channels
+	// from linear to sRGB and leaves alpha alone.
+	if (fn == "pack" && (parts.size() == 4 || parts.size() == 5)) {
+		if (DynamicLLVM::LLVMGetNumOperands(inst) != 2) {
+			return false;
+		}
+		bool srgb = parts.size() == 5;
+		if (srgb && parts[3] != "srgb") {
+			return false;
+		}
+		auto format = parts[2];
+		GLSLOpcode opcode;
+		size_t lanes;
+		if (format == "unorm4x8") {
+			opcode = GLSLOpcode::PackUnorm4x8;
+			lanes = 4;
+		} else if (format == "snorm4x8" && !srgb) {
+			opcode = GLSLOpcode::PackSnorm4x8;
+			lanes = 4;
+		} else if (format == "unorm2x16" && !srgb) {
+			opcode = GLSLOpcode::PackUnorm2x16;
+			lanes = 2;
+		} else if (format == "snorm2x16" && !srgb) {
+			opcode = GLSLOpcode::PackSnorm2x16;
+			lanes = 2;
+		} else {
+			return false;
+		}
+
+		auto srcToken = parts.back();
+		size_t expectedScalarWidth = 0;
+		if ((lanes == 4 && srcToken == "v4f32") || (lanes == 2 && srcToken == "v2f32")) {
+			expectedScalarWidth = 32;
+		} else if ((lanes == 4 && srcToken == "v4f16") || (lanes == 2 && srcToken == "v2f16")) {
+			expectedScalarWidth = 16;
+		} else {
+			return false;
+		}
+
+		auto resTypeInfo = builder.reverseLookupType(type);
+		if (!resTypeInfo || resTypeInfo->backingType != Type::BackingType::Integer || resTypeInfo->scalarWidth != 32) {
+			return false;
+		}
+
+		auto u32 = builder.declareType(Type(Type::IntegerTag {}, 32, false));
+		auto f32 = builder.declareType(Type(Type::FloatTag {}, 32));
+		auto vectorType = builder.declareType(Type(Type::VectorTag {}, lanes, f32));
+		auto value = operand(0);
+		auto valueTypeID = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(inst, 0)));
+		auto valueType = builder.reverseLookupType(valueTypeID);
+		if (!valueType || valueType->backingType != Type::BackingType::Vector || valueType->entryCount != lanes) {
+			return false;
+		}
+		auto elemType = builder.reverseLookupType(valueType->targetType);
+		if (!elemType || elemType->backingType != Type::BackingType::FloatingPoint || elemType->scalarWidth != expectedScalarWidth) {
+			return false;
+		}
+		if (valueTypeID != vectorType) {
+			value = builder.encodeFConvert(vectorType, value);
+		}
+
+		if (srgb) {
+			auto boolean = builder.declareType(Type(Type::BooleanTag {}));
+			auto zero = builder.declareConstantScalar<float>(0.0f);
+			auto one = builder.declareConstantScalar<float>(1.0f);
+			auto threshold = builder.declareConstantScalar<float>(0.0031308f);
+			auto linearScale = builder.declareConstantScalar<float>(12.92f);
+			auto offset = builder.declareConstantScalar<float>(0.055f);
+			auto scale = builder.declareConstantScalar<float>(1.055f);
+			auto exponent = builder.declareConstantScalar<float>(1.0f / 2.4f);
+			std::vector<uint32_t> channels;
+			for (uint32_t channel = 0; channel < 4; ++channel) {
+				auto channelValue = builder.encodeCompositeExtract(f32, value, { channel });
+				if (channel < 3) {
+					// NClamp maps NaN to 0 and clamps to [0, 1]; NMax keeps the Pow base strictly positive
+					auto clamped = builder.encodeGLSLOp(GLSLOpcode::NClamp, f32, { channelValue, zero, one });
+					auto isLinearSegment = builder.encodeOp(Opcode::FOrdLessThanEqual, boolean, { clamped, threshold });
+					auto linear = builder.encodeArithBinop(Opcode::FMul, f32, clamped, linearScale);
+					auto safeBase = builder.encodeGLSLOp(GLSLOpcode::NMax, f32, { clamped, threshold });
+					auto curved = builder.encodeArithBinop(Opcode::FSub, f32, builder.encodeArithBinop(Opcode::FMul, f32, builder.encodePow(f32, safeBase, exponent), scale), offset);
+					channelValue = builder.encodeOp(Opcode::Select, f32, { isLinearSegment, linear, curved });
+				}
+				channels.push_back(channelValue);
+			}
+			value = builder.encodeOp(Opcode::CompositeConstruct, vectorType, channels);
+		}
+
+		auto packed = builder.encodeGLSLOp(opcode, u32, { value });
+		resID = type == u32 ? packed : builder.encodeBitcast(type, packed);
 		return true;
 	}
 
@@ -3059,7 +3203,10 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 			return true;
 		}
 		unsigned component = width ? 0 : (height ? 1 : (depthQuery ? 2 : sizeDims));
-		if ((height && sizeDims < 2) || (depthQuery && imageType.imageDimensionality != Dim::e3D) || (arraySize && !arrayed) || (!arraySize && component >= sizeDims)) {
+		bool arrayedQueryName = name.size() >= 6 && name.substr(name.size() - 6) == "_array";
+		if ((height && sizeDims < 2) || (depthQuery && imageType.imageDimensionality != Dim::e3D)
+			|| (arraySize && (!arrayed || !arrayedQueryName))
+			|| (!arraySize && component >= sizeDims)) {
 			throw ImpossibleResultID("size query of a dimension the texture does not have");
 		}
 		// a one-dimensional texture without layers has a scalar size
@@ -3070,6 +3217,10 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 			? builder.encodeOp(Opcode::ImageQuerySize, sizeType, { image })
 			: builder.encodeOp(Opcode::ImageQuerySizeLod, sizeType, { image, arraySize ? builder.declareConstantScalar<int32_t>(0) : operand(1) });
 		resID = scalarSize ? sizes : builder.encodeCompositeExtract(resultType, sizes, { component });
+		if (arraySize && imageType.imageDimensionality == Dim::e2D && name.find("_cube_array") != std::string_view::npos) {
+			// a fetched cube array is viewed as a 2D array of its 6*N faces
+			resID = builder.encodeArithBinop(Opcode::SDiv, resultType, resID, builder.declareConstantScalar<int32_t>(6));
+		}
 		return true;
 	}
 
@@ -3089,6 +3240,23 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		throw ImpossibleResultID("a texture buffer can only be read and written, not sampled or gathered");
 	}
 	bool cubeImage = imageType.imageDimensionality == Dim::eCube;
+	bool cubeArrayTexelOp = (read || write) && name.find("_texture_cube_array.") != std::string_view::npos;
+	bool cubeSingleTexelOp = (read || write) && name.find("_texture_cube.") != std::string_view::npos;
+	bool cubeTexelOp = cubeArrayTexelOp || cubeSingleTexelOp || ((read || write) && cubeImage);
+	if (read && cubeImage && !storage) {
+		throw ImpossibleResultID("reading a sampled cube texture by integer coordinates is unsupported");
+	}
+	if (cubeTexelOp) {
+		if (!cubeSingleTexelOp && !cubeArrayTexelOp) {
+			throw ImpossibleResultID("cube texture requires a cube read/write intrinsic");
+		}
+		bool imageMatches = storage
+			? (cubeImage && cubeArrayTexelOp == arrayed)
+			: (imageType.imageDimensionality == Dim::e2D && arrayed && !imageType.imageIsMultisampled);
+		if (!imageMatches) {
+			throw ImpossibleResultID("cube texture read/write intrinsic does not match the texture type");
+		}
+	}
 	if (gather && (dims == 1 || (dims == 3 && !cubeImage) || (cubeImage && arrayed))) {
 		throw ImpossibleResultID("gather on a texture class that has no gather is unsupported");
 	}
@@ -3100,16 +3268,48 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	// (a gather of a depth texture has a constant before the coordinates, as the comparing sample does)
 	unsigned coordinatesIndex = (compare || gatherDepth || gatherCompare || readDepthMultisample) ? 3 : ((sample || gather || readsWithSampler) ? 2 : 1);
 
-	// an array texture takes the layer as another coordinate (a float one when sampling)
+	// an array texture (and a cube read/write) takes the layer/face as another coordinate (a float one when sampling)
 	auto coordinates = operand(coordinatesIndex);
 	// the coordinates without the layer, and the type of their components
 	auto unlayeredCoordinates = coordinates;
 	auto coordinatesLLVMType = DynamicLLVM::LLVMTypeOf(argument(coordinatesIndex));
 	bool vectorCoordinates = DynamicLLVM::LLVMGetTypeKind(coordinatesLLVMType) == LLVMVectorTypeKind;
 	auto coordinateComponentType = llvmTypeToSPIRVType(builder, vectorCoordinates ? DynamicLLVM::LLVMGetElementType(coordinatesLLVMType) : coordinatesLLVMType);
-	if (arrayed) {
-		auto coordinateType = *builder.reverseLookupType(builder.lookupResultType(coordinates));
-		auto componentType = coordinateType.backingType == Type::BackingType::Vector ? coordinateType.targetType : builder.lookupResultType(coordinates);
+	unsigned layerOperands = 0;
+	if (cubeTexelOp) {
+		// cube read/write passes a 2D integer face coordinate plus a face index (and an array slice for cube_array)
+		auto coordElem = builder.reverseLookupType(coordinateComponentType);
+		if (!vectorCoordinates || DynamicLLVM::LLVMGetVectorSize(coordinatesLLVMType) != 2
+			|| !coordElem || coordElem->backingType != Type::BackingType::Integer) {
+			throw ImpossibleResultID("cube texture read/write expects 2D integer coordinates");
+		}
+		auto componentType = coordinateComponentType;
+		auto faceType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(argument(coordinatesIndex + 1)));
+		if (faceType != componentType) {
+			throw ImpossibleResultID("cube texture face operand must match coordinate component type");
+		}
+		auto face = operand(coordinatesIndex + 1);
+		ResultID layer = face;
+		layerOperands = 1;
+		if (cubeArrayTexelOp) {
+			auto sliceType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(argument(coordinatesIndex + 2)));
+			if (sliceType != componentType) {
+				throw ImpossibleResultID("cube array slice operand must match coordinate component type");
+			}
+			auto slice = operand(coordinatesIndex + 2);
+			auto six = integerConstantOfType(builder, componentType, 6);
+			layer = builder.encodeArithBinop(Opcode::IAdd, componentType, builder.encodeArithBinop(Opcode::IMul, componentType, slice, six), face);
+			layerOperands = 2;
+		}
+		std::vector<uint32_t> components {
+			builder.encodeCompositeExtract(componentType, coordinates, { 0 }),
+			builder.encodeCompositeExtract(componentType, coordinates, { 1 }),
+			layer,
+		};
+		auto compositeType = builder.declareType(Type(Type::VectorTag {}, 3, componentType));
+		coordinates = builder.encodeOp(Opcode::CompositeConstruct, compositeType, components);
+	} else if (arrayed) {
+		auto componentType = coordinateComponentType;
 		std::vector<uint32_t> components;
 		for (unsigned i = 0; i < dims; ++i) {
 			components.push_back(dims == 1 ? coordinates : builder.encodeCompositeExtract(componentType, coordinates, { i }));
@@ -3121,8 +3321,8 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		components.push_back(layer);
 		auto compositeType = builder.declareType(Type(Type::VectorTag {}, dims + 1, componentType));
 		coordinates = builder.encodeOp(Opcode::CompositeConstruct, compositeType, components);
+		layerOperands = 1;
 	}
-	unsigned layerOperands = arrayed ? 1 : 0;
 
 	auto texelType = builder.declareType(Type(Type::VectorTag {}, 4, imageType.targetType));
 	ResultID value;
@@ -3140,8 +3340,9 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 			throw ImpossibleResultID("texture write to a level other than 0 is unsupported");
 		}
 		auto color = operand(2 + layerOperands);
+		auto colorType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(argument(2 + layerOperands)));
 		builder.requireCapability(Capability::StorageImageWriteWithoutFormat);
-		builder.encodeOpWithoutResult(Opcode::ImageWrite, { image, coordinates, convertTexel(builder, color, builder.lookupResultType(color), texelType) });
+		builder.encodeOpWithoutResult(Opcode::ImageWrite, { image, coordinates, convertTexel(builder, color, colorType, texelType) });
 		return true;
 	}
 
@@ -3292,8 +3493,8 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		std::vector<uint32_t> arguments { image, coordinates };
 		if (!storage && !texelBuffer) {
 			// a sampled image is read with OpImageFetch, which takes the level
-			// (a one-dimensional texture has no offset)
-			bool hasOffsetOperand = readsWithSampler && dims > 1;
+			// (a one-dimensional texture or cube texture has no offset)
+			bool hasOffsetOperand = readsWithSampler && dims > 1 && !cubeTexelOp;
 			unsigned levelIndex = coordinatesIndex + layerOperands + (hasOffsetOperand ? 2 : 1);
 			auto offset = hasOffsetOperand ? argument(levelIndex - 1) : nullptr;
 			bool hasOffset = offset && !DynamicLLVM::LLVMIsNull(offset);
@@ -4285,12 +4486,15 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			std::string_view sampleTypeName(argType.data() + (firstAngle + 1), comma - (firstAngle + 1));
 			std::string_view accessTypeName(argType.data() + notWhitespace, lastAngle - notWhitespace);
 
-			// A texture that is written is a storage image; one that is only sampled or read is a sampled image
-			// (read() on it is a fetch).
+			// A texture that is written is a storage image; one that is only read by integer coordinate is
+			// TextureAccessType::Fetch (bound as a sampled image, and as a 2D face-array view for cubes because
+			// OpImageFetch takes no cube image).
 			if (accessTypeName == "write") {
 				accessType = TextureAccessType::Write;
 			} else if (accessTypeName == "read_write") {
 				accessType = TextureAccessType::ReadWrite;
+			} else if (accessTypeName == "read") {
+				accessType = TextureAccessType::Fetch;
 			}
 
 			// a texture_buffer is a range of a buffer bound as a texel buffer, not an image
@@ -4340,10 +4544,20 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				dimensionality = SPIRV::Dim::e2D;
 				isArrayed = true;
 			} else if (colorClassName == "texturecube") {
-				dimensionality = SPIRV::Dim::eCube;
+				if (accessType == TextureAccessType::Fetch) {
+					dimensionality = SPIRV::Dim::e2D;
+					isArrayed = true;
+				} else {
+					dimensionality = SPIRV::Dim::eCube;
+				}
 			} else if (colorClassName == "texturecube_array") {
-				dimensionality = SPIRV::Dim::eCube;
-				isArrayed = true;
+				if (accessType == TextureAccessType::Fetch) {
+					dimensionality = SPIRV::Dim::e2D;
+					isArrayed = true;
+				} else {
+					dimensionality = SPIRV::Dim::eCube;
+					isArrayed = true;
+				}
 			} else if (colorClassName == "texture1d") {
 				dimensionality = SPIRV::Dim::e1D;
 			} else if (colorClassName == "texture1d_array") {
@@ -4358,7 +4572,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				throw std::runtime_error(std::string("unsupported texture class ") + std::string(textureClassName));
 			}
 
-			auto imageType = builder.declareType(SPIRV::Type(SPIRV::Type::ImageTag {}, fakeSampleType, realSampleType, dimensionality, isDepth ? 1 : 2, isArrayed, isMultisampled, accessType == TextureAccessType::Sample ? 1 : 2, SPIRV::ImageFormat::Unknown));
+			bool isSampledImage = accessType == TextureAccessType::Sample || accessType == TextureAccessType::Fetch;
+			auto imageType = builder.declareType(SPIRV::Type(SPIRV::Type::ImageTag {}, fakeSampleType, realSampleType, dimensionality, isDepth ? 1 : 2, isArrayed, isMultisampled, isSampledImage ? 1 : 2, SPIRV::ImageFormat::Unknown));
 			auto imagePtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::UniformConstant, imageType, 8));
 			auto var = builder.addGlobalVariable(imagePtrType, SPIRV::StorageClass::UniformConstant);
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::DescriptorSet, { funcInfo.type == FunctionType::Fragment ? 1u : 0u } });

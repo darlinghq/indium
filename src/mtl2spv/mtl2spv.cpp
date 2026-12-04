@@ -124,6 +124,8 @@ int main(int argc, char** argv) {
 						outFileJSON << "write";
 					} else if (binding.textureAccessType == Iridium::TextureAccessType::ReadWrite) {
 						outFileJSON << "read-write";
+					} else if (binding.textureAccessType == Iridium::TextureAccessType::Fetch) {
+						outFileJSON << "fetch";
 					} else {
 						outFileJSON << "undefined";
 					}

@@ -48,6 +48,7 @@ bool known(Iridium::TextureAccessType value) {
 		case Iridium::TextureAccessType::Read:
 		case Iridium::TextureAccessType::Write:
 		case Iridium::TextureAccessType::ReadWrite:
+		case Iridium::TextureAccessType::Fetch:
 			return true;
 	}
 	return false;

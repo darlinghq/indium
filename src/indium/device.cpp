@@ -174,6 +174,11 @@ namespace {
 			}
 
 			for (const auto& binding: info.bindings) {
+				static_assert(static_cast<uint8_t>(Iridium::TextureAccessType::Sample) == static_cast<uint8_t>(Indium::TextureAccessType::Sample));
+				static_assert(static_cast<uint8_t>(Iridium::TextureAccessType::Read) == static_cast<uint8_t>(Indium::TextureAccessType::Read));
+				static_assert(static_cast<uint8_t>(Iridium::TextureAccessType::Write) == static_cast<uint8_t>(Indium::TextureAccessType::Write));
+				static_assert(static_cast<uint8_t>(Iridium::TextureAccessType::ReadWrite) == static_cast<uint8_t>(Indium::TextureAccessType::ReadWrite));
+				static_assert(static_cast<uint8_t>(Iridium::TextureAccessType::Fetch) == static_cast<uint8_t>(Indium::TextureAccessType::Fetch));
 				Indium::BindingDescriptor descriptor;
 				descriptor.type = static_cast<Indium::BindingType>(binding.type);
 				descriptor.index = binding.index;
