@@ -1,6 +1,7 @@
 #include <indium/render-pipeline.private.hpp>
 #include <indium/device.private.hpp>
 #include <indium/library.private.hpp>
+#include <indium/shader-capabilities.private.hpp>
 #include <indium/types.private.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <indium/vertex-plan.private.hpp>
@@ -430,8 +431,13 @@ VkPipeline Indium::PrivateRenderPipelineState::pipelineFor(size_t topologyClass,
 	if (defaultPipeline == VK_NULL_HANDLE) {
 		defaultPipeline = passClass.recipe->create(*_privateDevice, topologyClass, false, false, renderPass);
 		if (defaultPipeline == VK_NULL_HANDLE) {
-			// the default pipelines are the ones every draw can use, so there is nothing to fall back to
-			abort();
+			std::set<uint32_t> caps = _vertexFunction->library()->capabilities();
+			if (_fragmentFunction) {
+				const auto& fragCaps = _fragmentFunction->library()->capabilities();
+				caps.insert(fragCaps.begin(), fragCaps.end());
+			}
+			throw std::runtime_error(formatPipelineCreationFailure(
+				timingName(), caps, _privateDevice->shaderCapabilityFeatures()));
 		}
 	}
 

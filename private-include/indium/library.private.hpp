@@ -316,10 +316,14 @@ public:
 		 */
 		VkShaderModule fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs, const std::vector<OutputClamp>& clamps = {});
 
+		/** The SPIR-V OpCapability operands declared by this library's module. */
+		const std::set<uint32_t>& capabilities() const { return _capabilities; }
+
 	private:
 		// the module's words, kept when a library has a fragment function (see fragmentModuleLinkedTo)
 		std::vector<uint32_t> _words;
 		std::mutex _linkedMutex;
 		std::map<std::pair<std::string, std::vector<uint32_t>>, VkShaderModule> _linkedModules;
+		std::set<uint32_t> _capabilities;
 	};
 };

@@ -2,6 +2,7 @@
 #include <indium/device.private.hpp>
 #include <indium/types.private.hpp>
 #include <indium/buffer.private.hpp>
+#include <indium/view-formats.private.hpp>
 #include <indium/dynamic-vk.hpp>
 
 #include <stdexcept>
@@ -9,6 +10,8 @@
 #include <numeric>
 #include <algorithm>
 #include <functional>
+#include <optional>
+#include <vector>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -662,6 +665,33 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
 		_mutableFormat = true;
 	}
+	// A driver that lays an image out by the formats it can be viewed as (compression, tiling) has to assume any
+	// compatible format when it is not told which, so tell it. Core since Vulkan 1.2, which Indium requires.
+	std::vector<VkFormat> viewFormats;
+	VkImageFormatListCreateInfo formatList {};
+	if (_mutableFormat) {
+		viewFormats = viewFormatList(_descriptor.pixelFormat, [&](PixelFormat pixelFormat) -> std::optional<VkFormat> {
+			VkFormat format = VK_FORMAT_UNDEFINED;
+			try {
+				format = _device->textureVkFormat(pixelFormat);
+			} catch (const BadEnumValue&) {
+				return std::nullopt;
+			}
+			if (format == VK_FORMAT_UNDEFINED) {
+				return std::nullopt;
+			}
+			VkFormatProperties properties {};
+			DynamicVK::vkGetPhysicalDeviceFormatProperties(_device->physicalDevice(), format, &properties);
+			auto tilingFeatures = info.tiling == VK_IMAGE_TILING_OPTIMAL ? properties.optimalTilingFeatures : properties.linearTilingFeatures;
+			if (tilingFeatures == 0) {
+				return std::nullopt;
+			}
+			return format;
+		});
+		formatList.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+		formatList.viewFormatCount = viewFormats.size();
+		formatList.pViewFormats = viewFormats.data();
+	}
 	if (heapBacking) {
 		// a heap's memory may be given to several resources at once (placement heaps, makeAliasable())
 		info.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
@@ -816,6 +846,11 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		}
 	}
 
+	if (formatList.viewFormatCount != 0) {
+		formatList.pNext = info.pNext;
+		info.pNext = &formatList;
+	}
+
 	if (DynamicVK::vkCreateImage(_device->device(), &info, nullptr, &_image) != VK_SUCCESS) {
 		if (import) {
 			throw std::runtime_error("The DMA-BUF image could not be created");
@@ -907,13 +942,14 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		DynamicVK::vkBindImageMemory(_device->device(), _image, _memory, 0);
 		_hazardRange = HazardRange::memory(_memory, 0, reqs.size);
 	} else {
-		size_t targetIndex = _device->findMemoryType(reqs.memoryTypeBits, _storageMode);
+		auto cacheMode = static_cast<CPUCacheMode>(static_cast<size_t>(_descriptor.resourceOptions) & 0xf);
+		size_t targetIndex = _device->findMemoryType(reqs.memoryTypeBits, _storageMode, cacheMode);
 
 		// The memory of an optimally tiled image is never mapped: replaceRegion and getBytes go through a
 		// temporary buffer. Some drivers (NVIDIA) allow host-visible memory for linear images only, so a
 		// shared or managed image falls back to device-local memory instead of failing.
 		if (targetIndex == SIZE_MAX && info.tiling == VK_IMAGE_TILING_OPTIMAL && _storageMode != StorageMode::Private) {
-			targetIndex = _device->findMemoryType(reqs.memoryTypeBits, StorageMode::Private);
+			targetIndex = _device->findMemoryType(reqs.memoryTypeBits, StorageMode::Private, cacheMode);
 		}
 
 		if (targetIndex == SIZE_MAX) {

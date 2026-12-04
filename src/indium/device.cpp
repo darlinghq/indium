@@ -512,6 +512,15 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		_depthClamp = supported.features.depthClamp;
 		_occlusionQueryPrecise = supported.features.occlusionQueryPrecise;
 		_hostQueryReset = supported12.hostQueryReset;
+		_shaderCapabilityFeatures.storageBuffer8BitAccess = supported12.storageBuffer8BitAccess;
+		_shaderCapabilityFeatures.uniformAndStorageBuffer8BitAccess = supported12.uniformAndStorageBuffer8BitAccess;
+		_shaderCapabilityFeatures.storagePushConstant8 = supported12.storagePushConstant8;
+		_shaderCapabilityFeatures.shaderBufferInt64Atomics = supported12.shaderBufferInt64Atomics;
+		_shaderCapabilityFeatures.shaderSharedInt64Atomics = supported12.shaderSharedInt64Atomics;
+		_shaderCapabilityFeatures.shaderInt8 = supported12.shaderInt8;
+		_shaderCapabilityFeatures.shaderInt16 = supported.features.shaderInt16;
+		_shaderCapabilityFeatures.shaderInt64 = supported.features.shaderInt64;
+		_shaderCapabilityFeatures.shaderFloat64 = supported.features.shaderFloat64;
 
 		auto add = [&](bool supportedFeature, Feature feature) {
 			if (supportedFeature) {
@@ -1103,7 +1112,7 @@ std::array<uint8_t, 16> Indium::PrivateDevice::deviceUUID() const {
 };
 
 std::optional<uint32_t> Indium::PrivateDevice::memoryTypeIndex(uint32_t memoryTypeBits, StorageMode storageMode) const {
-	auto index = findMemoryType(memoryTypeBits, storageMode);
+	auto index = findMemoryType(memoryTypeBits, storageMode, CPUCacheMode::DefaultCache);
 	if (index == SIZE_MAX) {
 		return std::nullopt;
 	}
@@ -1309,8 +1318,8 @@ void Indium::PrivateDevice::syncShadowBuffers(bool toDevice) {
 	}
 };
 
-size_t Indium::PrivateDevice::findMemoryType(uint32_t memoryTypeBits, StorageMode storageMode) const {
-	return chooseMemoryType(memoryProperties(), memoryTypeBits, storageMode);
+size_t Indium::PrivateDevice::findMemoryType(uint32_t memoryTypeBits, StorageMode storageMode, CPUCacheMode cacheMode) const {
+	return chooseMemoryType(memoryProperties(), memoryTypeBits, storageMode, cacheMode);
 };
 
 VkRenderPass Indium::PrivateDevice::acquireRenderPass(const VkRenderPassCreateInfo& info, bool& deviceOwned) {

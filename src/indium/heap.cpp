@@ -111,9 +111,9 @@ Indium::PrivateHeap::PrivateHeap(std::shared_ptr<PrivateDevice> device, const He
 	// images than for buffers, in which case the buffers decide.
 	const auto& memory = _device->memoryProperties();
 	uint32_t bufferBits = bufferMemoryTypeBits(*_device);
-	size_t index = chooseMemoryType(memory, bufferBits & imageMemoryTypeBits(*_device), _storageMode);
+	size_t index = chooseMemoryType(memory, bufferBits & imageMemoryTypeBits(*_device), _storageMode, _cpuCacheMode);
 	if (index == SIZE_MAX) {
-		index = chooseMemoryType(memory, bufferBits, _storageMode);
+		index = chooseMemoryType(memory, bufferBits, _storageMode, _cpuCacheMode);
 	}
 	if (index == SIZE_MAX) {
 		throw std::runtime_error("No suitable memory region found for a heap with this storage mode");
