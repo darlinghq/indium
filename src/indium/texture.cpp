@@ -780,6 +780,16 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		}
 	}
 
+	// What the device reports a texture of this type, format, tiling and usage can be at most. A size beyond it is
+	// refused here, because vkCreateImage is not required to fail gracefully for it.
+	auto withinImageLimits = [&](const VkImageFormatProperties& limits) {
+		return limits.maxExtent.width >= info.extent.width
+			&& limits.maxExtent.height >= info.extent.height
+			&& limits.maxExtent.depth >= info.extent.depth
+			&& limits.maxMipLevels >= info.mipLevels
+			&& limits.maxArrayLayers >= info.arrayLayers;
+	};
+
 	if (explicitPitch) {
 		VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifierQuery {};
 		modifierQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT;
@@ -798,9 +808,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		VkImageFormatProperties2 properties {};
 		properties.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
 		auto status = DynamicVK::vkGetPhysicalDeviceImageFormatProperties2(_device->physicalDevice(), &query, &properties);
-		if (status != VK_SUCCESS
-			|| properties.imageFormatProperties.maxExtent.width < info.extent.width
-			|| properties.imageFormatProperties.maxExtent.height < info.extent.height) {
+		if (status != VK_SUCCESS || !withinImageLimits(properties.imageFormatProperties)) {
 			throw std::runtime_error("The device cannot make a linear image with this format and usage at the pitch of the buffer");
 		}
 	} else if (import) {
@@ -833,8 +841,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		auto status = DynamicVK::vkGetPhysicalDeviceImageFormatProperties2(_device->physicalDevice(), &query, &properties);
 		if (status != VK_SUCCESS
 			|| !(externalProperties.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)
-			|| properties.imageFormatProperties.maxExtent.width < info.extent.width
-			|| properties.imageFormatProperties.maxExtent.height < info.extent.height) {
+			|| !withinImageLimits(properties.imageFormatProperties)) {
 			throw std::runtime_error("The device cannot import a linear DMA-BUF image with this format and usage");
 		}
 	} else {
@@ -843,6 +850,9 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 			info.imageType, info.tiling, info.usage, info.flags, &properties);
 		if (status != VK_SUCCESS || !(properties.sampleCounts & info.samples)) {
 			throw std::runtime_error("Texture format, usage or sample count is unsupported by the device");
+		}
+		if (!withinImageLimits(properties)) {
+			throw std::runtime_error("Texture size, mip level count or array length is beyond what the device supports");
 		}
 	}
 
@@ -858,8 +868,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		if (direct) {
 			throw std::runtime_error("The device cannot make an image at the pitch of the buffer");
 		}
-		// TODO
-		abort();
+		throw std::runtime_error("The device could not create the image");
 	}
 
 	if (import) {
