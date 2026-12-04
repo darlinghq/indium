@@ -31,6 +31,7 @@ namespace Iridium {
 		Read,
 		Write,
 		ReadWrite,
+		Fetch,
 	};
 
 	struct BindingInfo {
