@@ -5,10 +5,13 @@
 // thread that watches for completion, which releases what it was to present: the present used to be lost, and the
 // application's layer showed no new frame.
 //
-// First deterministically: a hook holds the submission thread back until the completion thread has retired the
-// command buffer (its completed handler ran, which retire() does before it releases the drawables), so the window is
-// always open. Then probabilistically: many tiny command buffers, each presenting a drawable that counts its present()
-// calls; each count must reach one.
+// A completed handler may release what keeps the presented drawable alive (the Metal layer does), so a command buffer
+// is not retired, and its completed handlers do not run, before the drawables it presents have been presented.
+//
+// First deterministically: a hook holds the submission thread back for a while after the GPU has finished, so the
+// window in which the completion thread could retire the command buffer first is always open; no completed handler
+// may have run when present() is called. Then probabilistically: many tiny command buffers, each presenting a
+// drawable that counts its present() calls; each count must reach one.
 
 #include <indium/indium.hpp>
 #include <indium/command-buffer.private.hpp>
@@ -28,7 +31,15 @@ namespace {
 class CountingDrawable: public Drawable {
 public:
 	std::atomic<int> presents { 0 };
-	virtual void present() override { ++presents; }
+	/** Set by a completed handler of the command buffer that presents this drawable. */
+	std::atomic<bool> completedHandlerRan { false };
+	std::atomic<int> presentsAfterCompletedHandler { 0 };
+	virtual void present() override {
+		if (completedHandlerRan) {
+			++presentsAfterCompletedHandler;
+		}
+		++presents;
+	}
 };
 
 }
@@ -44,6 +55,7 @@ int main() {
 	Indium::init(nullptr, 0, false);
 	unsigned lost = 0;
 	unsigned lostDeterministic = 0;
+	unsigned presentedAfterHandler = 0;
 	constexpr unsigned count = 3000;
 	{
 		auto device = createSystemDefaultDevice();
@@ -64,17 +76,12 @@ int main() {
 		auto target = device->newTexture(descriptor);
 
 		// the deterministic part
-		std::atomic<bool> retiring { false };
-		PrivateCommandBuffer::beforeFinishSubmissionForTests = [&]() {
-			auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-			while (!retiring && std::chrono::steady_clock::now() < end) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(1));
-			}
-			// retire() releases the drawables right after the completed handlers return
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		PrivateCommandBuffer::beforeFinishSubmissionForTests = []() {
+			// long enough for the GPU to finish the tiny command buffer and for the completion thread to retire it,
+			// if it were allowed to
+			std::this_thread::sleep_for(std::chrono::milliseconds(300));
 		};
 		for (unsigned i = 0; i < 10; ++i) {
-			retiring = false;
 			auto drawable = std::make_shared<CountingDrawable>();
 			RenderPassDescriptor pass {};
 			pass.colorAttachments.emplace_back();
@@ -83,7 +90,9 @@ int main() {
 			pass.colorAttachments.back().storeAction = StoreAction::Store;
 			auto commands = queue->commandBuffer();
 			commands->renderCommandEncoder(pass)->endEncoding();
-			commands->addCompletedHandler([&](std::shared_ptr<CommandBuffer>) { retiring = true; });
+			commands->addCompletedHandler([drawable](std::shared_ptr<CommandBuffer>) {
+				drawable->completedHandlerRan = true;
+			});
 			commands->presentDrawable(drawable);
 			commands->commit();
 			commands->waitUntilCompleted();
@@ -94,9 +103,13 @@ int main() {
 			if (drawable->presents != 1) {
 				++lostDeterministic;
 			}
+			if (drawable->presentsAfterCompletedHandler != 0) {
+				++presentedAfterHandler;
+			}
 		}
 		PrivateCommandBuffer::beforeFinishSubmissionForTests = nullptr;
-		std::printf("INFO %u of 10 presents were not made exactly once with the completion thread retiring first\n", lostDeterministic);
+		std::printf("INFO %u of 10 presents were not made exactly once with the submission held back\n", lostDeterministic);
+		std::printf("INFO %u of 10 presents were made after a completed handler of the command buffer had run\n", presentedAfterHandler);
 
 		for (unsigned i = 0; i < count; ++i) {
 			auto drawable = std::make_shared<CountingDrawable>();
@@ -107,6 +120,7 @@ int main() {
 			pass.colorAttachments.back().storeAction = StoreAction::Store;
 			auto commands = queue->commandBuffer();
 			commands->renderCommandEncoder(pass)->endEncoding();
+			commands->addCompletedHandler([drawable](std::shared_ptr<CommandBuffer>) { drawable->completedHandlerRan = true; });
 			commands->presentDrawable(drawable);
 			commands->commit();
 			commands->waitUntilCompleted();
@@ -117,14 +131,18 @@ int main() {
 			if (drawable->presents != 1) {
 				++lost;
 			}
+			if (drawable->presentsAfterCompletedHandler != 0) {
+				++presentedAfterHandler;
+			}
 		}
 		std::printf("INFO %u of %u presents were not made exactly once\n", lost, count);
+		std::printf("INFO %u presents in all were made after a completed handler of the command buffer had run\n", presentedAfterHandler);
 
 		keepPolling = false;
 		device->wakeupEventLoop();
 		polling.join();
 	}
 	Indium::finit();
-	std::printf("%s every command buffer's drawable is presented once\n", lost == 0 && lostDeterministic == 0 ? "PASS" : "FAIL");
-	return lost == 0 && lostDeterministic == 0 ? 0 : 1;
+	std::printf("%s every command buffer's drawable is presented once\n", lost == 0 && lostDeterministic == 0 && presentedAfterHandler == 0 ? "PASS" : "FAIL");
+	return lost == 0 && lostDeterministic == 0 && presentedAfterHandler == 0 ? 0 : 1;
 }

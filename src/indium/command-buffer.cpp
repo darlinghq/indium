@@ -424,8 +424,7 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
 	auto readWriteTextures = std::move(submission.readWriteTextures);
 	auto presentationSemaphores = std::move(submission.presentationSemaphores);
 	// What this command buffer presents is taken here, while the mutex is held, and not when the submission is finished
-	// below: a command buffer the GPU completes quickly is retired (which releases _drawablesToPresent) by another
-	// thread before this one gets to finish, and its drawables would never be presented.
+	// below: retire() clears _drawablesToPresent, and the drawables have to survive until they have been presented.
 	auto drawablesToPresent = _drawablesToPresent;
 	_submission.reset();
 

@@ -247,15 +247,18 @@ void Indium::PrivateCommandQueue::drain() {
 			std::scoped_lock lock(_orderMutex);
 			_order.pop_front();
 		}
+		// The handler thread learns of the command buffer only after its drawables are queued for presentation: it
+		// retires a completed command buffer by calling its completed handlers, which release what the client keeps
+		// alive for the present, and a command buffer the GPU finishes quickly would otherwise be retired first.
+		for (const auto& call: afterSubmit) {
+			call();
+		}
 		{
 			std::scoped_lock lock(_handlerMutex);
 			_toSchedule.push_back(commandBuffer);
 			_inFlight.push_back(commandBuffer);
 			_unfinished.push_back(commandBuffer);
 			watchCompletion();
-		}
-		for (const auto& call: afterSubmit) {
-			call();
 		}
 		wakeHandlers();
 	}
