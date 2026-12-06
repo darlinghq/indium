@@ -126,6 +126,7 @@ namespace Indium {
 			_macro(vkCmdSetDepthTestEnable) \
 			_macro(vkCmdSetDepthWriteEnable) \
 			_macro(vkCmdSetFrontFace) \
+			_macro(vkCmdSetPrimitiveRestartEnable) \
 			_macro(vkCmdSetPrimitiveTopology) \
 			_macro(vkCmdSetRasterizerDiscardEnable) \
 			_macro(vkCmdSetScissorWithCount) \
