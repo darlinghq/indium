@@ -2085,12 +2085,30 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
 
 	lock.unlock();
 
+	// Wait on one semaphore, never on all of them with VK_SEMAPHORE_WAIT_ANY_BIT: drivers built on Mesa's common
+	// vk_sync code (lavapipe among them) implement wait-any over timeline semaphores as a loop of zero-timeout waits
+	// until the deadline, which kept this thread busy in the kernel for as long as work was in flight. The one
+	// semaphore is the oldest pending one when there is any (a queue completes its submissions in order, and every
+	// ready one is collected below), else the wakeup semaphore. A wait on a pending semaphore is bounded by
+	// pendingWaitLimit, so work on another queue, or a wakeup that comes during the wait, is still seen promptly; a
+	// wakeup that no poll has seen yet ends the poll at once, as it does when the poll waits on the wakeup semaphore.
+	const bool waitOnPending = semaphores.size() > 1;
+	constexpr uint64_t pendingWaitLimit = 4ull * 1000 * 1000;
+	if (waitOnPending) {
+		uint64_t wakeups = 0;
+		if (DynamicVK::vkGetSemaphoreCounterValue(_device, semaphores[0], &wakeups) == VK_SUCCESS && wakeups >= values[0]) {
+			timeoutNanoseconds = 0;
+		} else if (timeoutNanoseconds > pendingWaitLimit) {
+			timeoutNanoseconds = pendingWaitLimit;
+		}
+	}
+
 	VkSemaphoreWaitInfo info {};
 	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-	info.semaphoreCount = semaphores.size();
-	info.pSemaphores = semaphores.data();
-	info.pValues = values.data();
-	info.flags = VK_SEMAPHORE_WAIT_ANY_BIT;
+	info.semaphoreCount = 1;
+	info.pSemaphores = &semaphores[waitOnPending ? 1 : 0];
+	info.pValues = &values[waitOnPending ? 1 : 0];
+	info.flags = 0;
 
 	// Pairs with waitForSemaphore(), which counts its registration before it checks for blocked
 	// pollers: with both sides sequentially consistent, either this poller sees the registration
@@ -2109,10 +2127,11 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
 		_eventLoopBlockedPollers.fetch_sub(1, std::memory_order_seq_cst);
 	}
 
-	if (result == VK_TIMEOUT) {
-		// timed out with no semaphores ready
+	if (result == VK_TIMEOUT && !waitOnPending) {
+		// timed out with no work pending and no wakeup
 		return;
 	}
+	// otherwise check every pending semaphore: the one waited on may be done, and so may later ones (another queue)
 
 	uint64_t wakeups = 0;
 	if (DynamicVK::vkGetSemaphoreCounterValue(_device, semaphores[0], &wakeups) == VK_SUCCESS && wakeups > _wakeupsSeen) {
