@@ -692,6 +692,22 @@ static LLVMValueRef findAIMDValue(LLVMValueRef mdNode, std::string_view key) {
 	return nullptr;
 }
 
+// Whether an AIR argument descriptor carries the given flag (an MDString with no value, such as air.flat).
+static bool hasAIMDFlag(LLVMValueRef mdNode, std::string_view key) {
+	unsigned int count = DynamicLLVM::LLVMGetMDNodeNumOperands(mdNode);
+	std::vector<LLVMValueRef> operands(count);
+	DynamicLLVM::LLVMGetMDNodeOperands(mdNode, operands.data());
+
+	for (unsigned int i = 0; i < count; i++) {
+		unsigned int length = 0;
+		if (DynamicLLVM::LLVMGetMDString(operands[i], &length) && llvmMDStringToStringView(operands[i]) == key) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 // Splits a Metal type name into its scalar base name and component count.
 // Metal spells vectors by suffixing the scalar with a count ("float4", "uint2")
 // and marks the padded vector layouts with a "packed_" prefix, which does not
@@ -4260,6 +4276,27 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(parameterOperand, paramLocation) } });
 			recordVarying(parameterOperand, airInterfaceLocation(parameterOperand, paramLocation));
 			++paramLocation;
+
+			// The interpolation is spelled out per input (air.flat, air.no_perspective, air.centroid; the default is
+			// air.perspective and air.center). An integer input is never interpolated, and Vulkan requires it to be
+			// decorated Flat. air.sample is left at the pixel centre: it needs the sampleRateShading feature.
+			{
+				auto typeInfo = builder.reverseLookupType(type);
+				if (typeInfo && typeInfo->backingType == SPIRV::Type::BackingType::Vector) {
+					typeInfo = builder.reverseLookupType(typeInfo->targetType);
+				}
+				bool isFloat = typeInfo && typeInfo->backingType == SPIRV::Type::BackingType::FloatingPoint;
+				if ((typeInfo && !isFloat) || hasAIMDFlag(parameterOperand, "air.flat")) {
+					builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Flat, {} });
+				} else {
+					if (hasAIMDFlag(parameterOperand, "air.no_perspective")) {
+						builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::NoPerspective, {} });
+					}
+					if (hasAIMDFlag(parameterOperand, "air.centroid")) {
+						builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Centroid, {} });
+					}
+				}
+			}
 
 			builder.referenceGlobalVariable(var);
 
