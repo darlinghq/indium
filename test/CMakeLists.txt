@@ -2,6 +2,8 @@ project(indium-test)
 
 add_subdirectory(triangle)
 add_subdirectory(swapchain-surface)
+add_subdirectory(surface-lifetime)
+add_test(NAME surface-lifetime COMMAND indium-test-surface-lifetime)
 add_subdirectory(sampler)
 add_subdirectory(cube)
 add_subdirectory(lighting)
