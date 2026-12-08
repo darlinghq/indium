@@ -18,10 +18,30 @@
 namespace IndiumKit {
 	class PrivateLayer;
 
+	// Owns a VkSurfaceKHR once armed and keeps it alive until the layer and every SwapchainState
+	// created on it have been destroyed (VUID-vkDestroySurfaceKHR-surface-01266).
+	struct SurfaceState {
+		VkSurfaceKHR surface = VK_NULL_HANDLE;
+		std::function<void()> onDestroy;
+		bool owned = false;
+
+		SurfaceState(VkSurfaceKHR s, std::function<void()> cb):
+			surface(s),
+			onDestroy(std::move(cb))
+		{};
+
+		void arm() {
+			owned = true;
+		};
+
+		~SurfaceState();
+	};
+
 	// One generation of a layer's swapchain. Drawables keep the generation they were acquired from alive,
 	// so a swapchain replaced by a resize is destroyed only once its last drawable is gone.
 	struct SwapchainState {
 		std::shared_ptr<Indium::PrivateDevice> device;
+		std::shared_ptr<SurfaceState> surface;
 		VkSwapchainKHR swapchain = VK_NULL_HANDLE;
 		std::vector<VkImage> images;
 		std::vector<VkImageView> imageViews;
@@ -92,7 +112,7 @@ namespace IndiumKit {
 	private:
 		std::shared_ptr<Indium::Device> _device;
 		Indium::PixelFormat _pixelFormat = Indium::PixelFormat::BGRA8Unorm;
-		VkSurfaceKHR _surface = VK_NULL_HANDLE;
+		std::shared_ptr<SurfaceState> _surface;
 		size_t _width;
 		size_t _height;
 		uint32_t _imageCount = 3;
@@ -174,7 +194,7 @@ namespace IndiumKit {
 		std::shared_ptr<SwapchainState> createSwapchain(VkSwapchainKHR oldSwapchain);
 
 	public:
-		PrivateLayer(VkSurfaceKHR surface, std::shared_ptr<Indium::Device> device, size_t framebufferWidth, size_t framebufferHeight);
+		PrivateLayer(VkSurfaceKHR surface, std::shared_ptr<Indium::Device> device, size_t framebufferWidth, size_t framebufferHeight, std::function<void()> onSurfaceDestroyed = nullptr);
 		~PrivateLayer();
 
 		virtual std::shared_ptr<Drawable> nextDrawable() override;

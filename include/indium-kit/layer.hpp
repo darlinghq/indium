@@ -133,6 +133,12 @@ namespace IndiumKit {
 		 */
 		static std::shared_ptr<Layer> make(VkSurfaceKHR surface, std::shared_ptr<Indium::Device> device, size_t framebufferWidth, size_t framebufferHeight);
 
+		/**
+		 * Same as above, and runs `onSurfaceDestroyed` after `surface` is destroyed
+		 * (after every swapchain on it is gone). Not called when make() returns null.
+		 */
+		static std::shared_ptr<Layer> make(VkSurfaceKHR surface, std::shared_ptr<Indium::Device> device, size_t framebufferWidth, size_t framebufferHeight, std::function<void()> onSurfaceDestroyed);
+
 		virtual Indium::PixelFormat pixelFormat() = 0;
 		/** Returns false, changing nothing, when the surface cannot present this format. */
 		virtual bool setPixelFormat(Indium::PixelFormat pixelFormat) = 0;
