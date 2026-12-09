@@ -365,6 +365,7 @@ namespace {
 	constexpr uint32_t spirvOpVariable = 59;
 	constexpr uint32_t spirvOpDecorate = 71;
 	constexpr uint32_t spirvDecorationLocation = 30;
+	constexpr uint32_t spirvDecorationIndex = 32;
 	constexpr uint32_t spirvStorageClassInput = 1;
 	constexpr size_t spirvHeaderWords = 5;
 
@@ -611,13 +612,9 @@ namespace {
 		std::memcpy(&bits, &value, sizeof(bits));
 		return bits;
 	}
+}
 
-	/**
-	 * Makes the fragment function `entry` clamp the color outputs of `clamps` before it returns: a new entry point calls the
-	 * function, then loads each of those outputs (four 32-bit floats), clamps it with FClamp and stores it back. Nothing is
-	 * done to an output that is not a vec4 of 32-bit floats. Returns false when the module cannot be parsed.
-	 */
-	bool clampFragmentOutputs(std::vector<uint32_t>& words, const std::string& entry, const std::vector<Indium::OutputClamp>& clamps) {
+bool Indium::clampFragmentOutputs(std::vector<uint32_t>& words, const std::string& entry, const std::vector<Indium::OutputClamp>& clamps) {
 		constexpr uint32_t opExtInstImport = 11, opMemoryModel = 14, opExecutionMode = 16, opTypeVoid = 19, opTypeFloat = 22, opTypeVector = 23,
 			opTypeFunction = 33, opTypePointer = 32, opConstant = 43, opConstantComposite = 44, opFunction = 54, opFunctionEnd = 56, opFunctionCall = 57,
 			opLoad = 61, opStore = 62, opExtInst = 12, opVectorShuffle = 79, opLabel = 248, opReturn = 253, opExecutionModeId = 331;
@@ -625,7 +622,7 @@ namespace {
 
 		uint32_t entryFunction = 0;
 		std::set<uint32_t> interfaceIDs;
-		std::map<uint32_t, uint32_t> locationOf, pointerTarget, variablePointer;
+		std::map<uint32_t, uint32_t> locationOf, indexOf, pointerTarget, variablePointer;
 		std::map<uint32_t, std::pair<uint32_t, uint32_t>> vectors;
 		std::set<uint32_t> float32;
 		uint32_t glsl = 0, voidType = 0, voidFunction = 0;
@@ -662,7 +659,13 @@ namespace {
 				case opTypePointer: if (count == 4 && words[at + 2] == storageClassOutput) { pointerTarget[words[at + 1]] = words[at + 3]; } break;
 				case opTypeFunction: if (count == 3 && voidType != 0 && words[at + 2] == voidType) { voidFunction = words[at + 1]; } break;
 				case spirvOpVariable: if (count >= 4 && words[at + 3] == storageClassOutput) { variablePointer[words[at + 2]] = words[at + 1]; } break;
-				case spirvOpDecorate: if (count == 4 && words[at + 2] == spirvDecorationLocation) { locationOf[words[at + 1]] = words[at + 3]; } break;
+				case spirvOpDecorate:
+					if (count == 4 && words[at + 2] == spirvDecorationLocation) {
+						locationOf[words[at + 1]] = words[at + 3];
+					} else if (count == 4 && words[at + 2] == spirvDecorationIndex) {
+						indexOf[words[at + 1]] = words[at + 3];
+					}
+					break;
 				case opFunction: if (firstFunctionAt == 0) { firstFunctionAt = at; } break;
 				default: break;
 			}
@@ -677,7 +680,11 @@ namespace {
 		for (const auto& [variable, pointer]: variablePointer) {
 			auto location = locationOf.find(variable);
 			auto target = pointerTarget.find(pointer);
-			if (location == locationOf.end() || target == pointerTarget.end() || interfaceIDs.count(variable) == 0) {
+			auto index = indexOf.find(variable);
+			// Only the primary color output (Index 0, or undecorated which defaults to 0) writes or blends
+			// into the attachment; a dual-source secondary output (Index != 0) is a blend factor.
+			if (location == locationOf.end() || target == pointerTarget.end() || interfaceIDs.count(variable) == 0
+				|| (index != indexOf.end() && index->second != 0)) {
 				continue;
 			}
 			auto vector = vectors.find(target->second);
@@ -778,7 +785,6 @@ namespace {
 		result.insert(result.end(), function.begin(), function.end());
 		words = std::move(result);
 		return true;
-	}
 }
 
 VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs, const std::vector<OutputClamp>& clamps) {

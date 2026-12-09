@@ -16,6 +16,23 @@ namespace Indium {
 	class PrivateFunction;
 	struct FunctionInfo;
 
+	/**
+	 * Maps a blend factor from a Metal A8Unorm attachment's alpha blend equation to the equivalent factor
+	 * for the color equation on the red channel of the R8 fallback image.
+	 */
+	inline VkBlendFactor a8UnormAlphaFactorAsRed(VkBlendFactor factor) {
+		switch (factor) {
+			case VK_BLEND_FACTOR_DST_ALPHA: return VK_BLEND_FACTOR_DST_COLOR;
+			case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+			case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return VK_BLEND_FACTOR_ONE;
+			case VK_BLEND_FACTOR_CONSTANT_COLOR: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+			case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+			case VK_BLEND_FACTOR_SRC1_COLOR: return VK_BLEND_FACTOR_SRC1_ALPHA;
+			case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+			default: return factor;
+		}
+	}
+
 	class PrivateRenderPipelineState: public RenderPipelineState {
 		private:
 			std::vector<RenderPipelineColorAttachmentDescriptor> _colorAttachments;

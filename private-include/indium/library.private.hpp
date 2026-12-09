@@ -236,6 +236,13 @@ namespace Indium {
 	std::string unsupportedSignedZeroInfNanPreserve(const uint32_t* words, size_t wordCount, uint32_t supported);
 
 	/**
+	 * Rewrites the fragment entry point `entry` in `words` to wrap it and apply `clamps` to the primary
+	 * color outputs (`Index` 0, or undecorated `Index`) before returning. Secondary dual-source blend outputs
+	 * (`Index != 0`) are not attachment writes and are left untouched. Returns false if the module cannot be parsed.
+	 */
+	bool clampFragmentOutputs(std::vector<uint32_t>& words, const std::string& entry, const std::vector<OutputClamp>& clamps);
+
+	/**
 	 * Whether `texture` can be what the function reads or writes at the texture binding `binding`. Metal lets several
 	 * arguments of a function take one texture index when function constants leave at most one of them in it (such as a
 	 * texture2d and a texture3d at texture(0), only one of which a specialization has); the module has a binding for each.
