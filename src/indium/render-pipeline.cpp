@@ -282,22 +282,11 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 			// An A8Unorm texture is the red channel of an R8 image: what Metal blends and masks as alpha is the red of the
 			// image, so the alpha equation is the color equation of the attachment and the alpha bit of the write mask is the
 			// red bit (the fragment's alpha is moved into the red of the output, see OutputClamp::alphaToRed).
-			// A factor of the alpha equation, as the colour equation of the red channel evaluates it: the destination's alpha
-			// is its red, SRC_ALPHA_SATURATE is 1 for the alpha component (it is min(As, 1 - Ad) for the colour ones), and the
-			// blend constants' alpha is what a factor that names the constant means for the alpha component. The factors on
-			// the source are right as they are: the output's alpha stays in its alpha and is also in its red.
-			auto alphaFactorAsRed = [](VkBlendFactor factor) {
-				switch (factor) {
-					case VK_BLEND_FACTOR_DST_ALPHA: return VK_BLEND_FACTOR_DST_COLOR;
-					case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
-					case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return VK_BLEND_FACTOR_ONE;
-					case VK_BLEND_FACTOR_CONSTANT_COLOR: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
-					case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
-					default: return factor;
-				}
-			};
-			tmp.srcColorBlendFactor = alphaFactorAsRed(tmp.srcAlphaBlendFactor);
-			tmp.dstColorBlendFactor = alphaFactorAsRed(tmp.dstAlphaBlendFactor);
+			// The primary source's alpha stays in its alpha and is also in its red, while a dual-source
+			// secondary blend output (Index 1) is not shuffled and keeps its alpha in alpha, so Source1Color
+			// factors map to Source1Alpha as well.
+			tmp.srcColorBlendFactor = a8UnormAlphaFactorAsRed(tmp.srcAlphaBlendFactor);
+			tmp.dstColorBlendFactor = a8UnormAlphaFactorAsRed(tmp.dstAlphaBlendFactor);
 			tmp.colorBlendOp = tmp.alphaBlendOp;
 			tmp.colorWriteMask = (colorInfo.writeMask & ColorWriteMask::Alpha) != ColorWriteMask::None ? VK_COLOR_COMPONENT_R_BIT : 0;
 		}
