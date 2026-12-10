@@ -864,6 +864,10 @@ void Indium::PrivateRenderCommandEncoder::bindPipeline(VkCommandBuffer commandBu
 	DynamicVK::vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 
 	DynamicVK::vkCmdSetPrimitiveTopology(commandBuffer, primitiveTypeToVkPrimitiveTopology(primitiveType));
+	// Metal always restarts line and triangle strips at the all-ones index of an indexed draw; Vulkan only
+	// when it is enabled. Lists never restart in Metal, and list restart is an optional Vulkan feature.
+	bool strip = primitiveType == PrimitiveType::LineStrip || primitiveType == PrimitiveType::TriangleStrip;
+	DynamicVK::vkCmdSetPrimitiveRestartEnable(commandBuffer, strip ? VK_TRUE : VK_FALSE);
 };
 
 void Indium::PrivateRenderCommandEncoder::drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount, size_t baseInstance) {
