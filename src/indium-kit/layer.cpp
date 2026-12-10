@@ -377,9 +377,24 @@ void IndiumKit::PrivateDrawable::replaceRegion(Indium::Region region, size_t mip
 // layer
 //
 
+IndiumKit::SurfaceState::~SurfaceState() {
+	if (!owned) {
+		return;
+	}
+	destroySurface(surface);
+	if (onDestroy) {
+		auto callback = std::move(onDestroy);
+		callback();
+	}
+};
+
 std::shared_ptr<IndiumKit::Layer> IndiumKit::Layer::make(VkSurfaceKHR surface, std::shared_ptr<Indium::Device> device, size_t framebufferWidth, size_t framebufferHeight) {
+	return make(surface, std::move(device), framebufferWidth, framebufferHeight, nullptr);
+};
+
+std::shared_ptr<IndiumKit::Layer> IndiumKit::Layer::make(VkSurfaceKHR surface, std::shared_ptr<Indium::Device> device, size_t framebufferWidth, size_t framebufferHeight, std::function<void()> onSurfaceDestroyed) {
 	try {
-		return std::make_shared<PrivateLayer>(surface, device, framebufferWidth, framebufferHeight);
+		return std::make_shared<PrivateLayer>(surface, std::move(device), framebufferWidth, framebufferHeight, std::move(onSurfaceDestroyed));
 	} catch (const std::runtime_error&) {
 		return nullptr;
 	}
@@ -414,25 +429,31 @@ void IndiumKit::PrivateLayer::applyHdrMetadata(const std::shared_ptr<SwapchainSt
 	DynamicVK::vkSetHdrMetadataEXT(privateDevice->device(), 1, &state->swapchain, &metadata);
 };
 
-IndiumKit::PrivateLayer::PrivateLayer(VkSurfaceKHR surface, std::shared_ptr<Indium::Device> device, size_t framebufferWidth, size_t framebufferHeight):
+IndiumKit::PrivateLayer::PrivateLayer(VkSurfaceKHR surface, std::shared_ptr<Indium::Device> device, size_t framebufferWidth, size_t framebufferHeight, std::function<void()> onSurfaceDestroyed):
 	_device(device),
+	_surface(std::make_shared<SurfaceState>(surface, std::move(onSurfaceDestroyed))),
 	_width(framebufferWidth),
 	_height(framebufferHeight)
 {
-	if (!canPresent(device, surface)) {
-		throw std::runtime_error("Device cannot present to the surface");
-	}
-
 	// the surface is ours only once the layer exists, so that a failure leaves it to the caller
-	_surface = surface;
-	_state = createSwapchain(VK_NULL_HANDLE);
-	if (!_state) {
-		_surface = VK_NULL_HANDLE;
-		throw std::runtime_error("Cannot create a swapchain for the surface");
-	}
+	try {
+		if (!canPresent(device, surface)) {
+			throw std::runtime_error("Device cannot present to the surface");
+		}
 
-	if (waitsForPresents()) {
-		_waiter = std::thread(&PrivateLayer::runWaiter, _waiterState, std::dynamic_pointer_cast<Indium::PrivateDevice>(_device));
+		_state = createSwapchain(VK_NULL_HANDLE);
+		if (!_state) {
+			throw std::runtime_error("Cannot create a swapchain for the surface");
+		}
+
+		if (waitsForPresents()) {
+			_waiter = std::thread(&PrivateLayer::runWaiter, _waiterState, std::dynamic_pointer_cast<Indium::PrivateDevice>(_device));
+		}
+
+		_surface->arm();
+	} catch (...) {
+		_state.reset();
+		throw;
 	}
 };
 
@@ -471,6 +492,8 @@ void IndiumKit::PrivateLayer::runWaiter(std::shared_ptr<Waiter> waiter, std::sha
 			}
 		}
 
+		// Drop the waiter's swapchain reference before invoking the callback, which may release the last Layer reference.
+		pending.state.reset();
 		pending.callback(true);
 	}
 };
@@ -504,8 +527,7 @@ IndiumKit::PrivateLayer::~PrivateLayer() {
 
 	// the swapchains must go before the surface they present to
 	_state.reset();
-
-	DynamicVK::vkDestroySurfaceKHR(Indium::globalInstance, _surface, nullptr);
+	_surface.reset();
 };
 
 // An extended-range layer renders to textures of its own (see SwapchainState::ExtendedRangePresentation), so
@@ -558,9 +580,9 @@ static VkColorSpaceKHR vulkanColorSpace(IndiumKit::ColorSpace colorSpace) {
 std::vector<VkSurfaceFormatKHR> IndiumKit::PrivateLayer::surfaceFormats() {
 	auto privateDevice = std::dynamic_pointer_cast<Indium::PrivateDevice>(_device);
 	uint32_t count = 0;
-	DynamicVK::vkGetPhysicalDeviceSurfaceFormatsKHR(privateDevice->physicalDevice(), _surface, &count, nullptr);
+	DynamicVK::vkGetPhysicalDeviceSurfaceFormatsKHR(privateDevice->physicalDevice(), _surface->surface, &count, nullptr);
 	std::vector<VkSurfaceFormatKHR> formats(count);
-	DynamicVK::vkGetPhysicalDeviceSurfaceFormatsKHR(privateDevice->physicalDevice(), _surface, &count, formats.data());
+	DynamicVK::vkGetPhysicalDeviceSurfaceFormatsKHR(privateDevice->physicalDevice(), _surface->surface, &count, formats.data());
 	formats.resize(count);
 	return formats;
 };
@@ -780,22 +802,22 @@ std::shared_ptr<IndiumKit::SwapchainState> IndiumKit::PrivateLayer::createSwapch
 	auto physicalDevice = privateDevice->physicalDevice();
 
 	VkSurfaceCapabilitiesKHR caps {};
-	if (DynamicVK::vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, _surface, &caps) != VK_SUCCESS) {
+	if (DynamicVK::vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, _surface->surface, &caps) != VK_SUCCESS) {
 		return nullptr;
 	}
 
 	uint32_t count = 0;
 	std::vector<VkSurfaceFormatKHR> formats;
-	DynamicVK::vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, _surface, &count, nullptr);
+	DynamicVK::vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, _surface->surface, &count, nullptr);
 	formats.resize(count);
-	DynamicVK::vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, _surface, &count, formats.data());
+	DynamicVK::vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, _surface->surface, &count, formats.data());
 	formats.resize(count);
 
 	std::vector<VkPresentModeKHR> presentModes;
 	count = 0;
-	DynamicVK::vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, _surface, &count, nullptr);
+	DynamicVK::vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, _surface->surface, &count, nullptr);
 	presentModes.resize(count);
-	DynamicVK::vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, _surface, &count, presentModes.data());
+	DynamicVK::vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, _surface->surface, &count, presentModes.data());
 	presentModes.resize(count);
 
 	auto hasMode = [&](VkPresentModeKHR mode) {
@@ -867,7 +889,7 @@ std::shared_ptr<IndiumKit::SwapchainState> IndiumKit::PrivateLayer::createSwapch
 
 	VkSwapchainCreateInfoKHR swapchainInfo {};
 	swapchainInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
-	swapchainInfo.surface = _surface;
+	swapchainInfo.surface = _surface->surface;
 	swapchainInfo.minImageCount = imageCount;
 	swapchainInfo.imageFormat = format;
 	swapchainInfo.imageColorSpace = colorSpace;
@@ -883,6 +905,7 @@ std::shared_ptr<IndiumKit::SwapchainState> IndiumKit::PrivateLayer::createSwapch
 
 	auto state = std::make_shared<SwapchainState>();
 	state->device = privateDevice;
+	state->surface = _surface;
 	state->pixelFormat = _pixelFormat;
 	state->colorSpace = colorSpace;
 	state->framebufferOnly = _framebufferOnly;
