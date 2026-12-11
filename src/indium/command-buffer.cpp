@@ -13,6 +13,14 @@
 #include <algorithm>
 #include <condition_variable>
 
+// a view and the texture it was made from are one image
+static std::shared_ptr<Indium::Texture> rootTexture(std::shared_ptr<Indium::Texture> texture) {
+	while (auto parent = texture->parentTexture()) {
+		texture = parent;
+	}
+	return texture;
+}
+
 static void invokeHandlers(const std::vector<Indium::CommandBuffer::Handler>& handlers,
                            const std::shared_ptr<Indium::CommandBuffer>& buffer) noexcept {
 	for (const auto& handler: handlers) {
@@ -103,12 +111,7 @@ void Indium::PrivateCommandBuffer::endEncoderSegment(const std::vector<std::shar
 			if (!privateTexture || !privateTexture->isBufferShadow()) {
 				continue;
 			}
-			// a view and its texture are one image
-			std::shared_ptr<Texture> root = privateTexture;
-			while (auto parent = root->parentTexture()) {
-				root = parent;
-			}
-			auto privateRoot = std::dynamic_pointer_cast<PrivateTexture>(root);
+			auto privateRoot = std::dynamic_pointer_cast<PrivateTexture>(rootTexture(privateTexture));
 			if (std::find(out.begin(), out.end(), privateRoot) == out.end()) {
 				out.push_back(privateRoot);
 			}
@@ -265,36 +268,30 @@ void Indium::PrivateCommandBuffer::commit() {
 
 		_committed = true;
 
+		// A view's precommit is its root's, and a texture's precommit records commands every time it is called, so each
+		// root is precommitted once, at its first use.
+		std::vector<std::shared_ptr<PrivateTexture>> precommitted;
+		const auto precommit = [&](const std::vector<std::shared_ptr<Texture>>& textures) {
+			for (const auto& texture: textures) {
+				if (auto privateRoot = std::dynamic_pointer_cast<PrivateTexture>(rootTexture(texture))) {
+					if (std::find(precommitted.begin(), precommitted.end(), privateRoot) == precommitted.end()) {
+						precommitted.push_back(privateRoot);
+						privateRoot->precommit(shared_from_this());
+					}
+				}
+			}
+		};
+
 		for (const auto& encoder: _commandEncoders) {
 			if (auto renderEncoder = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(encoder)) {
-				for (const auto& texture: renderEncoder->readOnlyTextures()) {
-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
-						privateTexture->precommit(shared_from_this());
-					}
-				}
-				for (const auto& texture: renderEncoder->readWriteTextures()) {
-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
-						privateTexture->precommit(shared_from_this());
-					}
-				}
+				precommit(renderEncoder->readOnlyTextures());
+				precommit(renderEncoder->readWriteTextures());
 			} else if (auto blitEncoder = std::dynamic_pointer_cast<PrivateBlitCommandEncoder>(encoder)) {
-				for (const auto& texture: blitEncoder->readOnlyTextures()) {
-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
-						privateTexture->precommit(shared_from_this());
-					}
-				}
-				for (const auto& texture: blitEncoder->readWriteTextures()) {
-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
-						privateTexture->precommit(shared_from_this());
-					}
-				}
+				precommit(blitEncoder->readOnlyTextures());
+				precommit(blitEncoder->readWriteTextures());
 			} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
 				// a drawable that a kernel wrote has the same work to do as one that was rendered to
-				for (const auto& texture: computeEncoder->usedTextures()) {
-					if (auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture)) {
-						privateTexture->precommit(shared_from_this());
-					}
-				}
+				precommit(computeEncoder->usedTextures());
 			}
 
 			// TODO: same for other encoders
@@ -490,12 +487,6 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 	// A view shares its synchronization state with the texture it was made from, so acquiring a
 	// texture and a view of it separately would make this submission wait for its own signal.
 	// Synchronize each underlying texture once, and only as written if any use of it writes.
-	const auto rootTexture = [](std::shared_ptr<Texture> texture) {
-		while (auto parent = texture->parentTexture()) {
-			texture = parent;
-		}
-		return texture;
-	};
 	const auto toRoots = [&](std::vector<std::shared_ptr<Texture>>& textures) {
 		std::vector<std::shared_ptr<Texture>> roots;
 		for (const auto& texture: textures) {
