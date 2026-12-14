@@ -5089,13 +5089,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		blocks = std::move(ordered);
 	}
 
+	std::vector<std::pair<LLVMValueRef, SPIRV::ResultID>> pointerPhiOperands;
+
 	// A PHI's value can be used across a back edge, before the PHI itself is emitted, so give every PHI
 	// its result ID up front.
 	for (auto bb: blocks) {
 		for (LLVMValueRef inst = DynamicLLVM::LLVMGetFirstInstruction(bb); inst != nullptr; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
 			if (DynamicLLVM::LLVMGetInstructionOpcode(inst) == LLVMPHI) {
 				auto id = builder.associateResultID(reinterpret_cast<uintptr_t>(inst));
-				builder.setResultType(id, llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(inst)));
+				auto type = DynamicLLVM::LLVMTypeOf(inst);
+				// Physical pointers have a common representation independent of the access type.
+				// Verify the incoming storage classes after translating forward definitions.
+				bool pointer = DynamicLLVM::LLVMGetTypeKind(type) == LLVMPointerTypeKind;
+				builder.setResultType(id, llvmTypeToSPIRVType(builder, type, pointer));
 			}
 		}
 	}
@@ -5939,7 +5945,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 				case LLVMPHI: {
 					auto lltype = DynamicLLVM::LLVMTypeOf(inst);
-					auto type = llvmTypeToSPIRVType(builder, lltype);
+					auto result = builder.lookupResultID(reinterpret_cast<uintptr_t>(inst));
+					auto type = builder.lookupResultType(result);
+					bool pointer = DynamicLLVM::LLVMGetTypeKind(lltype) == LLVMPointerTypeKind;
 
 					std::vector<std::pair<SPIRV::ResultID, SPIRV::ResultID>> variablesAndBlocks;
 					std::vector<uintptr_t> forwardValues;
@@ -5947,6 +5955,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					auto opCount = DynamicLLVM::LLVMCountIncoming(inst);
 					for (size_t i = 0; i < opCount; ++i) {
 						auto variable = DynamicLLVM::LLVMGetIncomingValue(inst, i);
+						auto valueKind = DynamicLLVM::LLVMGetValueKind(variable);
+						bool undefinedPointer = pointer && (valueKind == LLVMUndefValueValueKind || valueKind == LLVMPoisonValueValueKind);
+						if (pointer && !undefinedPointer) {
+							pointerPhiOperands.emplace_back(variable, type);
+						}
 						auto incomingBlock = DynamicLLVM::LLVMGetIncomingBlock(inst, i);
 						auto label = llvmValueToResultID(builder, DynamicLLVM::LLVMBasicBlockAsValue(incomingBlock));
 
@@ -5962,12 +5975,18 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 						// a value coming in over a back edge may not have been translated yet
 						bool forward = builder.lookupResultID(reinterpret_cast<uintptr_t>(variable)) == SPIRV::ResultIDInvalid &&
-							DynamicLLVM::LLVMGetValueKind(variable) == LLVMInstructionValueKind;
-						variablesAndBlocks.push_back(std::make_pair(forward ? SPIRV::ResultIDInvalid : llvmValueToResultID(builder, variable), label));
+							valueKind == LLVMInstructionValueKind;
+						auto value = SPIRV::ResultIDInvalid;
+						if (undefinedPointer) {
+							value = builder.declareUndefinedValue(type);
+						} else if (!forward) {
+							value = llvmValueToResultID(builder, variable);
+						}
+						variablesAndBlocks.emplace_back(value, label);
 						forwardValues.push_back(forward ? reinterpret_cast<uintptr_t>(variable) : 0);
 					}
 
-					auto resID = builder.encodePhi(type, variablesAndBlocks, builder.lookupResultID(reinterpret_cast<uintptr_t>(inst)), forwardValues);
+					auto resID = builder.encodePhi(type, variablesAndBlocks, result, forwardValues);
 
 					builder.associateExistingResultID(resID, reinterpret_cast<uintptr_t>(inst));
 					builder.setResultType(resID, type);
@@ -6058,6 +6077,13 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	for (auto label: unreachableMerges) {
 		builder.insertLabel(label);
 		builder.encodeUnreachable();
+	}
+
+	for (const auto& [operand, type]: pointerPhiOperands) {
+		auto id = builder.lookupResultID(reinterpret_cast<uintptr_t>(operand));
+		if (builder.lookupResultType(id) != type) {
+			throw ImpossibleResultID("pointer PHI operand is not a physical buffer address");
+		}
 	}
 
 	builder.endFunction();
