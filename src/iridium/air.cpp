@@ -4074,6 +4074,10 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			if (typeName == "bool") {
 				info.type = FunctionConstantInfo::Type::Bool;
 				value = builder.declareConstantScalar<bool>(false, info.specializationID);
+			} else if (typeName == "short" || typeName == "ushort") {
+				info.type = typeName == "short" ? FunctionConstantInfo::Type::Short : FunctionConstantInfo::Type::UShort;
+				// LLVM represents both 16-bit integers with the same storage type.
+				value = builder.declareConstantScalar<int16_t>(0, info.specializationID);
 			} else if (typeName == "int" || typeName == "uint") {
 				// the 32 bits are the same whichever way they are read, and LLVM has no unsigned integers
 				info.type = typeName == "int" ? FunctionConstantInfo::Type::Int : FunctionConstantInfo::Type::UInt;
