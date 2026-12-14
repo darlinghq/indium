@@ -3202,6 +3202,23 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	bool storage = imageType.imageIsSampledIndication == 2;
 	auto int32Type = builder.declareType(Type(Type::IntegerTag {}, 32, true));
 
+	// Vulkan takes 32-bit texel indices. AIR can use narrower unsigned positions, faces, layers and levels.
+	auto texelIndex = [&](ResultID value, ResultID componentType, unsigned vectorSize = 0) {
+		auto component = builder.reverseLookupType(componentType);
+		if (!component || component->backingType != Type::BackingType::Integer || component->scalarWidth > 32) {
+			throw ImpossibleResultID("texel index must be an integer of at most 32 bits");
+		}
+		if (componentType == int32Type) {
+			return value;
+		}
+		auto targetType = vectorSize ? builder.declareType(Type(Type::VectorTag {}, vectorSize, int32Type)) : int32Type;
+		return encodeUnsignedResultOp(builder, Opcode::UConvert, targetType, { value });
+	};
+	auto scalarIndex = [&](unsigned index) {
+		auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(argument(index)));
+		return texelIndex(operand(index), type);
+	};
+
 	if (query) {
 		builder.requireCapability(Capability::ImageQuery);
 		bool cube = imageType.imageDimensionality == Dim::eCube;
@@ -3231,7 +3248,7 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		// a storage image, a multisample image or a texel buffer has no levels to choose from
 		auto sizes = (storage || multisampled || texelBuffer)
 			? builder.encodeOp(Opcode::ImageQuerySize, sizeType, { image })
-			: builder.encodeOp(Opcode::ImageQuerySizeLod, sizeType, { image, arraySize ? builder.declareConstantScalar<int32_t>(0) : operand(1) });
+			: builder.encodeOp(Opcode::ImageQuerySizeLod, sizeType, { image, arraySize ? builder.declareConstantScalar<int32_t>(0) : scalarIndex(1) });
 		resID = scalarSize ? sizes : builder.encodeCompositeExtract(resultType, sizes, { component });
 		if (arraySize && imageType.imageDimensionality == Dim::e2D && name.find("_cube_array") != std::string_view::npos) {
 			// a fetched cube array is viewed as a 2D array of its 6*N faces
@@ -3291,28 +3308,22 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	auto coordinatesLLVMType = DynamicLLVM::LLVMTypeOf(argument(coordinatesIndex));
 	bool vectorCoordinates = DynamicLLVM::LLVMGetTypeKind(coordinatesLLVMType) == LLVMVectorTypeKind;
 	auto coordinateComponentType = llvmTypeToSPIRVType(builder, vectorCoordinates ? DynamicLLVM::LLVMGetElementType(coordinatesLLVMType) : coordinatesLLVMType);
+	if (read || write) {
+		coordinates = texelIndex(coordinates, coordinateComponentType, vectorCoordinates ? DynamicLLVM::LLVMGetVectorSize(coordinatesLLVMType) : 0);
+		coordinateComponentType = int32Type;
+	}
 	unsigned layerOperands = 0;
 	if (cubeTexelOp) {
 		// cube read/write passes a 2D integer face coordinate plus a face index (and an array slice for cube_array)
-		auto coordElem = builder.reverseLookupType(coordinateComponentType);
-		if (!vectorCoordinates || DynamicLLVM::LLVMGetVectorSize(coordinatesLLVMType) != 2
-			|| !coordElem || coordElem->backingType != Type::BackingType::Integer) {
+		if (!vectorCoordinates || DynamicLLVM::LLVMGetVectorSize(coordinatesLLVMType) != 2) {
 			throw ImpossibleResultID("cube texture read/write expects 2D integer coordinates");
 		}
 		auto componentType = coordinateComponentType;
-		auto faceType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(argument(coordinatesIndex + 1)));
-		if (faceType != componentType) {
-			throw ImpossibleResultID("cube texture face operand must match coordinate component type");
-		}
-		auto face = operand(coordinatesIndex + 1);
+		auto face = scalarIndex(coordinatesIndex + 1);
 		ResultID layer = face;
 		layerOperands = 1;
 		if (cubeArrayTexelOp) {
-			auto sliceType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(argument(coordinatesIndex + 2)));
-			if (sliceType != componentType) {
-				throw ImpossibleResultID("cube array slice operand must match coordinate component type");
-			}
-			auto slice = operand(coordinatesIndex + 2);
+			auto slice = scalarIndex(coordinatesIndex + 2);
 			auto six = integerConstantOfType(builder, componentType, 6);
 			layer = builder.encodeArithBinop(Opcode::IAdd, componentType, builder.encodeArithBinop(Opcode::IMul, componentType, slice, six), face);
 			layerOperands = 2;
@@ -3330,10 +3341,9 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		for (unsigned i = 0; i < dims; ++i) {
 			components.push_back(dims == 1 ? coordinates : builder.encodeCompositeExtract(componentType, coordinates, { i }));
 		}
-		auto layer = operand(coordinatesIndex + 1);
-		if (sample || gather) {
-			layer = builder.encodeOp(Opcode::ConvertSToF, componentType, { layer });
-		}
+		auto layer = sample || gather
+			? builder.encodeOp(Opcode::ConvertSToF, componentType, { operand(coordinatesIndex + 1) })
+			: scalarIndex(coordinatesIndex + 1);
 		components.push_back(layer);
 		auto compositeType = builder.declareType(Type(Type::VectorTag {}, dims + 1, componentType));
 		coordinates = builder.encodeOp(Opcode::CompositeConstruct, compositeType, components);
@@ -3504,7 +3514,7 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 			builder.requireCapability(Capability::ImageMSArray);
 		}
 		// image operands: Sample = 0x40
-		value = builder.encodeOp(Opcode::ImageFetch, texelType, { image, coordinates, 0x40, operand(coordinatesIndex + 1 + layerOperands) });
+		value = builder.encodeOp(Opcode::ImageFetch, texelType, { image, coordinates, 0x40, scalarIndex(coordinatesIndex + 1 + layerOperands) });
 	} else {
 		std::vector<uint32_t> arguments { image, coordinates };
 		if (!storage && !texelBuffer) {
@@ -3522,7 +3532,7 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 			bool constOffsetOperand = hasOffset && constantOffset;
 			// image operands: Lod = 0x2, ConstOffset = 0x8
 			arguments.push_back(0x2 | (constOffsetOperand ? 0x8 : 0));
-			arguments.push_back(operand(levelIndex));
+			arguments.push_back(scalarIndex(levelIndex));
 			if (constOffsetOperand) {
 				arguments.push_back(offsetID);
 			}
