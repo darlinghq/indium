@@ -5190,8 +5190,21 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 								: builder.encodeOp(SPIRV::Opcode::SConvert, type, { argument });
 							break;
 						case LLVMFPExt: resID = builder.encodeFConvert(type, argument); break;
-						case LLVMFPToSI: resID = builder.encodeOp(SPIRV::Opcode::ConvertFToS, type, { argument }); break;
-						case LLVMFPToUI: resID = encodeUnsignedResultOp(builder, SPIRV::Opcode::ConvertFToU, type, { argument }); break;
+						case LLVMFPToSI:
+						case LLVMFPToUI: {
+							bool isSigned = opcode == LLVMFPToSI;
+							auto convert = isSigned ? SPIRV::Opcode::ConvertFToS : SPIRV::Opcode::ConvertFToU;
+							if (!isLLVMBoolean(DynamicLLVM::LLVMTypeOf(inst))) {
+								resID = isSigned ? builder.encodeOp(convert, type, { argument }) : encodeUnsignedResultOp(builder, convert, type, { argument });
+								break;
+							}
+							// i1 is a SPIR-V boolean, which the conversions cannot produce. Truncate to a word first, since
+							// LLVM turns 0.5 into 0, then test it for non-zero.
+							auto typeInst = *builder.reverseLookupType(type);
+							auto word = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, isSigned));
+							auto wordType = typeInst.backingType == SPIRV::Type::BackingType::Vector ? builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, typeInst.entryCount, word)) : word;
+							resID = builder.encodeOp(SPIRV::Opcode::INotEqual, type, { builder.encodeOp(convert, wordType, { argument }), integerConstantOfType(builder, wordType, 0) });
+						} break;
 						case LLVMSIToFP:
 							resID = fromBoolean
 								? selectBoolean(floatConstantOfType(builder, type, -1), floatConstantOfType(builder, type, 0))
