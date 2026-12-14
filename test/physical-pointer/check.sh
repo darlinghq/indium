@@ -55,6 +55,18 @@ else
 	fail "pointer-phi.metallib: $(cat "$out/pointer-phi.log")"
 fi
 
+spv="$out/pointer-to-int.spv"
+if "$mtl2spv" "$here/pointer-to-int.metallib" "$spv" >"$out/pointer-to-int.log" 2>&1 &&
+	spirv-val --target-env vulkan1.3 "$spv" >>"$out/pointer-to-int.log" 2>&1 &&
+	spirv-dis "$spv" >"$out/pointer-to-int.spvasm" 2>>"$out/pointer-to-int.log" &&
+	grep -Eq 'OpUConvert %uint ' "$out/pointer-to-int.spvasm" &&
+	grep -Eq 'OpConvertPtrToU %ulong ' "$out/pointer-to-int.spvasm" &&
+	grep -Eq 'OpBitwiseAnd %ulong ' "$out/pointer-to-int.spvasm"; then
+	echo "PASS physical addresses convert to 64-bit, 32-bit and 1-bit integers"
+else
+	fail "pointer-to-int.metallib: $(cat "$out/pointer-to-int.log")"
+fi
+
 for lib in "$here"/refused/*.metallib; do
 	name=$(basename "$lib" .metallib)
 	want=$(sed -n 's/^; refused: //p' "$here/refused/$name.ll")
