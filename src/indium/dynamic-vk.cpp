@@ -1,4 +1,5 @@
 #include <indium/dynamic-vk.hpp>
+#include <cstdio>
 
 #ifdef DARLING
 	#include <elfcalls.h>
@@ -32,12 +33,17 @@ static Indium::DynamicVK::DynamicFunctionBase* const eagerlyResolvedFunctions[] 
 #ifdef DARLING
 	#define DLSYM _elfcalls->dlsym
 	#define DLCLOSE _elfcalls->dlclose
+	#define DLERROR _elfcalls->dlerror
 #else
 	#define DLSYM dlsym
 	#define DLCLOSE dlclose
+	#define DLERROR dlerror
 #endif
 
 bool Indium::DynamicVK::init() {
+	if (libraryHandle) {
+		return true;
+	}
 #ifdef DARLING
 	libraryHandle = _elfcalls->dlopen("libvulkan.so.1");
 #else
@@ -45,37 +51,49 @@ bool Indium::DynamicVK::init() {
 #endif
 
 	if (!libraryHandle) {
+		const char* err = DLERROR();
+		bool hasErr = err && err[0] != '\0';
+		fprintf(stderr, "Indium: failed to load libvulkan.so.1%s%s; Metal devices will be unavailable\n",
+			hasErr ? ": " : "", hasErr ? err : "");
 		return false;
 	}
+
+	auto failMissing = [](const char* sym) {
+		fprintf(stderr, "Indium: libvulkan.so.1 is missing %s; Metal devices will be unavailable\n", sym);
+		finit();
+		return false;
+	};
 
 	vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(DLSYM(libraryHandle, "vkGetInstanceProcAddr"));
 
 	if (!vkGetInstanceProcAddr) {
-		return false;
+		return failMissing("vkGetInstanceProcAddr");
 	}
 
 	vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(vkGetInstanceProcAddr(NULL, "vkCreateInstance"));
 
 	if (!vkCreateInstance) {
-		return false;
+		return failMissing("vkCreateInstance");
 	}
 
 	vkEnumerateInstanceLayerProperties = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceLayerProperties"));
 
 	if (!vkEnumerateInstanceLayerProperties) {
-		return false;
+		return failMissing("vkEnumerateInstanceLayerProperties");
 	}
 
 	vkEnumerateInstanceExtensionProperties = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceExtensionProperties"));
 
 	if (!vkEnumerateInstanceExtensionProperties) {
-		return false;
+		return failMissing("vkEnumerateInstanceExtensionProperties");
 	}
 
 	return true;
 };
 
 void Indium::DynamicVK::finit() {
+	vkEnumerateInstanceExtensionProperties = NULL;
+	vkEnumerateInstanceLayerProperties = NULL;
 	vkCreateInstance = NULL;
 	vkGetInstanceProcAddr = NULL;
 	if (libraryHandle) {

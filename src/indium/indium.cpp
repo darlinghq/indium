@@ -35,7 +35,6 @@ void Indium::init(const char** additionalExtensions, size_t additionalExtensionC
 	}
 
 	if (!DynamicVK::init()) {
-		// TODO: maybe warn?
 		return;
 	}
 
