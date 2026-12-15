@@ -31,7 +31,6 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityF
 
 void Indium::init(const char** additionalExtensions, size_t additionalExtensionCount, bool enableValidation) {
 	if (!Iridium::init()) {
-		// TODO: maybe warn?
 		return;
 	}
 

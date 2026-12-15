@@ -10,11 +10,15 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace Iridium {
 	namespace DynamicLLVM {
 		bool init();
 		void finit();
+
+		/** Library filenames tried by init() in order for the given build-time LLVM version. */
+		std::vector<std::string> candidateLibNames(const char* hostLibName, unsigned major, unsigned minor);
 
 		/** "major.minor.patch" of the libLLVM that init() loaded, or "unloaded". */
 		std::string loadedVersion();
