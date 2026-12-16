@@ -45,6 +45,16 @@ expect "a field after an address is 8 bytes in" "
 	\$3 == \"OpIAdd\" && first[\$5] && \$6 == \"%ulong_8\" { found = 1 }
 	END { exit !found }"
 
+spv="$out/pointer-phi.spv"
+if "$mtl2spv" "$here/pointer-phi.metallib" "$spv" >"$out/pointer-phi.log" 2>&1 &&
+	spirv-val --target-env vulkan1.3 "$spv" >>"$out/pointer-phi.log" 2>&1 &&
+	spirv-dis "$spv" >"$out/pointer-phi.spvasm" 2>>"$out/pointer-phi.log" &&
+	grep -Eq "OpPhi $t " "$out/pointer-phi.spvasm"; then
+	echo "PASS pointer PHI carries a physical address"
+else
+	fail "pointer-phi.metallib: $(cat "$out/pointer-phi.log")"
+fi
+
 for lib in "$here"/refused/*.metallib; do
 	name=$(basename "$lib" .metallib)
 	want=$(sed -n 's/^; refused: //p' "$here/refused/$name.ll")
