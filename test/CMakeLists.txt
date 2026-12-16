@@ -155,7 +155,9 @@ add_test(NAME interpolation-qualifiers COMMAND indium-test-interpolation-qualifi
 add_iridium_check(indium-test-stage-interface stage-interface/stage-interface.cpp)
 add_test(NAME stage-interface COMMAND indium-test-stage-interface)
 add_iridium_check(indium-test-function-constants function-constants/function-constants.cpp)
-add_test(NAME function-constants COMMAND indium-test-function-constants "${CMAKE_CURRENT_SOURCE_DIR}/function-constants/function-constants.metallib")
+add_test(NAME function-constants COMMAND indium-test-function-constants
+	"${CMAKE_CURRENT_SOURCE_DIR}/function-constants/function-constants.metallib"
+	"${CMAKE_CURRENT_SOURCE_DIR}/function-constants/short-function-constants.metallib")
 add_iridium_check(indium-test-air-intrinsic-arguments air-intrinsic-arguments/air-intrinsic-arguments.cpp)
 add_test(NAME air-intrinsic-arguments COMMAND indium-test-air-intrinsic-arguments)
 add_iridium_check(indium-test-air-malformed-parameters air-malformed-parameters/air-malformed-parameters.cpp)

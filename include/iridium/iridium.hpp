@@ -121,7 +121,8 @@ namespace Iridium {
 	 * as a SPIR-V specialization constant.
 	 */
 	struct FunctionConstantInfo {
-		enum class Type { Bool, Int, UInt, Float };
+		// Ordinals match Indium::FunctionConstantType in the reflection data.
+		enum class Type { Bool, Int, UInt, Float, Short = 6, UShort = 7 };
 
 		std::string name;
 		Type type = Type::Int;
@@ -129,7 +130,7 @@ namespace Iridium {
 		/** The Metal function constant index. */
 		size_t index = 0;
 
-		/** The SpecId of the constant's value (a 32-bit VkBool32, int32, uint32 or float32). */
+		/** The SpecId of the constant's value. Booleans are supplied as VkBool32. */
 		uint32_t specializationID = 0;
 
 		/** The SpecId of a VkBool32 that is true when the application provided a value. */
