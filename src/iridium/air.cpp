@@ -5139,6 +5139,37 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(inst);
 
 			switch (opcode) {
+				case LLVMPtrToInt: {
+					auto source = DynamicLLVM::LLVMGetOperand(inst, 0);
+					auto pointer = llvmValueToResultID(builder, source);
+					auto sourceType = builder.reverseLookupType(builder.lookupResultType(pointer));
+					if (!sourceType || sourceType->backingType != SPIRV::Type::BackingType::Pointer ||
+						sourceType->pointerStorageClass != SPIRV::StorageClass::PhysicalStorageBuffer) {
+						throw ImpossibleResultID("ptrtoint requires a physical buffer address");
+					}
+
+					auto targetType = DynamicLLVM::LLVMTypeOf(inst);
+					if (DynamicLLVM::LLVMGetTypeKind(targetType) != LLVMIntegerTypeKind) {
+						throw ImpossibleResultID("ptrtoint requires a scalar integer result");
+					}
+					auto type = llvmTypeToSPIRVType(builder, targetType);
+					// PhysicalStorageBuffer64 requires a 64-bit conversion result.
+					auto bits = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 64, false));
+					auto address = builder.encodeConvertPtrToU(bits, pointer);
+					SPIRV::ResultID result;
+					if (isLLVMBoolean(targetType)) {
+						// AIR's i1 keeps the low bit, while SPIR-V represents i1 as a boolean.
+						auto low = builder.encodeOp(SPIRV::Opcode::BitwiseAnd, bits, { address, integerConstantOfType(builder, bits, 1) });
+						result = builder.encodeOp(SPIRV::Opcode::INotEqual, type, { low, integerConstantOfType(builder, bits, 0) });
+					} else if (DynamicLLVM::LLVMGetIntTypeWidth(targetType) == 64) {
+						result = builder.encodeBitcast(type, address);
+					} else {
+						result = encodeUnsignedResultOp(builder, SPIRV::Opcode::UConvert, type, { address });
+					}
+					builder.associateExistingResultID(result, reinterpret_cast<uintptr_t>(inst));
+					builder.setResultType(result, type);
+				} break;
+
 				case LLVMZExt: {
 					auto source = DynamicLLVM::LLVMGetOperand(inst, 0);
 					auto targetType = DynamicLLVM::LLVMTypeOf(inst);
