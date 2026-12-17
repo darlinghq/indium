@@ -298,6 +298,9 @@ void Indium::PrivateComputeCommandEncoder::orderDispatch(const std::shared_ptr<B
 };
 
 void Indium::PrivateComputeCommandEncoder::useResource(std::shared_ptr<Resource> resource, ResourceUsage usage) {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) {
+		commandBuffer->noteTextureReference(std::dynamic_pointer_cast<Texture>(resource));
+	}
 	if (_tracked && !addDeclaredResource(_declared, resource, usage, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)) {
 		_usesUntracked = true;
 	}

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <unordered_set>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -98,7 +99,45 @@ void Indium::PrivateCommandBuffer::beginEncoderSegment(bool wantsPrologue) {
 	_encoderSegmentOpen = true;
 };
 
+void Indium::PrivateCommandBuffer::noteTextureReference(const std::shared_ptr<Texture>& texture)
+{
+	if (!texture) {
+		return;
+	}
+	std::scoped_lock lock(_mutex);
+	_referencedTextureRoots.emplace(rootTexture(texture));
+}
+
+std::optional<std::vector<std::shared_ptr<Indium::Texture>>> Indium::PrivateCommandBuffer::copyReferencedTextureRoots()
+{
+	std::vector<std::shared_ptr<Texture>> roots;
+	std::unordered_set<const Texture*> seen;
+	std::scoped_lock lock(_mutex);
+	roots.reserve(_referencedTextureRoots.size());
+	seen.reserve(_referencedTextureRoots.size());
+	for (const auto& reference: _referencedTextureRoots) {
+		auto root = reference.lock();
+		if (!root) {
+			return std::nullopt;
+		}
+		if (seen.insert(root.get()).second) {
+			roots.push_back(std::move(root));
+		}
+	}
+	return roots;
+}
+
 void Indium::PrivateCommandBuffer::endEncoderSegment(const std::vector<std::shared_ptr<Texture>>& used, const std::vector<std::shared_ptr<Texture>>& written, const HazardTracker::Barriers& hazardBarriers) {
+	if (!used.empty() || !written.empty()) {
+		std::scoped_lock lock(_mutex);
+		for (const auto* textures: { &used, &written }) {
+			for (const auto& texture: *textures) {
+				if (texture) {
+					_referencedTextureRoots.emplace(rootTexture(texture));
+				}
+			}
+		}
+	}
 	_encoderActive = false;
 
 	// an encoder that began before the first such texture was made has no segment of its own and cannot have
@@ -824,6 +863,7 @@ void Indium::PrivateCommandBuffer::retire() {
 		timers.swap(_pipelineTimers);
 		semaphores.swap(_retainedSemaphores);
 		resources.swap(_retainedResources);
+		_referencedTextureRoots.clear();
 		encoders.swap(_commandEncoders);
 		drawables.swap(_drawablesToPresent);
 		eventOperations.swap(_eventOperations);

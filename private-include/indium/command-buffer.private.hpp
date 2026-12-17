@@ -15,6 +15,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <optional>
+#include <set>
 
 namespace Indium {
 	class PrivateBuffer;
@@ -174,6 +175,15 @@ namespace Indium {
 		/** Ends an encoder of a command buffer that does not track hazards: everything it did is ordered before what follows. */
 		void endUntrackedEncoder();
 
+		// Record a texture referenced explicitly outside the encoder's accumulated set,
+		// such as an indirectly accessed texture declared through useResource().
+		void noteTextureReference(const std::shared_ptr<Texture>& texture);
+
+		// Snapshot of distinct root textures reached through the supported encoder paths.
+		// Take it after finishing all encoders and before submission. A root that expired
+		// since encoding makes the snapshot incomplete; it never silently disappears.
+		std::optional<std::vector<std::shared_ptr<Texture>>> copyReferencedTextureRoots();
+
 	private:
 		VkCommandBuffer newSegment();
 
@@ -235,6 +245,7 @@ namespace Indium {
 		uint64_t _completionValue = 0;
 		std::vector<std::shared_ptr<BinarySemaphore>> _retainedSemaphores;
 		std::vector<std::shared_ptr<Resource>> _retainedResources;
+		std::set<std::weak_ptr<Texture>, std::owner_less<>> _referencedTextureRoots;
 		std::vector<std::shared_ptr<PrivateBuffer>> _hostInvalidatedBuffers;
 		std::vector<std::shared_ptr<PipelineTimer>> _pipelineTimers;
 

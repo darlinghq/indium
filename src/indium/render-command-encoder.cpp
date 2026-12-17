@@ -1385,6 +1385,11 @@ static VkPipelineStageFlags2 renderStagesToVk(Indium::RenderStages stages) {
 }
 
 void Indium::PrivateRenderCommandEncoder::useResources(const std::vector<std::shared_ptr<Resource>>& resources, ResourceUsage usage, RenderStages stages) {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) {
+		for (const auto& resource: resources) {
+			commandBuffer->noteTextureReference(std::dynamic_pointer_cast<Texture>(resource));
+		}
+	}
 	// The resources are reached through memory the draws' bindings do not show, and the pass cannot take a
 	// barrier once it has begun: they are ordered in front of the pass, as the draws' own resources are.
 	if (!_tracked) {

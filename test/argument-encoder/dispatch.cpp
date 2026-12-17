@@ -7,6 +7,8 @@
 #include "mslc-reflection.hpp"
 
 #include <indium/indium.hpp>
+#include <indium/command-buffer.private.hpp>
+#include <indium/compute-command-encoder.private.hpp>
 #include <indium/dynamic-vk.hpp>
 
 #include <cmath>
@@ -115,6 +117,10 @@ int main() {
 			uint8_t texelsB[width * 4] = { 0, 255, 0, 255,  255, 255, 0, 255,  10, 20, 30, 255,  0, 0, 0, 255 };
 			auto textureA = makeTexture(texelsA);
 			auto textureB = makeTexture(texelsB);
+			auto viewA = textureA->newTextureView(Indium::PixelFormat::RGBA8Unorm);
+			auto declared = makeTexture(texelsB);
+			report(viewA && viewA->parentTexture() == textureA, "an indirect texture view resolves to its exact root");
+
 			auto sampler = device->newSamplerState(Indium::SamplerDescriptor {});
 			auto scaleA = makeFloats(2.0f, 3.0f);
 			auto scaleB = makeFloats(0.5f, 10.0f);
@@ -127,7 +133,7 @@ int main() {
 			auto argumentBuffer = device->newBuffer(256, Indium::ResourceOptions::StorageModeShared);
 			auto encoder = function->newArgumentEncoder(0);
 			encoder->setArgumentBuffer(argumentBuffer, 0);
-			encoder->setTexture(textureA, 0);
+			encoder->setTexture(viewA, 0);
 			encoder->setSamplerState(sampler, 1);
 			encoder->setBuffer(outA, 0, 2);
 			encoder->setBuffer(scaleA, 0, 3);
@@ -138,16 +144,34 @@ int main() {
 			encoder->setBuffer(scaleB, 0, 3);
 
 			uint32_t widthValue = width;
+			bool firstDispatch = true;
 			auto dispatch = [&](size_t argumentBufferOffset) {
 				auto commandBuffer = queue->commandBuffer();
 				auto compute = commandBuffer->computeCommandEncoder();
 				compute->setComputePipelineState(pipeline);
+				if (firstDispatch) {
+					compute->useResource(declared, Indium::ResourceUsage::Read);
+				}
 				compute->setBuffer(argumentBuffer, argumentBufferOffset, 0);
 				compute->setBytes(&widthValue, sizeof(widthValue), 1);
 				compute->dispatchThreadgroups(Indium::Size { width, 1, 1 }, Indium::Size { 1, 1, 1 });
 				compute->endEncoding();
+				auto internal = std::static_pointer_cast<Indium::PrivateCommandBuffer>(commandBuffer);
+				if (firstDispatch) {
+					const auto& direct = std::static_pointer_cast<Indium::PrivateComputeCommandEncoder>(compute)->usedTextures();
+					const auto roots = internal->copyReferencedTextureRoots();
+					report(direct.empty(), "the original compute direct-texture list remains unchanged");
+					report(roots && roots->size() == 2 && std::find(roots->begin(), roots->end(), textureA) != roots->end() &&
+						std::find(roots->begin(), roots->end(), declared) != roots->end(),
+						"the command collector records the argument view root and declared texture once each");
+				}
 				commandBuffer->commit();
 				commandBuffer->waitUntilCompleted();
+				if (firstDispatch) {
+					report(internal->copyReferencedTextureRoots().value().empty(),
+						"the command releases its root census at retirement");
+					firstDispatch = false;
+				}
 			};
 
 			dispatch(0);
@@ -188,6 +212,10 @@ int main() {
 				compute->dispatchThreadgroups(Indium::Size { width, 1, 1 }, Indium::Size { 1, 1, 1 });
 				encoder->setTexture(textureB, 0);
 				compute->endEncoding();
+				auto internal = std::static_pointer_cast<Indium::PrivateCommandBuffer>(commandBuffer);
+				const auto roots = internal->copyReferencedTextureRoots();
+				report(roots && roots->size() == 1 && roots->front() == textureA,
+					"the collector preserves the texture encoded before a later table rewrite");
 				commandBuffer->commit();
 				commandBuffer->waitUntilCompleted();
 				report(matches(static_cast<const float*>(outA->contents()), texelsA, 2.0f, 3.0f),
