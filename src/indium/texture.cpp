@@ -94,6 +94,18 @@ size_t Indium::PrivateTexture::vulkanArrayLength() const {
 };
 
 namespace {
+	// The UNORM format with the same layout as an sRGB one, VK_FORMAT_UNDEFINED for any other format. An image of
+	// it can be a storage image where one of the sRGB format cannot.
+	VkFormat unormSiblingOfSrgb(VkFormat format) {
+		switch (format) {
+			case VK_FORMAT_R8_SRGB: return VK_FORMAT_R8_UNORM;
+			case VK_FORMAT_R8G8_SRGB: return VK_FORMAT_R8G8_UNORM;
+			case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+			case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+			default: return VK_FORMAT_UNDEFINED;
+		}
+	}
+
 	// The view a shader samples through, when it has to differ from the view that is attached or stored to:
 	// - a view that names both the depth and stencil aspects is fine as an attachment, but a descriptor may
 	//   only name one aspect. Metal samples the depth of such a texture, so use a depth-only view.
@@ -201,6 +213,14 @@ Indium::TextureView::TextureView(std::shared_ptr<PrivateTexture> original, Pixel
 	info.subresourceRange.levelCount = levelEnd - levelStart + 1;
 	info.subresourceRange.baseArrayLayer = layerStart;
 	info.subresourceRange.layerCount = layerEnd - layerStart + 1;
+
+	// a view in the sRGB format of an image that is the UNORM sibling for storage cannot be used for storage
+	VkImageViewUsageCreateInfo viewUsage {};
+	if (auto usage = _original->viewUsageWithoutStorage(); usage != 0 && info.format != _original->imageFormat()) {
+		viewUsage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+		viewUsage.usage = usage;
+		info.pNext = &viewUsage;
+	}
 
 	if (DynamicVK::vkCreateImageView(std::dynamic_pointer_cast<PrivateDevice>(_original->device())->device(), &info, nullptr, &_imageView) != VK_SUCCESS) {
 		// TODO
@@ -666,6 +686,23 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		&& (descriptor.usage & TextureUsage::ShaderWrite) != TextureUsage::Unknown) {
 		throw std::runtime_error("A8Unorm textures can only be written by shaders on a device with VK_FORMAT_A8_UNORM_KHR");
 	}
+	// An sRGB texture that shaders write: Vulkan has no storage image of an sRGB format, so the image is made in the
+	// UNORM format with the same layout, which is also a format its sRGB views may have (the image is mutable).
+	// The shader writes through a UNORM view and encodes the values itself (the sRGB write flag), and the sRGB views
+	// are restricted to the usages other than storage.
+	// Test: srgb-shader-write in indium's tests
+	if ((descriptor.usage & TextureUsage::ShaderWrite) != TextureUsage::Unknown && isColor && _descriptor.sampleCount == 1 && !extendedRange
+		&& !import && !exportPeerImage && !backing && unormSiblingOfSrgb(info.format) != VK_FORMAT_UNDEFINED) {
+		VkFormatProperties siblingProperties {};
+		DynamicVK::vkGetPhysicalDeviceFormatProperties(_device->physicalDevice(), unormSiblingOfSrgb(info.format), &siblingProperties);
+		auto siblingFeatures = info.tiling == VK_IMAGE_TILING_OPTIMAL ? siblingProperties.optimalTilingFeatures : siblingProperties.linearTilingFeatures;
+		if (siblingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) {
+			_storageImageFormat = unormSiblingOfSrgb(info.format);
+			info.format = _storageImageFormat;
+			info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+			_mutableFormat = true;
+		}
+	}
 	// Views of other pixel formats of the same texel size need an image that may be viewed as them. An
 	// unspecified usage is not narrowed down, so it keeps that possibility open as well.
 	if (!import && !exportPeerImage && isColor && _descriptor.sampleCount == 1 && !extendedRange
@@ -696,6 +733,10 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 			}
 			return format;
 		});
+		// the image's own format is a view format as well as the sRGB one the texture is described with
+		if (_storageImageFormat != VK_FORMAT_UNDEFINED && std::find(viewFormats.begin(), viewFormats.end(), _storageImageFormat) == viewFormats.end()) {
+			viewFormats.push_back(_storageImageFormat);
+		}
 		formatList.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
 		formatList.viewFormatCount = viewFormats.size();
 		formatList.pViewFormats = viewFormats.data();
@@ -770,6 +811,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 			info.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 		}
 	}
+	_imageUsage = info.usage;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE; // TODO: check if this should be "concurrent" instead. i think we're good, though.
 	info.queueFamilyIndexCount = 0;
 	info.pQueueFamilyIndices = nullptr;
@@ -1061,6 +1103,14 @@ void Indium::ConcreteTexture::initializeImageViews(const VkImageSubresourceRange
 	info2.components.a = textureSwizzleToVkComponentSwizzle(_descriptor.swizzle.alpha);
 	info2.subresourceRange = range;
 
+	// the sRGB views of an image that is the UNORM sibling for storage may not be used for storage
+	VkImageViewUsageCreateInfo viewUsage {};
+	if (_storageImageFormat != VK_FORMAT_UNDEFINED) {
+		viewUsage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+		viewUsage.usage = _imageUsage & ~VK_IMAGE_USAGE_STORAGE_BIT;
+		info2.pNext = &viewUsage;
+	}
+
 	if (DynamicVK::vkCreateImageView(_device->device(), &info2, nullptr, &_imageView) != VK_SUCCESS) {
 		// TODO
 		abort();
@@ -1068,6 +1118,17 @@ void Indium::ConcreteTexture::initializeImageViews(const VkImageSubresourceRange
 
 	_sampledImageView = createSampledImageView(*_device, info2, _descriptor.pixelFormat, _descriptor.swizzle);
 	_faceArrayView = createFaceArrayView(*_device, info2, _descriptor.pixelFormat, _descriptor.swizzle);
+
+	if (_storageImageFormat != VK_FORMAT_UNDEFINED) {
+		// the view the shader writes through: the UNORM format, never swizzled
+		VkImageViewCreateInfo storageInfo = info2;
+		storageInfo.pNext = nullptr;
+		storageInfo.format = _storageImageFormat;
+		storageInfo.components = {};
+		if (DynamicVK::vkCreateImageView(_device->device(), &storageInfo, nullptr, &_storageImageView) != VK_SUCCESS) {
+			abort();
+		}
+	}
 }
 
 void Indium::ConcreteTexture::initializeImageLayout(VkImageLayout initialLayout, const VkImageSubresourceRange& range)
@@ -1204,6 +1265,9 @@ VkImageView Indium::ConcreteTexture::fetchImageView() {
 };
 
 Indium::ConcreteTexture::~ConcreteTexture() {
+	if (_storageImageView) {
+		DynamicVK::vkDestroyImageView(_device->device(), _storageImageView, nullptr);
+	}
 	if (_faceArrayView) {
 		DynamicVK::vkDestroyImageView(_device->device(), _faceArrayView, nullptr);
 	}
@@ -1311,6 +1375,9 @@ size_t Indium::ConcreteTexture::bufferBytesPerRow() const {
 };
 
 VkFormat Indium::ConcreteTexture::imageFormat() {
+	if (_storageImageFormat != VK_FORMAT_UNDEFINED) {
+		return _storageImageFormat;
+	}
 	return _device->textureVkFormat(_descriptor.pixelFormat);
 };
 

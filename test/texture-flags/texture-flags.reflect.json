@@ -1,0 +1,17 @@
+{
+	"reflection_version": 2,
+	"entry_points": [
+		{
+			"name": "flags",
+			"stage": "compute",
+			"local_size": [1, 1, 1],
+			"texture_flags": { "push_constant_offset": 0, "push_constant_size": 32, "null_mask_offset": 0, "srgb_write_mask_offset": 16 },
+			"bindings": [
+				{ "kind": "Buffer", "metal_index": 0, "descriptor": { "set": 0, "binding": 0 }, "member": 0, "param_index": 2, "name": "result" },
+				{ "kind": "Texture", "metal_index": 0, "descriptor": { "set": 0, "binding": 1 }, "texture_access": "Sample", "param_index": 0, "name": "in" },
+				{ "kind": "Texture", "metal_index": 1, "descriptor": { "set": 0, "binding": 2 }, "texture_access": "Write", "param_index": 1, "name": "out" }
+			],
+			"embedded_samplers": []
+		}
+	]
+}

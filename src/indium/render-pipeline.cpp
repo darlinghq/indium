@@ -91,6 +91,18 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 	layoutCreateInfo.setLayoutCount = _descriptorSetLayouts.layouts.size();
 	layoutCreateInfo.pSetLayouts = _descriptorSetLayouts.layouts.data();
 
+	// the per-draw texture flags of the functions that read them (see FunctionReflection::textureFlags)
+	std::vector<VkPushConstantRange> pushRanges;
+	for (const auto& [function, stage]: { std::pair { _vertexFunction, VK_SHADER_STAGE_VERTEX_BIT }, std::pair { _fragmentFunction, VK_SHADER_STAGE_FRAGMENT_BIT } }) {
+		if (function) {
+			if (auto flags = function->functionInfo().textureFlags) {
+				pushRanges.push_back({ static_cast<VkShaderStageFlags>(stage), flags->pushConstantOffset, flags->pushConstantSize });
+			}
+		}
+	}
+	layoutCreateInfo.pushConstantRangeCount = pushRanges.size();
+	layoutCreateInfo.pPushConstantRanges = pushRanges.data();
+
 	if (DynamicVK::vkCreatePipelineLayout(_privateDevice->device(), &layoutCreateInfo, nullptr, &_pipelineLayout) != VK_SUCCESS) {
 		abort();
 	}

@@ -468,6 +468,39 @@ namespace Indium {
 		return sizes;
 	}
 
+	/**
+	 * Writes the per-draw texture flags of a function (FunctionReflection::textureFlags) as push constants, for the
+	 * draw or dispatch that follows: for each texture index of the function, whether no texture is bound to it (a
+	 * texture of the wrong type for the argument counts as none, as the descriptor write treats it), and whether
+	 * the texture bound for writing is an sRGB one that the shader has to write encoded. Nothing for a function
+	 * without the flags.
+	 */
+	inline void pushTextureFlags(VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkShaderStageFlags stage, const FunctionInfo& info, const FunctionResources& resources) {
+		if (!info.textureFlags) {
+			return;
+		}
+		const auto& flags = *info.textureFlags;
+		std::vector<uint32_t> block(flags.pushConstantSize / 4, 0);
+		uint32_t* nullBits = block.data() + (flags.nullMaskOffset - flags.pushConstantOffset) / 4;
+		uint32_t* srgbBits = block.data() + (flags.srgbWriteMaskOffset - flags.pushConstantOffset) / 4;
+		for (const auto& binding: info.bindings) {
+			if (binding.type != BindingType::Texture || binding.index >= 128) {
+				continue;
+			}
+			std::shared_ptr<PrivateTexture> texture;
+			if (binding.index < resources.textures.size()) {
+				texture = std::dynamic_pointer_cast<PrivateTexture>(resources.textures[binding.index]);
+			}
+			const uint32_t bit = 1u << (binding.index % 32);
+			if (!texture || !textureFitsBinding(info, binding, *texture)) {
+				nullBits[binding.index / 32] |= bit;
+			} else if ((binding.textureAccessType == TextureAccessType::Write || binding.textureAccessType == TextureAccessType::ReadWrite) && texture->storesSrgb()) {
+				srgbBits[binding.index / 32] |= bit;
+			}
+		}
+		DynamicVK::vkCmdPushConstants(commandBuffer, layout, stage, flags.pushConstantOffset, flags.pushConstantSize, block.data());
+	}
+
 	template<size_t setCount>
 	std::array<VkDescriptorSet, setCount> createDescriptorSets(std::array<VkDescriptorSetLayout, setCount>& setLayouts, DescriptorPoolChain& pools, std::shared_ptr<PrivateDevice> privateDevice, const std::array<std::reference_wrapper<const FunctionResources>, setCount>& funcResources, const std::array<std::reference_wrapper<const FunctionInfo>, setCount>& functionInfos, std::vector<std::shared_ptr<Buffer>>& keepAliveBuffers, ScratchArena& scratch, const std::vector<std::shared_ptr<Texture>>* inputAttachments = nullptr) {
 		std::array<VkDescriptorSet, setCount> descriptorSets {};
@@ -600,7 +633,7 @@ namespace Indium {
 							bufferView = privateTexture->bufferView();
 						} else {
 							imageView = bindingInfo.textureAccessType == TextureAccessType::Fetch ? privateTexture->fetchImageView()
-								: sampled ? privateTexture->sampledImageView() : privateTexture->imageView();
+								: sampled ? privateTexture->sampledImageView() : privateTexture->storageImageView();
 						}
 						if (bufferView == VK_NULL_HANDLE && imageView == VK_NULL_HANDLE && !privateDevice->nullDescriptorEnabled()) {
 							return;
