@@ -214,6 +214,16 @@ namespace Indium {
 		virtual SizeAndAlign heapTextureSizeAndAlign(const TextureDescriptor& descriptor) override;
 		virtual bool supportsDMABufImport() const override;
 		virtual std::shared_ptr<Texture> newTextureWithDMABuf(const TextureDescriptor& descriptor, int fd, uint64_t offset, uint64_t bytesPerRow) override;
+		// Creates an owned private 2D color texture over one exportable linear DMA-BUF.
+		// A successful texture starts locally owned and can use the external release API.
+		// Returns nullptr without falling back when this format or layout is unavailable.
+		std::shared_ptr<Texture> newVulkanPeerTextureWithExport(const TextureDescriptor& descriptor, std::string* error = nullptr);
+
+		// Imports a peer-owned linear image already released in GENERAL on the same physical
+		// device and driver. The caller validates peer identity and schedules an external acquire
+		// before access. There is no initial UNDEFINED transition.
+		std::shared_ptr<Texture> newVulkanPeerTextureWithDMABuf(const TextureDescriptor& descriptor,
+		                                                      int fd, uint64_t offset, uint64_t bytesPerRow);
 		virtual std::shared_ptr<SamplerState> newSamplerState(const SamplerDescriptor& descriptor) override;
 		virtual std::shared_ptr<DepthStencilState> newDepthStencilState(const DepthStencilDescriptor& descriptor) override;
 		virtual std::shared_ptr<Event> newEvent() override;

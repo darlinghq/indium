@@ -9,9 +9,14 @@
 #include <indium/compute-command-encoder.private.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <indium/event.private.hpp>
+#include <indium/external-image-ownership.private.hpp>
 
 #include <algorithm>
 #include <condition_variable>
+#include <map>
+#include <unordered_set>
+#include <fcntl.h>
+#include <unistd.h>
 
 // a view and the texture it was made from are one image
 static std::shared_ptr<Indium::Texture> rootTexture(std::shared_ptr<Indium::Texture> texture) {
@@ -95,7 +100,54 @@ void Indium::PrivateCommandBuffer::beginEncoderSegment(bool wantsPrologue) {
 	_encoderSegmentOpen = true;
 };
 
+void Indium::PrivateCommandBuffer::noteTextureReference(const std::shared_ptr<Texture>& texture)
+{
+	if (!texture) {
+		return;
+	}
+	std::scoped_lock lock(_mutex);
+	recordTextureRoot(texture);
+}
+
+void Indium::PrivateCommandBuffer::recordTextureRoot(const std::shared_ptr<Texture>& texture)
+{
+	auto root = rootTexture(texture);
+	_referencedTextureRoots.emplace(root);
+	if (auto image = std::dynamic_pointer_cast<ConcreteTexture>(root); image && image->isVulkanPeerImage()) {
+		_referencedPeerRoots.emplace(image);
+	}
+}
+
+std::optional<std::vector<std::shared_ptr<Indium::Texture>>> Indium::PrivateCommandBuffer::copyReferencedTextureRoots()
+{
+	std::vector<std::shared_ptr<Texture>> roots;
+	std::unordered_set<const Texture*> seen;
+	std::scoped_lock lock(_mutex);
+	roots.reserve(_referencedTextureRoots.size());
+	seen.reserve(_referencedTextureRoots.size());
+	for (const auto& reference: _referencedTextureRoots) {
+		auto root = reference.lock();
+		if (!root) {
+			return std::nullopt;
+		}
+		if (seen.insert(root.get()).second) {
+			roots.push_back(std::move(root));
+		}
+	}
+	return roots;
+}
+
 void Indium::PrivateCommandBuffer::endEncoderSegment(const std::vector<std::shared_ptr<Texture>>& used, const std::vector<std::shared_ptr<Texture>>& written, const HazardTracker::Barriers& hazardBarriers) {
+	if (!used.empty() || !written.empty()) {
+		std::scoped_lock lock(_mutex);
+		for (const auto* textures: { &used, &written }) {
+			for (const auto& texture: *textures) {
+				if (texture) {
+					recordTextureRoot(texture);
+				}
+			}
+		}
+	}
 	_encoderActive = false;
 
 	// an encoder that began before the first such texture was made has no segment of its own and cannot have
@@ -259,6 +311,136 @@ void Indium::PrivateCommandBuffer::addEventOperation(const std::shared_ptr<Event
 	_eventOperations.push_back(EventOperation { eventBase->core(), value, signal, _finishedSegments.size() });
 };
 
+std::shared_ptr<Indium::ConcreteTexture> Indium::PrivateCommandBuffer::peerImage(const std::shared_ptr<Texture>& texture) const
+{
+	if (!texture) {
+		return nullptr;
+	}
+	auto image = std::dynamic_pointer_cast<ConcreteTexture>(rootTexture(texture));
+	return image && image->device() == _privateDevice && image->isVulkanPeerImage() ? image : nullptr;
+}
+
+bool Indium::PrivateCommandBuffer::waitForExternalTexture(const std::shared_ptr<Texture>& texture, int syncFd)
+{
+	std::scoped_lock lock(_mutex);
+	auto image = peerImage(texture);
+	if (_committed || !image || syncFd < -1 ||
+		std::any_of(_externalAcquires.begin(), _externalAcquires.end(),
+			[&](const auto& entry) { return entry.image == image; })) {
+		return false;
+	}
+
+	auto semaphore = _privateDevice->getWrappedBinarySemaphore();
+	int duplicate = syncFd < 0 ? -1 : fcntl(syncFd, F_DUPFD_CLOEXEC, 0);
+	if (syncFd >= 0 && duplicate < 0) {
+		return false;
+	}
+	if (!_privateDevice->importSemaphoreSyncFd(semaphore->semaphore, duplicate)) {
+		if (duplicate >= 0) {
+			close(duplicate);
+		}
+		return false;
+	}
+	_externalAcquires.push_back({ image, semaphore, {} });
+	_retainedResources.push_back(std::move(image));
+	_retainedSemaphores.push_back(std::move(semaphore));
+	return true;
+}
+
+bool Indium::PrivateCommandBuffer::signalExternalTexture(const std::shared_ptr<Texture>& texture, ExternalTextureSignal signal)
+{
+	std::scoped_lock lock(_mutex);
+	auto image = peerImage(texture);
+	if (_committed || !image || !signal ||
+		std::any_of(_externalReleases.begin(), _externalReleases.end(),
+			[&](const auto& entry) { return entry.image == image; })) {
+		return false;
+	}
+
+	auto semaphore = _privateDevice->getWrappedBinarySemaphore(SemaphoreExportKind::SyncFd);
+	_externalReleases.push_back({ image, semaphore, std::move(signal) });
+	_retainedResources.push_back(std::move(image));
+	_retainedSemaphores.push_back(std::move(semaphore));
+	return true;
+}
+
+std::optional<Indium::PrivateCommandBuffer::Error> Indium::PrivateCommandBuffer::error()
+{
+	std::scoped_lock lock(_mutex);
+	return _error;
+}
+
+void Indium::PrivateCommandBuffer::recordError(Error error)
+{
+	if (!_error) {
+		_error = error;
+	}
+}
+
+bool Indium::PrivateCommandBuffer::cancel()
+{
+	{
+		std::scoped_lock lock(_mutex);
+		if (_committed || _encoderActive) {
+			return false;
+		}
+		_committed = true;
+		recordError({ Error::Code::Cancelled });
+	}
+	_privateCommandQueue->commit(shared_from_this());
+	return true;
+}
+
+bool Indium::PrivateCommandBuffer::admitPeerTextures()
+{
+	using Use = PeerTextureAdmission::Use;
+	if (_referencedPeerRoots.empty() && _externalAcquires.empty() && _externalReleases.empty()) {
+		return true;
+	}
+
+	std::map<std::shared_ptr<ConcreteTexture>, Use, std::owner_less<>> uses;
+	for (const auto& reference: _referencedPeerRoots) {
+		auto image = reference.lock();
+		if (!image) {
+			recordError({ Error::Code::ExpiredPeerTexture });
+			return false;
+		}
+		if (image->device() != _privateDevice) {
+			recordError({ Error::Code::InvalidPeerTextureDevice });
+			return false;
+		}
+		uses.try_emplace(std::move(image), Use::Local);
+	}
+	for (const auto& acquire: _externalAcquires) {
+		uses.insert_or_assign(acquire.image, Use::Acquire);
+	}
+	for (const auto& release: _externalReleases) {
+		auto [entry, inserted] = uses.try_emplace(release.image, Use::Release);
+		if (!inserted) {
+			entry->second = entry->second == Use::Acquire ? Use::AcquireAndRelease : Use::Release;
+		}
+	}
+
+	_admittedPeerTextures.reserve(uses.size());
+	for (const auto& [image, use]: uses) {
+		if (!image->peerAdmission().admit(use)) {
+			recordError({ Error::Code::PeerTextureBusy });
+			rollbackPeerTextures();
+			return false;
+		}
+		_admittedPeerTextures.emplace_back(image, use);
+	}
+	return true;
+}
+
+void Indium::PrivateCommandBuffer::rollbackPeerTextures()
+{
+	for (const auto& [image, use]: _admittedPeerTextures) {
+		image->peerAdmission().rollback(use);
+	}
+	_admittedPeerTextures.clear();
+}
+
 void Indium::PrivateCommandBuffer::commit() {
 	// buffers that stand in for the caller's memory take the bytes it holds now
 	_privateDevice->syncShadowBuffers(true);
@@ -266,47 +448,17 @@ void Indium::PrivateCommandBuffer::commit() {
 	{
 		std::unique_lock lock(_mutex);
 
+		if (_committed) {
+			return;
+		}
 		_committed = true;
 
-		// A view's precommit is its root's, and a texture's precommit records commands every time it is called, so each
-		// root is precommitted once, at its first use.
-		std::vector<std::shared_ptr<PrivateTexture>> precommitted;
-		const auto precommit = [&](const std::vector<std::shared_ptr<Texture>>& textures) {
-			for (const auto& texture: textures) {
-				if (auto privateRoot = std::dynamic_pointer_cast<PrivateTexture>(rootTexture(texture))) {
-					if (std::find(precommitted.begin(), precommitted.end(), privateRoot) == precommitted.end()) {
-						precommitted.push_back(privateRoot);
-						privateRoot->precommit(shared_from_this());
-					}
-				}
+		if (admitPeerTextures()) {
+			const auto result = finishRecording();
+			if (result != VK_SUCCESS) {
+				recordError({ Error::Code::EndRecording, result });
+				rollbackPeerTextures();
 			}
-		};
-
-		for (const auto& encoder: _commandEncoders) {
-			if (auto renderEncoder = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(encoder)) {
-				precommit(renderEncoder->readOnlyTextures());
-				precommit(renderEncoder->readWriteTextures());
-			} else if (auto blitEncoder = std::dynamic_pointer_cast<PrivateBlitCommandEncoder>(encoder)) {
-				precommit(blitEncoder->readOnlyTextures());
-				precommit(blitEncoder->readWriteTextures());
-			} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
-				// a drawable that a kernel wrote has the same work to do as one that was rendered to
-				precommit(computeEncoder->usedTextures());
-			}
-
-			// TODO: same for other encoders
-		}
-
-		// The batches of a command buffer with event operations are separate queue submissions, which a queue need
-		// not finish in order, but the command buffer is completed by the signal of the last one. The barrier
-		// that ends it covers every earlier command of the queue, so that signal comes after theirs.
-		if (!_eventOperations.empty()) {
-			_hazards.fullBarrier(_commandBuffer);
-		}
-
-		if (DynamicVK::vkEndCommandBuffer(_commandBuffer) != VK_SUCCESS) {
-			// TODO
-			abort();
 		}
 	}
 
@@ -314,6 +466,46 @@ void Indium::PrivateCommandBuffer::commit() {
 	// enqueued before it have been submitted
 	_privateCommandQueue->commit(shared_from_this());
 };
+
+VkResult Indium::PrivateCommandBuffer::finishRecording() {
+	// A view's precommit is its root's, and a texture's precommit records commands every time it is called, so each
+	// root is precommitted once, at its first use.
+	std::vector<std::shared_ptr<PrivateTexture>> precommitted;
+	const auto precommit = [&](const std::vector<std::shared_ptr<Texture>>& textures) {
+		for (const auto& texture: textures) {
+			if (auto privateRoot = std::dynamic_pointer_cast<PrivateTexture>(rootTexture(texture))) {
+				if (std::find(precommitted.begin(), precommitted.end(), privateRoot) == precommitted.end()) {
+					precommitted.push_back(privateRoot);
+					privateRoot->precommit(shared_from_this());
+				}
+			}
+		}
+	};
+
+	for (const auto& encoder: _commandEncoders) {
+		if (auto renderEncoder = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(encoder)) {
+			precommit(renderEncoder->readOnlyTextures());
+			precommit(renderEncoder->readWriteTextures());
+		} else if (auto blitEncoder = std::dynamic_pointer_cast<PrivateBlitCommandEncoder>(encoder)) {
+			precommit(blitEncoder->readOnlyTextures());
+			precommit(blitEncoder->readWriteTextures());
+		} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
+			// a drawable that a kernel wrote has the same work to do as one that was rendered to
+			precommit(computeEncoder->usedTextures());
+		}
+
+		// TODO: same for other encoders
+	}
+
+	// The batches of a command buffer with event operations are separate queue submissions, which a queue need
+	// not finish in order, but the command buffer is completed by the signal of the last one. The barrier
+	// that ends it covers every earlier command of the queue, so that signal comes after theirs.
+	if (!_eventOperations.empty()) {
+		_hazards.fullBarrier(_commandBuffer);
+	}
+
+	return DynamicVK::vkEndCommandBuffer(_commandBuffer);
+}
 
 void Indium::PrivateCommandBuffer::enqueue() {
 	{
@@ -327,12 +519,40 @@ void Indium::PrivateCommandBuffer::enqueue() {
 
 std::function<void()> Indium::PrivateCommandBuffer::beforeFinishSubmissionForTests;
 
+void Indium::PrivateCommandBuffer::submitCompletionOnly()
+{
+	// Advance the queue timeline in order, even though no recorded commands, event signals
+	// or waits, resource precommit work, or presentation are eligible for submission.
+	VkSemaphoreSubmitInfo completion {};
+	completion.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+	completion.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+	_privateCommandQueue->nextCompletion(completion.semaphore, _completionValue);
+	completion.value = _completionValue;
+	VkSubmitInfo2 submit {};
+	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+	submit.signalSemaphoreInfoCount = 1;
+	submit.pSignalSemaphoreInfos = &completion;
+	if (DynamicVK::vkQueueSubmit2(_privateDevice->graphicsQueue(), 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS) {
+		abort();
+	}
+}
+
 bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>>& afterSubmit) {
 	std::unique_lock lock(_mutex);
 
 	// Texture timeline values are handed out below and must reach the queue in the same order,
 	// or a submission could wait on a binary semaphore that a later-reserved one signals first.
 	std::unique_lock queueLock(_privateDevice->graphicsQueueMutex());
+
+	if (_error) {
+		submitCompletionOnly();
+		afterSubmit.push_back([releases = std::move(_externalReleases)]() {
+			for (const auto& release: releases) {
+				release.signal(std::nullopt);
+			}
+		});
+		return true;
+	}
 
 	if (!_submission) {
 		prepareSubmission();
@@ -410,6 +630,7 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
 			// TODO
 			abort();
 		}
+		_submittedWork = true;
 		submission.next = end;
 	}
 
@@ -423,16 +644,33 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
 	// What this command buffer presents is taken here, while the mutex is held, and not when the submission is finished
 	// below: retire() clears _drawablesToPresent, and the drawables have to survive until they have been presented.
 	auto drawablesToPresent = _drawablesToPresent;
+	auto externalReleases = std::move(_externalReleases);
 	_submission.reset();
 
 	queueLock.unlock();
 	lock.unlock();
 
-	afterSubmit.push_back([self, readWriteTextures = std::move(readWriteTextures), presentationSemaphores = std::move(presentationSemaphores), drawablesToPresent = std::move(drawablesToPresent)]() {
+	afterSubmit.push_back([self, readWriteTextures = std::move(readWriteTextures), presentationSemaphores = std::move(presentationSemaphores), drawablesToPresent = std::move(drawablesToPresent),
+		externalReleases = std::move(externalReleases)]() {
 		if (beforeFinishSubmissionForTests) {
 			beforeFinishSubmissionForTests();
 		}
 		self->finishSubmission(readWriteTextures, presentationSemaphores, drawablesToPresent);
+		std::vector<std::optional<int>> descriptors;
+		descriptors.reserve(externalReleases.size());
+		for (const auto& release: externalReleases) {
+			int descriptor = -1;
+			const bool exported = self->_privateDevice->exportSemaphoreSyncFd(release.semaphore->semaphore, descriptor);
+			if (!exported) {
+				std::scoped_lock lock(self->_mutex);
+				self->recordError({ Error::Code::ExportPeerSignal });
+			}
+			release.image->peerAdmission().publishRelease(exported);
+			descriptors.push_back(exported ? std::optional<int>(descriptor) : std::nullopt);
+		}
+		for (size_t i = 0; i < externalReleases.size(); ++i) {
+			externalReleases[i].signal(descriptors[i]);
+		}
 	});
 	return true;
 };
@@ -610,6 +848,7 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 
 	batches.front().waits.insert(batches.front().waits.begin(), waitInfos.begin(), waitInfos.end());
 	batches.back().signals.insert(batches.back().signals.end(), signalInfos.begin(), signalInfos.end());
+	appendExternalTransfers(submission);
 
 	// the queue watches this signal of the last batch (see commit() for why it comes after the others): its
 	// timeline semaphore reaches the value once the GPU has finished the command buffer
@@ -633,6 +872,54 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 	_submission = std::move(submissionPtr);
 };
 
+void Indium::PrivateCommandBuffer::appendExternalTransfers(Submission& submission)
+{
+	if (_externalAcquires.empty() && _externalReleases.empty()) {
+		return;
+	}
+
+	constexpr ExternalImageOwnership ownership { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+	constexpr auto stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+	constexpr auto access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+	const auto family = *_privateDevice->graphicsQueueFamilyIndex();
+	const auto record = [&](const std::vector<ExternalTextureTransfer>& transfers,
+	                        std::vector<VkSemaphoreSubmitInfo>& signals, bool release) {
+		const auto segment = newSegment();
+		std::vector<VkImageMemoryBarrier2> barriers;
+		barriers.reserve(transfers.size());
+		for (const auto& transfer: transfers) {
+			const auto image = transfer.image->image();
+			barriers.push_back(release ? ownership.release(image, family, stage, access) :
+				ownership.acquire(image, family, stage, access));
+			VkSemaphoreSubmitInfo signal {};
+			signal.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+			signal.semaphore = transfer.semaphore->semaphore;
+			signal.stageMask = stage;
+			signals.push_back(signal);
+		}
+		VkDependencyInfo dependency {};
+		dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+		dependency.pImageMemoryBarriers = barriers.data();
+		DynamicVK::vkCmdPipelineBarrier2(segment, &dependency);
+		if (DynamicVK::vkEndCommandBuffer(segment) != VK_SUCCESS) {
+			abort();
+		}
+		return VkCommandBufferSubmitInfo { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, segment, 0 };
+	};
+
+	if (!_externalAcquires.empty()) {
+		auto& batch = submission.batches.front();
+		const auto acquire = record(_externalAcquires, batch.waits, false);
+		batch.commandBuffers.insert(batch.commandBuffers.begin(), acquire);
+		_externalAcquires.clear();
+	}
+	if (!_externalReleases.empty()) {
+		auto& batch = submission.batches.back();
+		batch.commandBuffers.push_back(record(_externalReleases, batch.signals, true));
+	}
+}
+
 void Indium::PrivateCommandBuffer::finishSubmission(const std::vector<std::shared_ptr<Texture>>& readWriteTextures, const std::vector<std::shared_ptr<BinarySemaphore>>& presentationSemaphores, const std::vector<std::shared_ptr<Drawable>>& drawablesToPresent) {
 	// now that the binary semaphore signals are pending, we can allow them to be used
 	for (size_t i = 0; i < readWriteTextures.size(); ++i) {
@@ -648,18 +935,27 @@ void Indium::PrivateCommandBuffer::finishSubmission(const std::vector<std::share
 };
 
 void Indium::PrivateCommandBuffer::markCompleted() {
-	// the caller's memory gets what the GPU wrote before anything learns that the command buffer is done
-	_privateDevice->syncShadowBuffers(false);
 	std::vector<std::shared_ptr<PrivateBuffer>> invalidated;
+	bool submittedWork;
 	{
 		std::unique_lock lock(_mutex);
+		submittedWork = _submittedWork;
 		invalidated.swap(_hostInvalidatedBuffers);
 	}
-	for (const auto& buffer: invalidated) {
-		buffer->invalidateMappedRange();
+	if (submittedWork) {
+		// the caller's memory gets what the GPU wrote before anything learns that the command buffer is done
+		_privateDevice->syncShadowBuffers(false);
+		for (const auto& buffer: invalidated) {
+			buffer->invalidateMappedRange();
+		}
 	}
 	{
 		std::unique_lock lock(_mutex);
+		for (const auto& [image, use]: _admittedPeerTextures) {
+			if (use == PeerTextureAdmission::Use::Local || use == PeerTextureAdmission::Use::Acquire) {
+				image->peerAdmission().complete(use);
+			}
+		}
 		_completed = true;
 	}
 	_completedCondvar.notify_all();
@@ -706,12 +1002,20 @@ void Indium::PrivateCommandBuffer::retire() {
 	std::vector<std::shared_ptr<BinarySemaphore>> semaphores;
 	std::vector<std::shared_ptr<Resource>> resources;
 	std::vector<std::shared_ptr<PipelineTimer>> timers;
+	decltype(_admittedPeerTextures) admitted;
+	decltype(_externalAcquires) acquires;
+	bool submittedWork;
 	VkCommandPool pool = VK_NULL_HANDLE;
 	{
 		std::unique_lock lock(_mutex);
+		submittedWork = _submittedWork;
 		timers.swap(_pipelineTimers);
 		semaphores.swap(_retainedSemaphores);
 		resources.swap(_retainedResources);
+		admitted.swap(_admittedPeerTextures);
+		acquires.swap(_externalAcquires);
+		_referencedTextureRoots.clear();
+		_referencedPeerRoots.clear();
 		encoders.swap(_commandEncoders);
 		drawables.swap(_drawablesToPresent);
 		eventOperations.swap(_eventOperations);
@@ -724,8 +1028,10 @@ void Indium::PrivateCommandBuffer::retire() {
 		freeSegments(pool, segments);
 	}
 	// the GPU is done, so the timestamps are there
-	for (auto& timer: timers) {
-		timer->resolve();
+	if (submittedWork) {
+		for (auto& timer: timers) {
+			timer->resolve();
+		}
 	}
 	timers.clear();
 	// what these held may have been the last reference to the device: nothing is locked here
@@ -734,6 +1040,8 @@ void Indium::PrivateCommandBuffer::retire() {
 	eventOperations.clear();
 	semaphores.clear();
 	resources.clear();
+	admitted.clear();
+	acquires.clear();
 
 	{
 		std::unique_lock lock(_mutex);

@@ -89,6 +89,41 @@ static VkFormatFeatureFlags featuresForUsage(VkImageUsageFlags usage) {
 	return features;
 }
 
+static VkExternalMemoryFeatureFlags imageDMABufFeatures(const std::shared_ptr<Indium::PrivateDevice>& device,
+	VkFormat format, VkImageUsageFlags usage, uint32_t width, uint32_t height, uint64_t modifier)
+{
+	VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifierQuery {};
+	modifierQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT;
+	modifierQuery.drmFormatModifier = modifier;
+	modifierQuery.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+	VkPhysicalDeviceExternalImageFormatInfo externalQuery {};
+	externalQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
+	externalQuery.pNext = &modifierQuery;
+	externalQuery.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+	VkPhysicalDeviceImageFormatInfo2 query {};
+	query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+	query.pNext = &externalQuery;
+	query.format = format;
+	query.type = VK_IMAGE_TYPE_2D;
+	query.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+	query.usage = usage;
+
+	VkExternalImageFormatProperties externalProperties {};
+	externalProperties.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
+	VkImageFormatProperties2 imageProperties {};
+	imageProperties.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+	imageProperties.pNext = &externalProperties;
+
+	if (Indium::DynamicVK::vkGetPhysicalDeviceImageFormatProperties2(device->physicalDevice(), &query, &imageProperties) != VK_SUCCESS ||
+		imageProperties.imageFormatProperties.maxExtent.width < width ||
+		imageProperties.imageFormatProperties.maxExtent.height < height) {
+		return 0;
+	}
+	return externalProperties.externalMemoryProperties.externalMemoryFeatures;
+}
+
 std::vector<uint64_t> Indium::DMABufImage::exportableModifiers(const std::shared_ptr<PrivateDevice>& device, VkFormat format, VkImageUsageFlags usage, uint32_t width, uint32_t height) {
 	std::vector<uint64_t> result;
 	if (!device->supportsDMABufExport() || !DynamicVK::vkGetPhysicalDeviceFormatProperties2.isAvailable() || !DynamicVK::vkGetPhysicalDeviceImageFormatProperties2.isAvailable()) {
@@ -115,34 +150,8 @@ std::vector<uint64_t> Indium::DMABufImage::exportableModifiers(const std::shared
 			continue;
 		}
 
-		VkPhysicalDeviceImageDrmFormatModifierInfoEXT modifierQuery {};
-		modifierQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT;
-		modifierQuery.drmFormatModifier = modifier.drmFormatModifier;
-		modifierQuery.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-		VkPhysicalDeviceExternalImageFormatInfo externalQuery {};
-		externalQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO;
-		externalQuery.pNext = &modifierQuery;
-		externalQuery.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-
-		VkPhysicalDeviceImageFormatInfo2 query {};
-		query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
-		query.pNext = &externalQuery;
-		query.format = format;
-		query.type = VK_IMAGE_TYPE_2D;
-		query.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-		query.usage = usage;
-
-		VkExternalImageFormatProperties externalProperties {};
-		externalProperties.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES;
-		VkImageFormatProperties2 imageProperties {};
-		imageProperties.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
-		imageProperties.pNext = &externalProperties;
-
-		if (DynamicVK::vkGetPhysicalDeviceImageFormatProperties2(device->physicalDevice(), &query, &imageProperties) != VK_SUCCESS
-			|| !(externalProperties.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)
-			|| imageProperties.imageFormatProperties.maxExtent.width < width
-			|| imageProperties.imageFormatProperties.maxExtent.height < height) {
+		if (!(imageDMABufFeatures(device, format, usage, width, height, modifier.drmFormatModifier) &
+			VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) {
 			continue;
 		}
 		result.push_back(modifier.drmFormatModifier);
@@ -150,7 +159,21 @@ std::vector<uint64_t> Indium::DMABufImage::exportableModifiers(const std::shared
 	return result;
 }
 
-std::unique_ptr<Indium::DMABufImage> Indium::DMABufImage::create(const std::shared_ptr<PrivateDevice>& device, const Descriptor& descriptor, std::string* failure) {
+std::unique_ptr<Indium::DMABufImage> Indium::DMABufImage::create(const std::shared_ptr<PrivateDevice>& device,
+	const Descriptor& descriptor, std::string* failure)
+{
+	return createAllocation(device, descriptor, false, failure);
+}
+
+std::unique_ptr<Indium::DMABufImage> Indium::DMABufImage::createForLinearVulkanPeer(const std::shared_ptr<PrivateDevice>& device,
+	const Descriptor& descriptor, std::string* failure)
+{
+	return createAllocation(device, descriptor, true, failure);
+}
+
+std::unique_ptr<Indium::DMABufImage> Indium::DMABufImage::createAllocation(const std::shared_ptr<PrivateDevice>& device,
+	const Descriptor& descriptor, bool vulkanPeerLinear, std::string* failure)
+{
 	const auto fail = [&](std::string why) -> std::unique_ptr<DMABufImage> {
 		if (failure) {
 			*failure = std::move(why);
@@ -172,15 +195,26 @@ std::unique_ptr<Indium::DMABufImage> Indium::DMABufImage::create(const std::shar
 		return fail("the importer offered no DRM format modifiers");
 	}
 
-	const auto offered = exportableModifiers(device, descriptor.format, descriptor.usage, descriptor.width, descriptor.height);
 	std::vector<uint64_t> common;
-	for (auto modifier: offered) {
-		if (std::find(descriptor.modifiers.begin(), descriptor.modifiers.end(), modifier) != descriptor.modifiers.end()) {
-			common.push_back(modifier);
+	if (vulkanPeerLinear) {
+		constexpr uint64_t linear = 0;
+		constexpr auto both = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+		if (std::find(descriptor.modifiers.begin(), descriptor.modifiers.end(), linear) == descriptor.modifiers.end() ||
+			!DynamicVK::vkGetPhysicalDeviceImageFormatProperties2.isAvailable() ||
+			(imageDMABufFeatures(device, descriptor.format, descriptor.usage, descriptor.width, descriptor.height, linear) & both) != both) {
+			return fail("the exact linear Vulkan image cannot be exported and imported");
 		}
-	}
-	if (common.empty()) {
-		return fail("no DRM format modifier is both exportable by Vulkan (" + std::to_string(offered.size()) + " offered) and importable (" + std::to_string(descriptor.modifiers.size()) + " offered)");
+		common.push_back(linear);
+	} else {
+		const auto offered = exportableModifiers(device, descriptor.format, descriptor.usage, descriptor.width, descriptor.height);
+		for (auto modifier: offered) {
+			if (std::find(descriptor.modifiers.begin(), descriptor.modifiers.end(), modifier) != descriptor.modifiers.end()) {
+				common.push_back(modifier);
+			}
+		}
+		if (common.empty()) {
+			return fail("no DRM format modifier is both exportable by Vulkan (" + std::to_string(offered.size()) + " offered) and importable (" + std::to_string(descriptor.modifiers.size()) + " offered)");
+		}
 	}
 
 	std::unique_ptr<DMABufImage> self(new DMABufImage(device));

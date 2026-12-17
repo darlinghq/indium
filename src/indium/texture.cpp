@@ -4,6 +4,7 @@
 #include <indium/buffer.private.hpp>
 #include <indium/view-formats.private.hpp>
 #include <indium/dynamic-vk.hpp>
+#include <indium/dmabuf-export.private.hpp>
 
 #include <stdexcept>
 #include <cstring>
@@ -524,12 +525,18 @@ namespace {
 	}
 }
 
-Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, const TextureDescriptor& descriptor, const DMABufImport* import, const BufferBacking* backing, const HeapBacking* heapBacking):
+Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, const TextureDescriptor& descriptor,
+	const DMABufImport* import, const BufferBacking* backing, const HeapBacking* heapBacking, PeerExport peerExport):
 	PrivateTexture(device),
 	_descriptor(descriptor)
 {
 	_storageMode = static_cast<StorageMode>((static_cast<size_t>(_descriptor.resourceOptions) >> 4) & 0xf);
 	_imported = import != nullptr;
+	const bool exportPeerImage = peerExport == PeerExport::LinearDMA;
+	const bool importPeerImage = import && import->vulkanPeerImage;
+	if (exportPeerImage || importPeerImage) {
+		_peerAdmission = std::make_unique<PeerTextureAdmission>(importPeerImage);
+	}
 	// a texture over a buffer's memory is ordered the way the buffer is, a heap's texture the way its heap is
 	if (backing) {
 		_hazardTrackingMode = backing->buffer->hazardTrackingMode();
@@ -585,7 +592,8 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		canBeLinear = false;
 	}
 
-	info.tiling = (descriptor.allowGPUOptimizedContents || !canBeLinear) ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR;
+	info.tiling = !exportPeerImage && (descriptor.allowGPUOptimizedContents || !canBeLinear) ?
+		VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR;
 
 	// A shadow texture is an optimal image of its own that is copied to and from the buffer around the encoders
 	// that use it (see BufferBacking); only a texture that shares the buffer's memory is a linear image.
@@ -660,7 +668,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 	}
 	// Views of other pixel formats of the same texel size need an image that may be viewed as them. An
 	// unspecified usage is not narrowed down, so it keeps that possibility open as well.
-	if (!import && isColor && _descriptor.sampleCount == 1 && !extendedRange
+	if (!import && !exportPeerImage && isColor && _descriptor.sampleCount == 1 && !extendedRange
 		&& ((descriptor.usage & TextureUsage::PixelFormatView) != TextureUsage::Unknown || descriptor.usage == TextureUsage::Unknown)) {
 		info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
 		_mutableFormat = true;
@@ -785,6 +793,40 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 			modifierInfo.pPlaneLayouts = &planeLayout;
 			info.pNext = &modifierInfo;
 		}
+	}
+
+	if (exportPeerImage) {
+		if (!canBeLinear || !isColor || DMABufImage::fourccForFormat(info.format) == 0) {
+			throw std::runtime_error("No linear DMA-BUF export for this texture format");
+		}
+		DMABufImage::Descriptor exportDescriptor {};
+		exportDescriptor.format = info.format;
+		exportDescriptor.width = info.extent.width;
+		exportDescriptor.height = info.extent.height;
+		exportDescriptor.usage = info.usage;
+		exportDescriptor.modifiers = { drmFormatModifierLinear };
+		std::string exportFailure;
+		_peerExport = DMABufImage::createForLinearVulkanPeer(_device, exportDescriptor, &exportFailure);
+		if (!_peerExport) {
+			throw std::runtime_error(exportFailure);
+		}
+		const auto& exported = _peerExport->exported();
+		const auto rowBytes = static_cast<uint64_t>(info.extent.width) * pixelFormatToByteCount(_descriptor.pixelFormat);
+		if (!rowBytes || exported.pitch < rowBytes || exported.offset > exported.size ||
+			rowBytes > exported.size - exported.offset ||
+			info.extent.height - 1 > (exported.size - exported.offset - rowBytes) / exported.pitch) {
+			throw std::runtime_error("The exported texture bytes do not fit its DMA-BUF layout (offset " +
+				std::to_string(exported.offset) + ", pitch " + std::to_string(exported.pitch) +
+				", allocation size " + std::to_string(exported.size) + ")");
+		}
+
+		_image = _peerExport->image();
+		_requiredSize = exported.size;
+		_hazardRange = HazardRange::memory(_peerExport->memory(), 0, exported.size);
+		const VkImageSubresourceRange range { imageAspect, 0, 1, 0, 1 };
+		initializeImageLayout(VK_IMAGE_LAYOUT_UNDEFINED, range);
+		initializeImageViews(range);
+		return;
 	}
 
 	// What the device reports a texture of this type, format, tiling and usage can be at most. A size beyond it is
@@ -996,7 +1038,40 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		_device->noteBufferShadowTexture();
 	}
 
-	// transition the image into the general layout
+	const VkImageSubresourceRange range {
+		imageAspect, 0, static_cast<uint32_t>(_descriptor.mipmapLevelCount),
+		0, static_cast<uint32_t>(_descriptor.arrayLength * (isCube ? 6 : 1)),
+	};
+	if (!isVulkanPeerImage()) {
+		initializeImageLayout(info.initialLayout, range);
+	}
+	initializeImageViews(range);
+}
+
+void Indium::ConcreteTexture::initializeImageViews(const VkImageSubresourceRange& range)
+{
+	VkImageViewCreateInfo info2 {};
+	info2.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	info2.image = _image;
+	info2.viewType = textureTypeToVkImageViewType(_descriptor.textureType);
+	info2.format = _device->textureVkFormat(_descriptor.pixelFormat);
+	info2.components.r = textureSwizzleToVkComponentSwizzle(_descriptor.swizzle.red);
+	info2.components.g = textureSwizzleToVkComponentSwizzle(_descriptor.swizzle.green);
+	info2.components.b = textureSwizzleToVkComponentSwizzle(_descriptor.swizzle.blue);
+	info2.components.a = textureSwizzleToVkComponentSwizzle(_descriptor.swizzle.alpha);
+	info2.subresourceRange = range;
+
+	if (DynamicVK::vkCreateImageView(_device->device(), &info2, nullptr, &_imageView) != VK_SUCCESS) {
+		// TODO
+		abort();
+	}
+
+	_sampledImageView = createSampledImageView(*_device, info2, _descriptor.pixelFormat, _descriptor.swizzle);
+	_faceArrayView = createFaceArrayView(*_device, info2, _descriptor.pixelFormat, _descriptor.swizzle);
+}
+
+void Indium::ConcreteTexture::initializeImageLayout(VkImageLayout initialLayout, const VkImageSubresourceRange& range)
+{
 	// the one-shot command pool is shared by every thread that uploads or reads back
 	std::unique_lock oneshotLock(_device->oneshotCommandPoolMutex());
 	VkCommandBufferAllocateInfo cmdBufAllocInfo {};
@@ -1021,16 +1096,12 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 	barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 	barrier.srcAccessMask = VK_ACCESS_NONE;
 	barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-	barrier.oldLayout = info.initialLayout;
+	barrier.oldLayout = initialLayout;
 	barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
 	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.image = _image;
-	barrier.subresourceRange.aspectMask = imageAspect;
-	barrier.subresourceRange.baseMipLevel = 0;
-	barrier.subresourceRange.levelCount = _descriptor.mipmapLevelCount;
-	barrier.subresourceRange.baseArrayLayer = 0;
-	barrier.subresourceRange.layerCount = _descriptor.arrayLength * (isCube ? 6 : 1);
+	barrier.subresourceRange = range;
 
 	DynamicVK::vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_NONE, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 
@@ -1064,26 +1135,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 
 	DynamicVK::vkFreeCommandBuffers(_device->device(), _device->oneshotCommandPool(), 1, &cmdBuf);
 	oneshotLock.unlock();
-
-	VkImageViewCreateInfo info2 {};
-	info2.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-	info2.image = _image;
-	info2.viewType = textureTypeToVkImageViewType(_descriptor.textureType);
-	info2.format = _device->textureVkFormat(_descriptor.pixelFormat);
-	info2.components.r = textureSwizzleToVkComponentSwizzle(_descriptor.swizzle.red);
-	info2.components.g = textureSwizzleToVkComponentSwizzle(_descriptor.swizzle.green);
-	info2.components.b = textureSwizzleToVkComponentSwizzle(_descriptor.swizzle.blue);
-	info2.components.a = textureSwizzleToVkComponentSwizzle(_descriptor.swizzle.alpha);
-	info2.subresourceRange = barrier.subresourceRange;
-
-	if (DynamicVK::vkCreateImageView(_device->device(), &info2, nullptr, &_imageView) != VK_SUCCESS) {
-		// TODO
-		abort();
-	}
-
-	_sampledImageView = createSampledImageView(*_device, info2, _descriptor.pixelFormat, _descriptor.swizzle);
-	_faceArrayView = createFaceArrayView(*_device, info2, _descriptor.pixelFormat, _descriptor.swizzle);
-};
+}
 
 // Imports the DMA-BUF as the dedicated memory of `_image` (VK_KHR_external_memory_fd,
 // VK_EXT_external_memory_dma_buf). The image is created with VK_IMAGE_LAYOUT_UNDEFINED, as external
@@ -1159,6 +1211,10 @@ Indium::ConcreteTexture::~ConcreteTexture() {
 		DynamicVK::vkDestroyImageView(_device->device(), _sampledImageView, nullptr);
 	}
 	DynamicVK::vkDestroyImageView(_device->device(), _imageView, nullptr);
+	if (_peerExport) {
+		// The backing owns the image, memory and export descriptor.
+		return;
+	}
 	DynamicVK::vkDestroyImage(_device->device(), _image, nullptr);
 	if (_allocation.memory != VK_NULL_HANDLE) {
 		_device->memoryPool().free(_device->device(), _allocation);
@@ -1223,7 +1279,7 @@ bool Indium::ConcreteTexture::allowGPUOptimizedContents() const {
 };
 
 bool Indium::ConcreteTexture::shareable() const {
-	return false;
+	return isVulkanPeerImage();
 };
 
 Indium::TextureSwizzleChannels Indium::ConcreteTexture::swizzle() const {

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <indium/peer-texture-admission.private.hpp>
+
 #include <vulkan/vulkan.h>
 
 #include <indium/texture.hpp>
@@ -16,6 +18,7 @@
 namespace Indium {
 	class PrivateCommandBuffer;
 	class ConcreteTexture;
+	class DMABufImage;
 
 	/**
 	 * An abstract base class for Indium textures.
@@ -370,6 +373,8 @@ namespace Indium {
 		bool _shadow = false;
 		// The memory of the image is an imported DMA-BUF, which other users of the buffer read and write directly.
 		bool _imported = false;
+		std::unique_ptr<PeerTextureAdmission> _peerAdmission;
+		std::unique_ptr<DMABufImage> _peerExport;
 		HazardTrackingMode _hazardTrackingMode = HazardTrackingMode::HazardTrackingModeTracked;
 		HazardRange _hazardRange;
 		VkDeviceSize _requiredSize = 0;
@@ -382,7 +387,15 @@ namespace Indium {
 			int fd;
 			uint64_t offset;
 			uint64_t bytesPerRow;
+			bool vulkanPeerImage = false;
 		};
+
+		bool isVulkanPeerImage() const { return !!_peerAdmission; }
+		PeerTextureAdmission& peerAdmission() const { return *_peerAdmission; }
+		// The backing and its borrowed fd live as long as this root texture. A
+		// transport must obtain its own descriptor before releasing the texture.
+		const DMABufImage* vulkanPeerExport() const { return _peerExport.get(); }
+		enum class PeerExport { None, LinearDMA };
 
 		// The rows of a buffer as the pixels of a texture (see Buffer::newTexture()).
 		// With `shadow`, the texture is an image of its own that is kept equal to the buffer by copying around the
@@ -408,11 +421,15 @@ namespace Indium {
 		// With `import`, the texture's storage is imported instead of allocated, with `backing` it is the
 		// memory of a buffer, and with `heapBacking` it is a range of a heap's memory; every failure to create
 		// it throws std::runtime_error.
-		ConcreteTexture(std::shared_ptr<PrivateDevice> device, const TextureDescriptor& descriptor, const DMABufImport* import = nullptr, const BufferBacking* backing = nullptr, const HeapBacking* heapBacking = nullptr);
+		ConcreteTexture(std::shared_ptr<PrivateDevice> device, const TextureDescriptor& descriptor,
+		                const DMABufImport* import = nullptr, const BufferBacking* backing = nullptr,
+		                const HeapBacking* heapBacking = nullptr, PeerExport peerExport = PeerExport::None);
 		virtual ~ConcreteTexture();
 
 	private:
 		bool importMemory(const DMABufImport& import, const VkMemoryRequirements& reqs);
+		void initializeImageLayout(VkImageLayout initialLayout, const VkImageSubresourceRange& range);
+		void initializeImageViews(const VkImageSubresourceRange& range);
 
 	public:
 

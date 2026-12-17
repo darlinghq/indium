@@ -471,6 +471,7 @@ void Indium::PrivateBlitCommandEncoder::synchronize(const std::shared_ptr<Textur
 		throw std::invalid_argument("synchronize of a texture from another device");
 	}
 	cmdbuf->retainResource(privateTexture);
+	cmdbuf->noteTextureReference(privateTexture);
 	useTexture(*cmdbuf, privateTexture, false);
 	flushUses(*cmdbuf);
 	hostReadBarrier(cmdbuf->commandBuffer());
