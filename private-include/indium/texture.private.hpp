@@ -107,6 +107,27 @@ namespace Indium {
 		virtual VkImageView sampledImageView() { return imageView(); }
 
 		/**
+		 * The view to bind for a shader that writes the texture as a storage image. Vulkan has no storage image of
+		 * an sRGB format, so an sRGB texture that shaders may write is an image of its UNORM sibling format (see
+		 * `storesSrgb()`) and this is its view in that format; any other texture is written through `imageView()`.
+		 */
+		virtual VkImageView storageImageView() { return imageView(); }
+
+		/**
+		 * Whether the texture has an sRGB pixel format and a shader writes it through `storageImageView()`, which
+		 * has the UNORM format: the shader has to encode the values it writes (the sRGB write flag of the
+		 * per-draw texture flags).
+		 */
+		virtual bool storesSrgb() { return false; }
+
+		/**
+		 * The usage a view of the image in another format has to be restricted to (VkImageViewUsageCreateInfo), or 0
+		 * when it need not be. It is the image's usage without the storage bit when the image is the UNORM sibling of an
+		 * sRGB texture that shaders write, as the sRGB format cannot be a storage image.
+		 */
+		virtual VkImageUsageFlags viewUsageWithoutStorage() { return 0; }
+
+		/**
 		 * The view to bind for a TextureAccessType::Fetch binding: `sampledImageView()`, except that a cube
 		 * or cube array is viewed as the 2D array of its faces, as an image fetch takes no cube image.
 		 */
@@ -263,6 +284,7 @@ namespace Indium {
 		virtual VkImageLayout imageLayout() override;
 		virtual VkFormat imageFormat() override;
 		virtual bool imageIsMutableFormat() override;
+		virtual VkImageUsageFlags viewUsageWithoutStorage() override { return _original->viewUsageWithoutStorage(); }
 		virtual bool canBeInputAttachment() override;
 		virtual HazardRange hazardRange() override { return _original->hazardRange(); }
 		virtual HazardTrackingMode hazardTrackingMode() const override { return _original->hazardTrackingMode(); }
@@ -357,6 +379,11 @@ namespace Indium {
 		VkImageView _imageView = VK_NULL_HANDLE;
 		VkImageView _sampledImageView = VK_NULL_HANDLE;
 		VkImageView _faceArrayView = VK_NULL_HANDLE;
+		// an sRGB texture that shaders write: the image has the UNORM format of the same layout, which Vulkan can
+		// use as a storage image, and the sRGB views are restricted to the other usages
+		VkImageView _storageImageView = VK_NULL_HANDLE;
+		VkFormat _storageImageFormat = VK_FORMAT_UNDEFINED;
+		VkImageUsageFlags _imageUsage = 0;
 		VkDeviceMemory _memory = VK_NULL_HANDLE;
 		StorageMode _storageMode;
 		MemoryPool::Allocation _allocation;
@@ -448,6 +475,9 @@ namespace Indium {
 		virtual TextureSwizzleChannels swizzle() const override;
 
 		virtual VkImageView imageView() override;
+		virtual VkImageView storageImageView() override { return _storageImageView ? _storageImageView : _imageView; }
+		virtual bool storesSrgb() override { return _storageImageView != VK_NULL_HANDLE; }
+		virtual VkImageUsageFlags viewUsageWithoutStorage() override { return _storageImageFormat != VK_FORMAT_UNDEFINED ? _imageUsage & ~VK_IMAGE_USAGE_STORAGE_BIT : 0; }
 		virtual VkImageView sampledImageView() override;
 		virtual VkImageView fetchImageView() override;
 		virtual VkImage image() override;

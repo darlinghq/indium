@@ -717,6 +717,8 @@ bool Indium::PrivateRenderCommandEncoder::updateBindings() {
 	std::array<VkDescriptorSet, 2> descriptorSets = createDescriptorSets(_privatePSO->descriptorSetLayouts().layouts, _descriptorPools, _privateDevice, { _functionResources[0], _functionResources[1] }, { _privatePSO->vertexFunctionInfo(), _privatePSO->fragmentFunctionInfo() }, _keepAliveBuffers, _scratch, &colorTextures);
 
 	DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, _privatePSO->pipelineLayout(), 0, descriptorSets.size(), descriptorSets.data(), 0, nullptr);
+	pushTextureFlags(buf->commandBuffer(), _privatePSO->pipelineLayout(), VK_SHADER_STAGE_VERTEX_BIT, _privatePSO->vertexFunctionInfo(), _functionResources[0]);
+	pushTextureFlags(buf->commandBuffer(), _privatePSO->pipelineLayout(), VK_SHADER_STAGE_FRAGMENT_BIT, _privatePSO->fragmentFunctionInfo(), _functionResources[1]);
 
 	const auto& vertexInputBindings = _privatePSO->vertexInputBindings();
 	const auto& fallbackSafe = _privatePSO->vertexInputFallbackSafe();

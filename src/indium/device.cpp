@@ -1772,6 +1772,24 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				functionInfo.numSamplesSpecializationID = id;
 			}
 
+			if (auto flags = functionReflection.textureFlags) {
+				// the two vectors are 16 bytes each, inside the range, and do not overlap; Vulkan wants whole words
+				const uint32_t vectorBytes = 16;
+				const auto inside = [&](uint32_t offset) {
+					return offset % 4 == 0 && offset >= flags->pushConstantOffset
+						&& offset - flags->pushConstantOffset <= flags->pushConstantSize
+						&& flags->pushConstantSize - (offset - flags->pushConstantOffset) >= vectorBytes;
+				};
+				if (flags->pushConstantOffset % 4 != 0 || flags->pushConstantSize % 4 != 0 || !inside(flags->nullMaskOffset) || !inside(flags->srgbWriteMaskOffset)
+					|| (flags->nullMaskOffset < flags->srgbWriteMaskOffset ? flags->srgbWriteMaskOffset - flags->nullMaskOffset : flags->nullMaskOffset - flags->srgbWriteMaskOffset) < vectorBytes) {
+					return fail("function '" + name + "' has texture flags that do not fit its push constant range");
+				}
+				if (flags->pushConstantOffset + flags->pushConstantSize > properties().limits.maxPushConstantsSize) {
+					return fail("function '" + name + "' has texture flags beyond the push constants the device allows");
+				}
+				functionInfo.textureFlags = flags;
+			}
+
 			if (!functionReflection.threadgroupArguments.empty() && functionReflection.functionType != FunctionType::Kernel) {
 				return fail("function '" + name + "' is not a kernel and has threadgroup memory arguments");
 			}
