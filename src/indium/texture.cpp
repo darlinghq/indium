@@ -723,8 +723,15 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 	// (mtl_resources.mm, Texture::MakeTexture), so creating such a texture succeeds on macOS; the Metal
 	// documentation does not say that it fails. Not observed on a Mac (no Metal device was available).
 	// Test: multisample-shader-write in indium's tests
+	// QUIRK: a depth or stencil texture created with ShaderWrite usage is made, without that usage, instead of being
+	// refused. No shader writes a depth or stencil image as a storage image (Metal lists the depth and stencil
+	// formats as not writable), so the bit can only be a default of the application. Evidence (tier 5, inference):
+	// Apple's Chess sample (the Metal renderer of Chess 3.18) sets ShaderWrite in the usage of the depth texture of
+	// its MTKView and runs on macOS, so creating such a texture succeeds there; the Metal documentation does not say
+	// that it fails. Not observed on a Mac (no Metal device was available).
+	// Test: depth-shader-write in indium's tests
 	const bool multisample = _descriptor.sampleCount > 1;
-	if ((descriptor.usage & TextureUsage::ShaderWrite) != TextureUsage::Unknown && !compressedFormat && !multisample) {
+	if ((descriptor.usage & TextureUsage::ShaderWrite) != TextureUsage::Unknown && !compressedFormat && !multisample && !isDepthStencil) {
 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 	} else if (unknownUsage && _descriptor.sampleCount == 1 && (_descriptor.pixelFormat != PixelFormat::A8Unorm || _device->nativeA8UnormEnabled()) && (features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
