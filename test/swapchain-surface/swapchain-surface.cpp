@@ -8,6 +8,7 @@
 
 #include <indium-kit/layer.hpp>
 #include <indium/device.hpp>
+#include <indium/dynamic-vk.hpp>
 #include <indium/init.hpp>
 #include <indium/indium.hpp>
 #include <indium/texture.hpp>
@@ -25,6 +26,15 @@
 namespace {
 
 unsigned failures = 0;
+
+// counts the swapchains the layer makes
+PFN_vkCreateSwapchainKHR createSwapchainFunction = nullptr;
+std::atomic<unsigned> swapchainCreations {0};
+
+VkResult countingCreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks* allocator, VkSwapchainKHR* swapchain) {
+	swapchainCreations.fetch_add(1);
+	return createSwapchainFunction(device, info, allocator, swapchain);
+}
 
 void report(bool ok, const char* what) {
 	std::printf("%s %s\n", ok ? "PASS" : "FAIL", what);
@@ -203,6 +213,53 @@ int main(int argc, char** argv) {
 		if (again) {
 			clearAndPresent(queue, again, validatePresent);
 		}
+	}
+
+	// A view asks for a drawable on every frame and presents only the frames it has drawn. A drawable that is
+	// dropped without being presented gives its image back to the layer; the swapchain must not be replaced
+	// for it (replacing it on every frame stalls the device and, on Wayland, loses the frame on display).
+	if (Indium::DynamicVK::vkCreateSwapchainKHR.resolve()) {
+		createSwapchainFunction = reinterpret_cast<PFN_vkCreateSwapchainKHR>(Indium::DynamicVK::vkCreateSwapchainKHR.pointer);
+		Indium::DynamicVK::vkCreateSwapchainKHR.pointer = reinterpret_cast<void*>(countingCreateSwapchain);
+
+		layer->setImageCount(3);
+		auto first = layer->nextDrawable(2000000000ULL);
+		if (first) {
+			clearAndPresent(queue, first, validatePresent);
+		}
+		first = nullptr;
+
+		const unsigned before = swapchainCreations.load();
+		bool available = true;
+		for (int i = 0; i < 60; ++i) {
+			auto dropped = layer->nextDrawable(2000000000ULL);
+			available = available && dropped != nullptr;
+		}
+		report(available, "a drawable is available after each of 60 dropped unpresented ones");
+		report(swapchainCreations.load() == before, "dropping unpresented drawables does not replace the swapchain");
+
+		// several dropped at once: each image comes back, and they are all different images again
+		{
+			auto a = layer->nextDrawable(2000000000ULL);
+			auto b = layer->nextDrawable(2000000000ULL);
+			report(a != nullptr && b != nullptr, "two drawables are held");
+			a = nullptr;
+			b = nullptr;
+			auto c = layer->nextDrawable(2000000000ULL);
+			auto d = layer->nextDrawable(2000000000ULL);
+			report(c != nullptr && d != nullptr && c != d, "two drawables are available after dropping two");
+			report(swapchainCreations.load() == before, "dropping two drawables does not replace the swapchain either");
+			if (c) {
+				clearAndPresent(queue, c, validatePresent);
+			}
+		}
+
+		auto last = layer->nextDrawable(2000000000ULL);
+		report(last != nullptr, "a drawable can still be presented afterwards");
+		if (last) {
+			clearAndPresent(queue, last, validatePresent);
+		}
+		Indium::DynamicVK::vkCreateSwapchainKHR.pointer = reinterpret_cast<void*>(createSwapchainFunction);
 	}
 
 	// the window is resized: the images follow it

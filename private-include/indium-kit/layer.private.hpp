@@ -52,6 +52,10 @@ namespace IndiumKit {
 		Indium::PixelFormat pixelFormat = Indium::PixelFormat::BGRA8Unorm;
 		VkColorSpaceKHR colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 		bool framebufferOnly = true;
+		// Made because the previous swapchain was reported as suboptimal. If the surface still reports this one as
+		// suboptimal, it cannot do better (a surface that never matches the swapchain exactly), and replacing the
+		// swapchain again on each frame would not help.
+		bool replacesSuboptimal = false;
 
 		// A layer in an extended-range pixel format (see indium/extended-range.private.hpp) has no swapchain image of
 		// its format: it renders to a texture of its own for each image and converts that into the image when presenting.
@@ -125,6 +129,18 @@ namespace IndiumKit {
 		std::mutex _stateMutex;
 		std::shared_ptr<SwapchainState> _state;
 		bool _outdated = false;
+		// the swapchain is outdated only because presentation reported it as suboptimal
+		bool _outdatedBySuboptimal = false;
+
+		// Images of drawables that were dropped without being presented. The presentation engine has no use for an
+		// image that was acquired and not presented, and cannot take it back, so the next drawables are made of these
+		// images again instead of acquiring others (see returnImage()). Guarded by _stateMutex; only images of the
+		// current swapchain are kept.
+		struct ReturnedImage {
+			std::shared_ptr<SwapchainState> state;
+			uint32_t index;
+		};
+		std::vector<ReturnedImage> _returnedImages;
 
 		// An image that has been acquired from the swapchain but is not usable yet (the presentation engine still
 		// holds it), which the next nextDrawable() call goes on waiting for; see nextDrawable().
@@ -223,7 +239,13 @@ namespace IndiumKit {
 		// Whether `state` is the layer's current swapchain, not one that a resize or a setting replaced.
 		bool isCurrent(const std::shared_ptr<SwapchainState>& state);
 
-		// Called when presentation reported the swapchain as out of date or suboptimal.
+		// Called when presentation reported the swapchain as out of date.
 		void markOutdated(const std::shared_ptr<SwapchainState>& state);
+
+		// Called when presentation reported the swapchain as suboptimal: it is replaced once, to match the surface.
+		void markSuboptimal(const std::shared_ptr<SwapchainState>& state);
+
+		// Called when a drawable was dropped without being presented: its image can be used for another drawable.
+		void returnImage(const std::shared_ptr<SwapchainState>& state, uint32_t index);
 	};
 };
