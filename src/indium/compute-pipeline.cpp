@@ -82,6 +82,14 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 	layoutInfo.setLayoutCount = _descriptorSetLayouts.layouts.size();
 	layoutInfo.pSetLayouts = _descriptorSetLayouts.layouts.data();
 
+	// the per-draw texture flags, when the kernel reads them (see FunctionReflection::textureFlags)
+	VkPushConstantRange pushRange {};
+	if (auto flags = functionInfo().textureFlags) {
+		pushRange = { VK_SHADER_STAGE_COMPUTE_BIT, flags->pushConstantOffset, flags->pushConstantSize };
+		layoutInfo.pushConstantRangeCount = 1;
+		layoutInfo.pPushConstantRanges = &pushRange;
+	}
+
 	if (DynamicVK::vkCreatePipelineLayout(_privateDevice->device(), &layoutInfo, nullptr, &_layout) != VK_SUCCESS) {
 		// TODO
 		abort();

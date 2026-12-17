@@ -87,6 +87,8 @@ namespace Indium {
 		std::optional<std::array<uint32_t, 3>> gridSizeSpecializationIDs;
 		// see FunctionReflection::numSamplesSpecializationID
 		std::optional<uint32_t> numSamplesSpecializationID;
+		// see FunctionReflection::textureFlags
+		std::optional<FunctionReflection::TextureFlags> textureFlags;
 		// see FunctionReflection::threadgroupArguments
 		std::vector<ThreadgroupArgumentInfo> threadgroupArguments;
 		// see FunctionReflection::maxTotalThreadsPerThreadgroup

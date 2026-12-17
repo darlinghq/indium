@@ -415,6 +415,24 @@ namespace Indium {
 		std::optional<uint32_t> numSamplesSpecializationID;
 
 		/**
+		 * Where the function reads the per-draw texture flags that tell it which of its texture arguments are unbound
+		 * (MSL's is_null_texture) and which of the textures it writes are sRGB and have to be written encoded: two
+		 * 128-bit vectors with one bit per Metal texture index (0 to 127), in a push constant block. The function
+		 * has none when it neither tests a texture for null nor writes a colour texture. The encoder writes the
+		 * block before each draw or dispatch.
+		 */
+		struct TextureFlags {
+			/// The byte offset and size of the push constant range of the function's stage.
+			uint32_t pushConstantOffset = 0;
+			uint32_t pushConstantSize = 0;
+			/// The byte offsets, from the start of the push constants, of the vector of bits that say a texture index
+			/// has no texture bound, and of the one that says the texture bound for writing is sRGB. Each is 16 bytes.
+			uint32_t nullMaskOffset = 0;
+			uint32_t srgbWriteMaskOffset = 0;
+		};
+		std::optional<TextureFlags> textureFlags;
+
+		/**
 		 * For a kernel only: its threadgroup memory arguments. Their indices must be distinct, and their
 		 * SpecIds distinct from each other and from the ids above, and not 0 to 2.
 		 */
