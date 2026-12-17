@@ -1869,6 +1869,67 @@ std::shared_ptr<Indium::Texture> Indium::PrivateDevice::newTextureWithDMABuf(con
 	}
 };
 
+std::shared_ptr<Indium::Texture> Indium::PrivateDevice::newVulkanPeerTextureWithExport(const TextureDescriptor& descriptor, std::string* error)
+{
+	if (error) {
+		error->clear();
+	}
+	const auto storageMode = static_cast<StorageMode>((static_cast<size_t>(descriptor.resourceOptions) >> 4) & 0xf);
+	constexpr auto maximumDimension = std::numeric_limits<uint32_t>::max();
+	if (storageMode != StorageMode::Private || descriptor.textureType != TextureType::e2D ||
+		descriptor.depth != 1 || descriptor.arrayLength != 1 || descriptor.sampleCount != 1 ||
+		descriptor.mipmapLevelCount != 1 || !descriptor.width || !descriptor.height ||
+		descriptor.width > maximumDimension || descriptor.height > maximumDimension ||
+		(descriptor.usage & TextureUsage::PixelFormatView) != TextureUsage::Unknown) {
+		if (error) {
+			*error = "The descriptor is not a private single-plane linear texture";
+		}
+		return nullptr;
+	}
+	if (!supportsDMABufExport()) {
+		if (error) {
+			*error = "The device does not support DMA-BUF and SYNC_FD export";
+		}
+		return nullptr;
+	}
+	ensureLogicalDevice();
+	try {
+		return std::make_shared<ConcreteTexture>(shared_from_this(), descriptor,
+			nullptr, nullptr, nullptr, ConcreteTexture::PeerExport::LinearDMA);
+	} catch (const std::runtime_error& failure) {
+		if (error) {
+			*error = failure.what();
+		}
+		return nullptr;
+	}
+}
+
+std::shared_ptr<Indium::Texture> Indium::PrivateDevice::newVulkanPeerTextureWithDMABuf(
+	const TextureDescriptor& descriptor, int fd, uint64_t offset, uint64_t bytesPerRow)
+{
+	const auto storageMode = static_cast<StorageMode>((static_cast<size_t>(descriptor.resourceOptions) >> 4) & 0xf);
+	const auto pixelBytes = pixelFormatToByteCount(descriptor.pixelFormat);
+	constexpr auto maximumDimension = std::numeric_limits<uint32_t>::max();
+	if (fd < 0 || !supportsDMABufExport() || storageMode != StorageMode::Private ||
+		!pixelBytes || !descriptor.width || !descriptor.height ||
+		descriptor.width > maximumDimension || descriptor.height > maximumDimension) {
+		return nullptr;
+	}
+	const uint64_t rowBytes = static_cast<uint64_t>(descriptor.width) * pixelBytes;
+	constexpr auto maximumOffset = std::numeric_limits<uint64_t>::max();
+	if (bytesPerRow < rowBytes || offset > maximumOffset - rowBytes ||
+		descriptor.height - 1 > (maximumOffset - offset - rowBytes) / bytesPerRow) {
+		return nullptr;
+	}
+	ensureLogicalDevice();
+	ConcreteTexture::DMABufImport import { fd, offset, bytesPerRow, true };
+	try {
+		return std::make_shared<ConcreteTexture>(shared_from_this(), descriptor, &import);
+	} catch (const std::runtime_error&) {
+		return nullptr;
+	}
+}
+
 std::shared_ptr<Indium::SamplerState> Indium::PrivateDevice::newSamplerState(const SamplerDescriptor& descriptor) {
 	ensureLogicalDevice();
 	return std::make_shared<PrivateSamplerState>(shared_from_this(), descriptor);

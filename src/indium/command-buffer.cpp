@@ -9,9 +9,12 @@
 #include <indium/compute-command-encoder.private.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <indium/event.private.hpp>
+#include <indium/external-image-ownership.private.hpp>
 
 #include <algorithm>
 #include <condition_variable>
+#include <fcntl.h>
+#include <unistd.h>
 
 // a view and the texture it was made from are one image
 static std::shared_ptr<Indium::Texture> rootTexture(std::shared_ptr<Indium::Texture> texture) {
@@ -259,6 +262,59 @@ void Indium::PrivateCommandBuffer::addEventOperation(const std::shared_ptr<Event
 	_eventOperations.push_back(EventOperation { eventBase->core(), value, signal, _finishedSegments.size() });
 };
 
+std::shared_ptr<Indium::ConcreteTexture> Indium::PrivateCommandBuffer::peerImage(const std::shared_ptr<Texture>& texture) const
+{
+	if (!texture) {
+		return nullptr;
+	}
+	auto image = std::dynamic_pointer_cast<ConcreteTexture>(rootTexture(texture));
+	return image && image->device() == _privateDevice && image->isVulkanPeerImage() ? image : nullptr;
+}
+
+bool Indium::PrivateCommandBuffer::waitForExternalTexture(const std::shared_ptr<Texture>& texture, int syncFd)
+{
+	std::scoped_lock lock(_mutex);
+	auto image = peerImage(texture);
+	if (_committed || !image || syncFd < -1 ||
+		std::any_of(_externalAcquires.begin(), _externalAcquires.end(),
+			[&](const auto& entry) { return entry.image == image; })) {
+		return false;
+	}
+
+	auto semaphore = _privateDevice->getWrappedBinarySemaphore();
+	int duplicate = syncFd < 0 ? -1 : fcntl(syncFd, F_DUPFD_CLOEXEC, 0);
+	if (syncFd >= 0 && duplicate < 0) {
+		return false;
+	}
+	if (!_privateDevice->importSemaphoreSyncFd(semaphore->semaphore, duplicate)) {
+		if (duplicate >= 0) {
+			close(duplicate);
+		}
+		return false;
+	}
+	_externalAcquires.push_back({ image, semaphore, {} });
+	_retainedResources.push_back(std::move(image));
+	_retainedSemaphores.push_back(std::move(semaphore));
+	return true;
+}
+
+bool Indium::PrivateCommandBuffer::signalExternalTexture(const std::shared_ptr<Texture>& texture, ExternalTextureSignal signal)
+{
+	std::scoped_lock lock(_mutex);
+	auto image = peerImage(texture);
+	if (_committed || !image || !signal ||
+		std::any_of(_externalReleases.begin(), _externalReleases.end(),
+			[&](const auto& entry) { return entry.image == image; })) {
+		return false;
+	}
+
+	auto semaphore = _privateDevice->getWrappedBinarySemaphore(SemaphoreExportKind::SyncFd);
+	_externalReleases.push_back({ image, semaphore, std::move(signal) });
+	_retainedResources.push_back(std::move(image));
+	_retainedSemaphores.push_back(std::move(semaphore));
+	return true;
+}
+
 void Indium::PrivateCommandBuffer::commit() {
 	// buffers that stand in for the caller's memory take the bytes it holds now
 	_privateDevice->syncShadowBuffers(true);
@@ -423,16 +479,23 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
 	// What this command buffer presents is taken here, while the mutex is held, and not when the submission is finished
 	// below: retire() clears _drawablesToPresent, and the drawables have to survive until they have been presented.
 	auto drawablesToPresent = _drawablesToPresent;
+	auto externalReleases = std::move(_externalReleases);
 	_submission.reset();
 
 	queueLock.unlock();
 	lock.unlock();
 
-	afterSubmit.push_back([self, readWriteTextures = std::move(readWriteTextures), presentationSemaphores = std::move(presentationSemaphores), drawablesToPresent = std::move(drawablesToPresent)]() {
+	afterSubmit.push_back([self, readWriteTextures = std::move(readWriteTextures), presentationSemaphores = std::move(presentationSemaphores), drawablesToPresent = std::move(drawablesToPresent),
+		externalReleases = std::move(externalReleases)]() {
 		if (beforeFinishSubmissionForTests) {
 			beforeFinishSubmissionForTests();
 		}
 		self->finishSubmission(readWriteTextures, presentationSemaphores, drawablesToPresent);
+		for (const auto& release: externalReleases) {
+			int descriptor = -1;
+			const bool exported = self->_privateDevice->exportSemaphoreSyncFd(release.semaphore->semaphore, descriptor);
+			release.signal(exported ? std::optional<int>(descriptor) : std::nullopt);
+		}
 	});
 	return true;
 };
@@ -610,6 +673,7 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 
 	batches.front().waits.insert(batches.front().waits.begin(), waitInfos.begin(), waitInfos.end());
 	batches.back().signals.insert(batches.back().signals.end(), signalInfos.begin(), signalInfos.end());
+	appendExternalTransfers(submission);
 
 	// the queue watches this signal of the last batch (see commit() for why it comes after the others): its
 	// timeline semaphore reaches the value once the GPU has finished the command buffer
@@ -632,6 +696,54 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 
 	_submission = std::move(submissionPtr);
 };
+
+void Indium::PrivateCommandBuffer::appendExternalTransfers(Submission& submission)
+{
+	if (_externalAcquires.empty() && _externalReleases.empty()) {
+		return;
+	}
+
+	constexpr ExternalImageOwnership ownership { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+	constexpr auto stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+	constexpr auto access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+	const auto family = *_privateDevice->graphicsQueueFamilyIndex();
+	const auto record = [&](const std::vector<ExternalTextureTransfer>& transfers,
+	                        std::vector<VkSemaphoreSubmitInfo>& signals, bool release) {
+		const auto segment = newSegment();
+		std::vector<VkImageMemoryBarrier2> barriers;
+		barriers.reserve(transfers.size());
+		for (const auto& transfer: transfers) {
+			const auto image = transfer.image->image();
+			barriers.push_back(release ? ownership.release(image, family, stage, access) :
+				ownership.acquire(image, family, stage, access));
+			VkSemaphoreSubmitInfo signal {};
+			signal.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+			signal.semaphore = transfer.semaphore->semaphore;
+			signal.stageMask = stage;
+			signals.push_back(signal);
+		}
+		VkDependencyInfo dependency {};
+		dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+		dependency.pImageMemoryBarriers = barriers.data();
+		DynamicVK::vkCmdPipelineBarrier2(segment, &dependency);
+		if (DynamicVK::vkEndCommandBuffer(segment) != VK_SUCCESS) {
+			abort();
+		}
+		return VkCommandBufferSubmitInfo { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, segment, 0 };
+	};
+
+	if (!_externalAcquires.empty()) {
+		auto& batch = submission.batches.front();
+		const auto acquire = record(_externalAcquires, batch.waits, false);
+		batch.commandBuffers.insert(batch.commandBuffers.begin(), acquire);
+		_externalAcquires.clear();
+	}
+	if (!_externalReleases.empty()) {
+		auto& batch = submission.batches.back();
+		batch.commandBuffers.push_back(record(_externalReleases, batch.signals, true));
+	}
+}
 
 void Indium::PrivateCommandBuffer::finishSubmission(const std::vector<std::shared_ptr<Texture>>& readWriteTextures, const std::vector<std::shared_ptr<BinarySemaphore>>& presentationSemaphores, const std::vector<std::shared_ptr<Drawable>>& drawablesToPresent) {
 	// now that the binary semaphore signals are pending, we can allow them to be used

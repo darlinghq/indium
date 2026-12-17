@@ -14,12 +14,14 @@
 #include <memory>
 #include <mutex>
 #include <condition_variable>
+#include <optional>
 
 namespace Indium {
 	class PrivateBuffer;
 	class PrivateCommandQueue;
 	class PrivateDevice;
 	class PipelineTimer;
+	class ConcreteTexture;
 
 	class PrivateCommandBuffer: public CommandBuffer, public std::enable_shared_from_this<PrivateCommandBuffer> {
 	private:
@@ -54,6 +56,22 @@ namespace Indium {
 
 		virtual void encodeSignalEvent(const std::shared_ptr<Event>& event, uint64_t value) override;
 		virtual void encodeWaitForEvent(const std::shared_ptr<Event>& event, uint64_t value) override;
+
+		/**
+		 * Acquire an opted-in peer image before the first command in this buffer. The descriptor
+		 * is borrowed (-1 is a completed sync file); its duplicate is imported for the queue wait.
+		 * The caller orders peer release, validates device identity and relinquishes local access
+		 * after scheduling a release. Views are normalized to their root image.
+		 */
+		bool waitForExternalTexture(const std::shared_ptr<Texture>& texture, int syncFd);
+
+		/**
+		 * Release an opted-in peer image after the last command in this buffer. After submission
+		 * the callback receives an owned sync-file descriptor, -1 if already complete, or
+		 * nullopt on export failure. It runs on the submission thread and must not throw.
+		 */
+		using ExternalTextureSignal = std::function<void(std::optional<int>)>;
+		bool signalExternalTexture(const std::shared_ptr<Texture>& texture, ExternalTextureSignal signal);
 
 		virtual void enqueue() override;
 		virtual void commit() override;
@@ -199,7 +217,17 @@ namespace Indium {
 		};
 		std::unique_ptr<Submission> _submission;
 
+		struct ExternalTextureTransfer {
+			std::shared_ptr<ConcreteTexture> image;
+			std::shared_ptr<BinarySemaphore> semaphore;
+			ExternalTextureSignal signal;
+		};
+		std::vector<ExternalTextureTransfer> _externalAcquires;
+		std::vector<ExternalTextureTransfer> _externalReleases;
+		std::shared_ptr<ConcreteTexture> peerImage(const std::shared_ptr<Texture>& texture) const;
+
 		void prepareSubmission();
+		void appendExternalTransfers(Submission& submission);
 		void freeSegments(VkCommandPool pool, const std::vector<VkCommandBuffer>& segments);
 		/** Runs on the submission thread right after the last batch has been submitted. */
 		void finishSubmission(const std::vector<std::shared_ptr<Texture>>& readWriteTextures, const std::vector<std::shared_ptr<BinarySemaphore>>& presentationSemaphores, const std::vector<std::shared_ptr<Drawable>>& drawablesToPresent);

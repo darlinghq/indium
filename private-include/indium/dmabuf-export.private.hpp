@@ -65,6 +65,10 @@ namespace Indium {
 		 */
 		static std::unique_ptr<DMABufImage> create(const std::shared_ptr<PrivateDevice>& device, const Descriptor& descriptor, std::string* failure);
 
+		// Queries exact linear image import and export capability for a Vulkan peer.
+		static std::unique_ptr<DMABufImage> createForLinearVulkanPeer(const std::shared_ptr<PrivateDevice>& device,
+		                                                            const Descriptor& descriptor, std::string* failure);
+
 		~DMABufImage();
 		DMABufImage(const DMABufImage&) = delete;
 		DMABufImage& operator=(const DMABufImage&) = delete;
@@ -74,6 +78,8 @@ namespace Indium {
 		const Export& exported() const { return _export; }
 
 	private:
+		static std::unique_ptr<DMABufImage> createAllocation(const std::shared_ptr<PrivateDevice>& device,
+			const Descriptor& descriptor, bool vulkanPeerLinear, std::string* failure);
 		DMABufImage(std::shared_ptr<PrivateDevice> device): _device(std::move(device)) {}
 
 		std::shared_ptr<PrivateDevice> _device;
