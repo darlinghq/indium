@@ -1,5 +1,7 @@
 #pragma once
 
+#include <indium/peer-texture-admission.private.hpp>
+
 #include <vulkan/vulkan.h>
 
 #include <indium/texture.hpp>
@@ -371,7 +373,7 @@ namespace Indium {
 		bool _shadow = false;
 		// The memory of the image is an imported DMA-BUF, which other users of the buffer read and write directly.
 		bool _imported = false;
-		bool _vulkanPeerImage = false;
+		std::unique_ptr<PeerTextureAdmission> _peerAdmission;
 		std::unique_ptr<DMABufImage> _peerExport;
 		HazardTrackingMode _hazardTrackingMode = HazardTrackingMode::HazardTrackingModeTracked;
 		HazardRange _hazardRange;
@@ -388,7 +390,8 @@ namespace Indium {
 			bool vulkanPeerImage = false;
 		};
 
-		bool isVulkanPeerImage() const { return _vulkanPeerImage; }
+		bool isVulkanPeerImage() const { return !!_peerAdmission; }
+		PeerTextureAdmission& peerAdmission() const { return *_peerAdmission; }
 		// The backing and its borrowed fd live as long as this root texture. A
 		// transport must obtain its own descriptor before releasing the texture.
 		const DMABufImage* vulkanPeerExport() const { return _peerExport.get(); }

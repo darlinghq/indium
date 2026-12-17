@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <map>
 #include <unordered_set>
 #include <fcntl.h>
 #include <unistd.h>
@@ -105,7 +106,16 @@ void Indium::PrivateCommandBuffer::noteTextureReference(const std::shared_ptr<Te
 		return;
 	}
 	std::scoped_lock lock(_mutex);
-	_referencedTextureRoots.emplace(rootTexture(texture));
+	recordTextureRoot(texture);
+}
+
+void Indium::PrivateCommandBuffer::recordTextureRoot(const std::shared_ptr<Texture>& texture)
+{
+	auto root = rootTexture(texture);
+	_referencedTextureRoots.emplace(root);
+	if (auto image = std::dynamic_pointer_cast<ConcreteTexture>(root); image && image->isVulkanPeerImage()) {
+		_referencedPeerRoots.emplace(image);
+	}
 }
 
 std::optional<std::vector<std::shared_ptr<Indium::Texture>>> Indium::PrivateCommandBuffer::copyReferencedTextureRoots()
@@ -133,7 +143,7 @@ void Indium::PrivateCommandBuffer::endEncoderSegment(const std::vector<std::shar
 		for (const auto* textures: { &used, &written }) {
 			for (const auto& texture: *textures) {
 				if (texture) {
-					_referencedTextureRoots.emplace(rootTexture(texture));
+					recordTextureRoot(texture);
 				}
 			}
 		}
@@ -354,6 +364,83 @@ bool Indium::PrivateCommandBuffer::signalExternalTexture(const std::shared_ptr<T
 	return true;
 }
 
+std::optional<Indium::PrivateCommandBuffer::Error> Indium::PrivateCommandBuffer::error()
+{
+	std::scoped_lock lock(_mutex);
+	return _error;
+}
+
+void Indium::PrivateCommandBuffer::recordError(Error error)
+{
+	if (!_error) {
+		_error = error;
+	}
+}
+
+bool Indium::PrivateCommandBuffer::cancel()
+{
+	{
+		std::scoped_lock lock(_mutex);
+		if (_committed || _encoderActive) {
+			return false;
+		}
+		_committed = true;
+		recordError({ Error::Code::Cancelled });
+	}
+	_privateCommandQueue->commit(shared_from_this());
+	return true;
+}
+
+bool Indium::PrivateCommandBuffer::admitPeerTextures()
+{
+	using Use = PeerTextureAdmission::Use;
+	if (_referencedPeerRoots.empty() && _externalAcquires.empty() && _externalReleases.empty()) {
+		return true;
+	}
+
+	std::map<std::shared_ptr<ConcreteTexture>, Use, std::owner_less<>> uses;
+	for (const auto& reference: _referencedPeerRoots) {
+		auto image = reference.lock();
+		if (!image) {
+			recordError({ Error::Code::ExpiredPeerTexture });
+			return false;
+		}
+		if (image->device() != _privateDevice) {
+			recordError({ Error::Code::InvalidPeerTextureDevice });
+			return false;
+		}
+		uses.try_emplace(std::move(image), Use::Local);
+	}
+	for (const auto& acquire: _externalAcquires) {
+		uses.insert_or_assign(acquire.image, Use::Acquire);
+	}
+	for (const auto& release: _externalReleases) {
+		auto [entry, inserted] = uses.try_emplace(release.image, Use::Release);
+		if (!inserted) {
+			entry->second = entry->second == Use::Acquire ? Use::AcquireAndRelease : Use::Release;
+		}
+	}
+
+	_admittedPeerTextures.reserve(uses.size());
+	for (const auto& [image, use]: uses) {
+		if (!image->peerAdmission().admit(use)) {
+			recordError({ Error::Code::PeerTextureBusy });
+			rollbackPeerTextures();
+			return false;
+		}
+		_admittedPeerTextures.emplace_back(image, use);
+	}
+	return true;
+}
+
+void Indium::PrivateCommandBuffer::rollbackPeerTextures()
+{
+	for (const auto& [image, use]: _admittedPeerTextures) {
+		image->peerAdmission().rollback(use);
+	}
+	_admittedPeerTextures.clear();
+}
+
 void Indium::PrivateCommandBuffer::commit() {
 	// buffers that stand in for the caller's memory take the bytes it holds now
 	_privateDevice->syncShadowBuffers(true);
@@ -361,47 +448,17 @@ void Indium::PrivateCommandBuffer::commit() {
 	{
 		std::unique_lock lock(_mutex);
 
+		if (_committed) {
+			return;
+		}
 		_committed = true;
 
-		// A view's precommit is its root's, and a texture's precommit records commands every time it is called, so each
-		// root is precommitted once, at its first use.
-		std::vector<std::shared_ptr<PrivateTexture>> precommitted;
-		const auto precommit = [&](const std::vector<std::shared_ptr<Texture>>& textures) {
-			for (const auto& texture: textures) {
-				if (auto privateRoot = std::dynamic_pointer_cast<PrivateTexture>(rootTexture(texture))) {
-					if (std::find(precommitted.begin(), precommitted.end(), privateRoot) == precommitted.end()) {
-						precommitted.push_back(privateRoot);
-						privateRoot->precommit(shared_from_this());
-					}
-				}
+		if (admitPeerTextures()) {
+			const auto result = finishRecording();
+			if (result != VK_SUCCESS) {
+				recordError({ Error::Code::EndRecording, result });
+				rollbackPeerTextures();
 			}
-		};
-
-		for (const auto& encoder: _commandEncoders) {
-			if (auto renderEncoder = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(encoder)) {
-				precommit(renderEncoder->readOnlyTextures());
-				precommit(renderEncoder->readWriteTextures());
-			} else if (auto blitEncoder = std::dynamic_pointer_cast<PrivateBlitCommandEncoder>(encoder)) {
-				precommit(blitEncoder->readOnlyTextures());
-				precommit(blitEncoder->readWriteTextures());
-			} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
-				// a drawable that a kernel wrote has the same work to do as one that was rendered to
-				precommit(computeEncoder->usedTextures());
-			}
-
-			// TODO: same for other encoders
-		}
-
-		// The batches of a command buffer with event operations are separate queue submissions, which a queue need
-		// not finish in order, but the command buffer is completed by the signal of the last one. The barrier
-		// that ends it covers every earlier command of the queue, so that signal comes after theirs.
-		if (!_eventOperations.empty()) {
-			_hazards.fullBarrier(_commandBuffer);
-		}
-
-		if (DynamicVK::vkEndCommandBuffer(_commandBuffer) != VK_SUCCESS) {
-			// TODO
-			abort();
 		}
 	}
 
@@ -409,6 +466,46 @@ void Indium::PrivateCommandBuffer::commit() {
 	// enqueued before it have been submitted
 	_privateCommandQueue->commit(shared_from_this());
 };
+
+VkResult Indium::PrivateCommandBuffer::finishRecording() {
+	// A view's precommit is its root's, and a texture's precommit records commands every time it is called, so each
+	// root is precommitted once, at its first use.
+	std::vector<std::shared_ptr<PrivateTexture>> precommitted;
+	const auto precommit = [&](const std::vector<std::shared_ptr<Texture>>& textures) {
+		for (const auto& texture: textures) {
+			if (auto privateRoot = std::dynamic_pointer_cast<PrivateTexture>(rootTexture(texture))) {
+				if (std::find(precommitted.begin(), precommitted.end(), privateRoot) == precommitted.end()) {
+					precommitted.push_back(privateRoot);
+					privateRoot->precommit(shared_from_this());
+				}
+			}
+		}
+	};
+
+	for (const auto& encoder: _commandEncoders) {
+		if (auto renderEncoder = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(encoder)) {
+			precommit(renderEncoder->readOnlyTextures());
+			precommit(renderEncoder->readWriteTextures());
+		} else if (auto blitEncoder = std::dynamic_pointer_cast<PrivateBlitCommandEncoder>(encoder)) {
+			precommit(blitEncoder->readOnlyTextures());
+			precommit(blitEncoder->readWriteTextures());
+		} else if (auto computeEncoder = std::dynamic_pointer_cast<PrivateComputeCommandEncoder>(encoder)) {
+			// a drawable that a kernel wrote has the same work to do as one that was rendered to
+			precommit(computeEncoder->usedTextures());
+		}
+
+		// TODO: same for other encoders
+	}
+
+	// The batches of a command buffer with event operations are separate queue submissions, which a queue need
+	// not finish in order, but the command buffer is completed by the signal of the last one. The barrier
+	// that ends it covers every earlier command of the queue, so that signal comes after theirs.
+	if (!_eventOperations.empty()) {
+		_hazards.fullBarrier(_commandBuffer);
+	}
+
+	return DynamicVK::vkEndCommandBuffer(_commandBuffer);
+}
 
 void Indium::PrivateCommandBuffer::enqueue() {
 	{
@@ -422,12 +519,40 @@ void Indium::PrivateCommandBuffer::enqueue() {
 
 std::function<void()> Indium::PrivateCommandBuffer::beforeFinishSubmissionForTests;
 
+void Indium::PrivateCommandBuffer::submitCompletionOnly()
+{
+	// Advance the queue timeline in order, even though no recorded commands, event signals
+	// or waits, resource precommit work, or presentation are eligible for submission.
+	VkSemaphoreSubmitInfo completion {};
+	completion.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+	completion.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+	_privateCommandQueue->nextCompletion(completion.semaphore, _completionValue);
+	completion.value = _completionValue;
+	VkSubmitInfo2 submit {};
+	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+	submit.signalSemaphoreInfoCount = 1;
+	submit.pSignalSemaphoreInfos = &completion;
+	if (DynamicVK::vkQueueSubmit2(_privateDevice->graphicsQueue(), 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS) {
+		abort();
+	}
+}
+
 bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>>& afterSubmit) {
 	std::unique_lock lock(_mutex);
 
 	// Texture timeline values are handed out below and must reach the queue in the same order,
 	// or a submission could wait on a binary semaphore that a later-reserved one signals first.
 	std::unique_lock queueLock(_privateDevice->graphicsQueueMutex());
+
+	if (_error) {
+		submitCompletionOnly();
+		afterSubmit.push_back([releases = std::move(_externalReleases)]() {
+			for (const auto& release: releases) {
+				release.signal(std::nullopt);
+			}
+		});
+		return true;
+	}
 
 	if (!_submission) {
 		prepareSubmission();
@@ -505,6 +630,7 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
 			// TODO
 			abort();
 		}
+		_submittedWork = true;
 		submission.next = end;
 	}
 
@@ -530,10 +656,20 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
 			beforeFinishSubmissionForTests();
 		}
 		self->finishSubmission(readWriteTextures, presentationSemaphores, drawablesToPresent);
+		std::vector<std::optional<int>> descriptors;
+		descriptors.reserve(externalReleases.size());
 		for (const auto& release: externalReleases) {
 			int descriptor = -1;
 			const bool exported = self->_privateDevice->exportSemaphoreSyncFd(release.semaphore->semaphore, descriptor);
-			release.signal(exported ? std::optional<int>(descriptor) : std::nullopt);
+			if (!exported) {
+				std::scoped_lock lock(self->_mutex);
+				self->recordError({ Error::Code::ExportPeerSignal });
+			}
+			release.image->peerAdmission().publishRelease(exported);
+			descriptors.push_back(exported ? std::optional<int>(descriptor) : std::nullopt);
+		}
+		for (size_t i = 0; i < externalReleases.size(); ++i) {
+			externalReleases[i].signal(descriptors[i]);
 		}
 	});
 	return true;
@@ -799,18 +935,27 @@ void Indium::PrivateCommandBuffer::finishSubmission(const std::vector<std::share
 };
 
 void Indium::PrivateCommandBuffer::markCompleted() {
-	// the caller's memory gets what the GPU wrote before anything learns that the command buffer is done
-	_privateDevice->syncShadowBuffers(false);
 	std::vector<std::shared_ptr<PrivateBuffer>> invalidated;
+	bool submittedWork;
 	{
 		std::unique_lock lock(_mutex);
+		submittedWork = _submittedWork;
 		invalidated.swap(_hostInvalidatedBuffers);
 	}
-	for (const auto& buffer: invalidated) {
-		buffer->invalidateMappedRange();
+	if (submittedWork) {
+		// the caller's memory gets what the GPU wrote before anything learns that the command buffer is done
+		_privateDevice->syncShadowBuffers(false);
+		for (const auto& buffer: invalidated) {
+			buffer->invalidateMappedRange();
+		}
 	}
 	{
 		std::unique_lock lock(_mutex);
+		for (const auto& [image, use]: _admittedPeerTextures) {
+			if (use == PeerTextureAdmission::Use::Local || use == PeerTextureAdmission::Use::Acquire) {
+				image->peerAdmission().complete(use);
+			}
+		}
 		_completed = true;
 	}
 	_completedCondvar.notify_all();
@@ -857,13 +1002,20 @@ void Indium::PrivateCommandBuffer::retire() {
 	std::vector<std::shared_ptr<BinarySemaphore>> semaphores;
 	std::vector<std::shared_ptr<Resource>> resources;
 	std::vector<std::shared_ptr<PipelineTimer>> timers;
+	decltype(_admittedPeerTextures) admitted;
+	decltype(_externalAcquires) acquires;
+	bool submittedWork;
 	VkCommandPool pool = VK_NULL_HANDLE;
 	{
 		std::unique_lock lock(_mutex);
+		submittedWork = _submittedWork;
 		timers.swap(_pipelineTimers);
 		semaphores.swap(_retainedSemaphores);
 		resources.swap(_retainedResources);
+		admitted.swap(_admittedPeerTextures);
+		acquires.swap(_externalAcquires);
 		_referencedTextureRoots.clear();
+		_referencedPeerRoots.clear();
 		encoders.swap(_commandEncoders);
 		drawables.swap(_drawablesToPresent);
 		eventOperations.swap(_eventOperations);
@@ -876,8 +1028,10 @@ void Indium::PrivateCommandBuffer::retire() {
 		freeSegments(pool, segments);
 	}
 	// the GPU is done, so the timestamps are there
-	for (auto& timer: timers) {
-		timer->resolve();
+	if (submittedWork) {
+		for (auto& timer: timers) {
+			timer->resolve();
+		}
 	}
 	timers.clear();
 	// what these held may have been the last reference to the device: nothing is locked here
@@ -886,6 +1040,8 @@ void Indium::PrivateCommandBuffer::retire() {
 	eventOperations.clear();
 	semaphores.clear();
 	resources.clear();
+	admitted.clear();
+	acquires.clear();
 
 	{
 		std::unique_lock lock(_mutex);

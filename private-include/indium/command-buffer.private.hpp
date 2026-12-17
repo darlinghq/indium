@@ -7,6 +7,7 @@
 #include <indium/event.private.hpp>
 #include <indium/types.private.hpp>
 #include <indium/hazard-tracker.private.hpp>
+#include <indium/peer-texture-admission.private.hpp>
 
 #include <vector>
 #include <atomic>
@@ -38,6 +39,19 @@ namespace Indium {
 		bool _completed = false;
 
 	public:
+		struct Error {
+			enum class Code {
+				Cancelled, ExpiredPeerTexture, InvalidPeerTextureDevice, PeerTextureBusy,
+				EndRecording, ExportPeerSignal,
+			};
+			Code code;
+			VkResult vkResult = VK_SUCCESS;
+		};
+		std::optional<Error> error();
+
+		/** Cancel after encoding and before commit, consuming the command buffer's normal queue position. */
+		bool cancel();
+
 		/**
 		 * For tests: when set, called on the submission thread right before a submission is finished (its drawables are
 		 * presented), which is where a command buffer that the GPU already completed has been retired by another thread.
@@ -61,15 +75,15 @@ namespace Indium {
 		/**
 		 * Acquire an opted-in peer image before the first command in this buffer. The descriptor
 		 * is borrowed (-1 is a completed sync file); its duplicate is imported for the queue wait.
-		 * The caller orders peer release, validates device identity and relinquishes local access
-		 * after scheduling a release. Views are normalized to their root image.
+		 * The caller orders peer release and validates its device identity. At commit the root must
+		 * be available for acquire. Views are normalized to their root image.
 		 */
 		bool waitForExternalTexture(const std::shared_ptr<Texture>& texture, int syncFd);
 
 		/**
 		 * Release an opted-in peer image after the last command in this buffer. After submission
 		 * the callback receives an owned sync-file descriptor, -1 if already complete, or
-		 * nullopt on export failure. It runs on the submission thread and must not throw.
+		 * nullopt on failure or cancellation. It runs on the submission thread and must not throw.
 		 */
 		using ExternalTextureSignal = std::function<void(std::optional<int>)>;
 		bool signalExternalTexture(const std::shared_ptr<Texture>& texture, ExternalTextureSignal signal);
@@ -235,6 +249,16 @@ namespace Indium {
 		std::vector<ExternalTextureTransfer> _externalAcquires;
 		std::vector<ExternalTextureTransfer> _externalReleases;
 		std::shared_ptr<ConcreteTexture> peerImage(const std::shared_ptr<Texture>& texture) const;
+		std::vector<std::pair<std::shared_ptr<ConcreteTexture>, PeerTextureAdmission::Use>> _admittedPeerTextures;
+		std::set<std::weak_ptr<ConcreteTexture>, std::owner_less<>> _referencedPeerRoots;
+		std::optional<Error> _error;
+		bool _submittedWork = false;
+		void recordError(Error error);
+		void recordTextureRoot(const std::shared_ptr<Texture>& texture);
+		bool admitPeerTextures();
+		void rollbackPeerTextures();
+		VkResult finishRecording();
+		void submitCompletionOnly();
 
 		void prepareSubmission();
 		void appendExternalTransfers(Submission& submission);

@@ -533,7 +533,10 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 	_storageMode = static_cast<StorageMode>((static_cast<size_t>(_descriptor.resourceOptions) >> 4) & 0xf);
 	_imported = import != nullptr;
 	const bool exportPeerImage = peerExport == PeerExport::LinearDMA;
-	_vulkanPeerImage = exportPeerImage || (import && import->vulkanPeerImage);
+	const bool importPeerImage = import && import->vulkanPeerImage;
+	if (exportPeerImage || importPeerImage) {
+		_peerAdmission = std::make_unique<PeerTextureAdmission>(importPeerImage);
+	}
 	// a texture over a buffer's memory is ordered the way the buffer is, a heap's texture the way its heap is
 	if (backing) {
 		_hazardTrackingMode = backing->buffer->hazardTrackingMode();
@@ -1032,7 +1035,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		imageAspect, 0, static_cast<uint32_t>(_descriptor.mipmapLevelCount),
 		0, static_cast<uint32_t>(_descriptor.arrayLength * (isCube ? 6 : 1)),
 	};
-	if (!_vulkanPeerImage) {
+	if (!isVulkanPeerImage()) {
 		initializeImageLayout(info.initialLayout, range);
 	}
 	initializeImageViews(range);
@@ -1269,7 +1272,7 @@ bool Indium::ConcreteTexture::allowGPUOptimizedContents() const {
 };
 
 bool Indium::ConcreteTexture::shareable() const {
-	return _vulkanPeerImage;
+	return isVulkanPeerImage();
 };
 
 Indium::TextureSwizzleChannels Indium::ConcreteTexture::swizzle() const {
