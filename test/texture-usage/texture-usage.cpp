@@ -27,7 +27,14 @@ static int run() {
  auto texture=device->newTexture(unknown);VkImageFormatProperties properties{};
  auto status=Indium::DynamicVK::vkGetPhysicalDeviceImageFormatProperties(std::static_pointer_cast<Indium::PrivateDevice>(device)->physicalDevice(),VK_FORMAT_D32_SFLOAT,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,observed,0,&properties);
  bool pass=texture && status==VK_SUCCESS;std::printf("%s unknown depth uses supported usage=%x\n",pass?"PASS":"FAIL",observed);failures+=!pass;
- for(auto usage:{static_cast<Indium::TextureUsage>(1u<<30),Indium::TextureUsage::ShaderWrite}) {
+ // ShaderWrite on a depth texture is not an invalid usage: see the QUIRK in Texture's constructor (texture.cpp) and the
+ // depth-shader-write test. The texture is made, without a storage image usage.
+ {
+  unknown.usage=Indium::TextureUsage::ShaderWrite;observed=0;
+  auto texture=device->newTexture(unknown);bool pass=texture && !(observed&VK_IMAGE_USAGE_STORAGE_BIT);
+  std::printf("%s depth shader write usage is accepted without storage usage=%x\n",pass?"PASS":"FAIL",observed);failures+=!pass;
+ }
+ for(auto usage:{static_cast<Indium::TextureUsage>(1u<<30)}) {
   unknown.usage=usage;unsigned before=creations;bool rejected=false;
   try {device->newTexture(unknown);}catch(const std::runtime_error&){rejected=creations==before;}
   std::printf("%s invalid depth usage rejected before allocation\n",rejected?"PASS":"FAIL");failures+=!rejected;
