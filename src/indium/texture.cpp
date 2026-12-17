@@ -1631,6 +1631,17 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 	// The unit of a buffer row: one texel, or for a block-compressed format one block, whose rows are
 	// bytesPerRow apart (a "row" of a compressed format is a row of blocks, as in replaceRegion).
 	auto block = pixelFormatTexelBlock(accessFormat);
+	// QUIRK: getBytes on a texture of a single-aspect depth format (Depth32Float, Depth16Unorm) in managed or shared
+	// storage reads the depth values instead of failing. The Metal documentation lists the formats getBytes cannot
+	// read only by their storage mode, and does not say that a depth texture is refused. Evidence (tier 5, inference):
+	// Apple's Chess sample (the Metal renderer of Chess 3.18) reads the depth under the mouse with getBytes on the
+	// depth texture of its MTKView, which is shared, to find the square that was clicked, and works on macOS. Not
+	// observed on a Mac (no Metal device was available). The combined depth/stencil formats stay refused.
+	// Test: depth-get-bytes in indium's tests
+	const size_t depthTexelBytes = accessFormat == PixelFormat::Depth32Float ? 4 : accessFormat == PixelFormat::Depth16Unorm ? 2 : 0;
+	if (block.bytes == 0 && depthTexelBytes != 0) {
+		block = { 1, 1, depthTexelBytes };
+	}
 	size_t bytesPerPixel = block.bytes;
 	if (bytesPerPixel == 0) {
 		throw std::runtime_error("Invalid usage of getBytes on a format with no known texel size");
@@ -1725,6 +1736,9 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 	VkBufferImageCopy copyInfo {};
 	copyInfo.bufferOffset = 0;
 	auto pitch = extendedRange ? BufferTexelPitch { 0, 0 } : bufferTexelPitch(accessFormat, bytesPerRow, bytesPerImage);
+	if (depthTexelBytes != 0 && bytesPerRow != 0) {
+		pitch = { static_cast<uint32_t>(bytesPerRow / depthTexelBytes), static_cast<uint32_t>(bytesPerImage / bytesPerRow) };
+	}
 	copyInfo.bufferRowLength = pitch.rowLength;
 	copyInfo.bufferImageHeight = pitch.imageHeight;
 	copyInfo.imageSubresource.aspectMask = aspect;
