@@ -141,10 +141,11 @@ IndiumKit::PrivateDrawable::PrivateDrawable(std::shared_ptr<PrivateLayer> layer,
 };
 
 IndiumKit::PrivateDrawable::~PrivateDrawable() {
-	// An acquired image that is never presented cannot be handed back to the swapchain, which would
-	// lose one image for good for each such drawable. Replacing the swapchain gives them all back.
+	// An acquired image that is never presented cannot be handed back to the swapchain. The layer keeps it for the
+	// next drawable, so that an application that asks for a drawable on each frame and presents only some of them
+	// (a view that has nothing new to draw) neither runs out of images nor replaces the swapchain.
 	if (!_presented) {
-		_layer->markOutdated(_state);
+		_layer->returnImage(_state, _swapchainImageIndex);
 	}
 };
 
@@ -340,8 +341,10 @@ void IndiumKit::PrivateDrawable::present() {
 
 	// An out-of-date or suboptimal swapchain still presents (or is simply replaced); only the
 	// layer has to know, so that the next drawable comes from a new one.
-	if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
+	if (result == VK_ERROR_OUT_OF_DATE_KHR) {
 		_layer->markOutdated(_state);
+	} else if (result == VK_SUBOPTIMAL_KHR) {
+		_layer->markSuboptimal(_state);
 	}
 
 	if (_presentCallback) {
@@ -514,6 +517,7 @@ IndiumKit::PrivateLayer::~PrivateLayer() {
 		DynamicVK::vkDestroyFence(privateDevice->device(), _acquireFence, nullptr);
 	}
 	_acquiredState.reset();
+	_returnedImages.clear();
 
 	// the swapchains must go before the surface they present to
 	_state.reset();
@@ -979,6 +983,26 @@ std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable(uint6
 
 	std::shared_ptr<SwapchainState> state;
 
+	// an image of a dropped drawable is available at once
+	{
+		std::scoped_lock stateLock(_stateMutex);
+		if (!_outdated && _state && !_returnedImages.empty()) {
+			// A surface that has a size of its own (see createSwapchain) may have changed it since the swapchain was
+			// made. Acquiring would tell, but an image that is reused is not acquired.
+			VkSurfaceCapabilitiesKHR caps {};
+			if (DynamicVK::vkGetPhysicalDeviceSurfaceCapabilitiesKHR(privateDevice->physicalDevice(), _surface->surface, &caps) == VK_SUCCESS &&
+					caps.currentExtent.width != UINT32_MAX && (caps.currentExtent.width != _state->width || caps.currentExtent.height != _state->height)) {
+				_outdated = true;
+				_outdatedBySuboptimal = false;
+			}
+		}
+		if (!_outdated && _state && !_returnedImages.empty()) {
+			auto returned = std::move(_returnedImages.back());
+			_returnedImages.pop_back();
+			return std::make_shared<IndiumKit::PrivateDrawable>(shared_from_this(), std::move(returned.state), returned.index);
+		}
+	}
+
 	while (!_acquirePending) {
 		// the swapchain in use, replaced first when the settings or the surface changed since it was made
 		{
@@ -988,8 +1012,11 @@ std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable(uint6
 				if (!replacement) {
 					return nullptr;
 				}
+				replacement->replacesSuboptimal = _outdatedBySuboptimal;
 				_state = std::move(replacement);
 				_outdated = false;
+				_outdatedBySuboptimal = false;
+				_returnedImages.clear();
 			}
 			state = _state;
 		}
@@ -1014,7 +1041,7 @@ std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable(uint6
 		}
 
 		if (result == VK_SUBOPTIMAL_KHR) {
-			markOutdated(state);
+			markSuboptimal(state);
 		}
 
 		_acquirePending = true;
@@ -1047,6 +1074,25 @@ void IndiumKit::PrivateLayer::markOutdated(const std::shared_ptr<SwapchainState>
 	// a stale report about a swapchain that has been replaced already says nothing about the current one
 	if (state == _state) {
 		_outdated = true;
+		_outdatedBySuboptimal = false;
+	}
+};
+
+void IndiumKit::PrivateLayer::markSuboptimal(const std::shared_ptr<SwapchainState>& state) {
+	std::scoped_lock lock(_stateMutex);
+	// A suboptimal swapchain still presents correctly. It is replaced once, for the surface it now has; if the
+	// replacement is reported as suboptimal as well, nothing a new swapchain could do would change that.
+	if (state == _state && !state->replacesSuboptimal && !_outdated) {
+		_outdated = true;
+		_outdatedBySuboptimal = true;
+	}
+};
+
+void IndiumKit::PrivateLayer::returnImage(const std::shared_ptr<SwapchainState>& state, uint32_t index) {
+	std::scoped_lock lock(_stateMutex);
+	// the images of a swapchain that has been replaced go with it
+	if (state == _state && !_outdated) {
+		_returnedImages.push_back({ state, index });
 	}
 };
 
