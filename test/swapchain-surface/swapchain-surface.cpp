@@ -4,6 +4,7 @@
 // number of drawables the application can hold, resizing, the present callback and the pixel format
 // and display sync settings. Needs an X server (DISPLAY); skips without one or without a device that can
 // present to it.
+// Pass --validate-present to acquire and present on the same thread with Vulkan validation enabled.
 
 #include <indium-kit/layer.hpp>
 #include <indium/device.hpp>
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -30,7 +32,7 @@ void report(bool ok, const char* what) {
 }
 
 // Draws nothing into the drawable's image beyond clearing it, and presents it.
-void clearAndPresent(const std::shared_ptr<Indium::CommandQueue>& queue, const std::shared_ptr<IndiumKit::Drawable>& drawable) {
+void clearAndPresent(const std::shared_ptr<Indium::CommandQueue>& queue, const std::shared_ptr<IndiumKit::Drawable>& drawable, bool directPresent) {
 	auto commandBuffer = queue->commandBuffer();
 
 	Indium::RenderPassDescriptor pass {};
@@ -42,8 +44,15 @@ void clearAndPresent(const std::shared_ptr<Indium::CommandQueue>& queue, const s
 
 	auto encoder = commandBuffer->renderCommandEncoder(pass);
 	encoder->endEncoding();
-	commandBuffer->presentDrawable(drawable);
+	if (!directPresent) {
+		commandBuffer->presentDrawable(drawable);
+	}
 	commandBuffer->commit();
+	if (directPresent) {
+		// Exercise acquire and present on the same thread while validation checks object lifetimes.
+		commandBuffer->waitUntilScheduled();
+		drawable->present();
+	}
 	commandBuffer->waitUntilCompleted();
 }
 
@@ -83,7 +92,12 @@ struct DevicePoller {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+	const bool validatePresent = argc == 2 && std::strcmp(argv[1], "--validate-present") == 0;
+	if (argc != 1 && !validatePresent) {
+		std::fprintf(stderr, "Usage: %s [--validate-present]\n", argv[0]);
+		return 2;
+	}
 	std::setvbuf(stdout, nullptr, _IOLBF, 0);
 
 	Display* display = XOpenDisplay(nullptr);
@@ -92,7 +106,7 @@ int main() {
 		return 0;
 	}
 
-	Indium::init(nullptr, 0, false);
+	Indium::init(nullptr, 0, validatePresent);
 
 	auto device = Indium::createSystemDefaultDevice();
 	if (!device) {
@@ -145,14 +159,14 @@ int main() {
 		report(drawable->texture()->width() == 160 && drawable->texture()->height() == 120, "the drawable's texture has the layer's size");
 		report(drawable->texture()->pixelFormat() == Indium::PixelFormat::BGRA8Unorm, "the drawable's texture has the layer's pixel format");
 
-		// the callback runs on the thread that submits the command buffer, which is not the caller's
+		// The callback reports the result, including when present is called directly.
 		auto calls = std::make_shared<std::atomic<int>>(0);
 		auto presented = std::make_shared<std::atomic<bool>>(false);
 		drawable->setPresentCallback([calls, presented](bool ok) {
 			presented->store(ok);
 			calls->fetch_add(1);
 		});
-		clearAndPresent(queue, drawable);
+		clearAndPresent(queue, drawable, validatePresent);
 		for (int i = 0; i < 400 && calls->load() == 0; ++i) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
@@ -187,7 +201,7 @@ int main() {
 		std::snprintf(what, sizeof(what), "after dropping %u unpresented drawables one is available again", count);
 		report(again != nullptr, what);
 		if (again) {
-			clearAndPresent(queue, again);
+			clearAndPresent(queue, again, validatePresent);
 		}
 	}
 
@@ -200,7 +214,7 @@ int main() {
 		auto drawable = drawableOfSize(layer, 200, 90);
 		report(drawable != nullptr, "a drawable has the window's new size after a resize");
 		if (drawable) {
-			clearAndPresent(queue, drawable);
+			clearAndPresent(queue, drawable, validatePresent);
 		}
 		report(layer->framebufferWidth() == 200 && layer->framebufferHeight() == 90, "the layer reports the new size");
 	}
@@ -215,8 +229,8 @@ int main() {
 		report(before != nullptr && after != nullptr, "drawables before and after a resize");
 		if (before && after) {
 			report(before->texture()->width() == 200 && after->texture()->width() == 120, "each keeps the size of its swapchain");
-			clearAndPresent(queue, before);
-			clearAndPresent(queue, after);
+			clearAndPresent(queue, before, validatePresent);
+			clearAndPresent(queue, after, validatePresent);
 		}
 	}
 
@@ -226,7 +240,7 @@ int main() {
 		auto drawable = layer->nextDrawable(2000000000ULL);
 		report(drawable != nullptr, "a drawable is available without display sync");
 		if (drawable) {
-			clearAndPresent(queue, drawable);
+			clearAndPresent(queue, drawable, validatePresent);
 		}
 	}
 	layer->setDisplaySyncEnabled(true);
@@ -236,7 +250,7 @@ int main() {
 		auto drawable = layer->nextDrawable(2000000000ULL);
 		report(drawable != nullptr && !drawable->texture()->framebufferOnly(), "a drawable of a layer that is not framebuffer only can be sampled and copied");
 		if (drawable) {
-			clearAndPresent(queue, drawable);
+			clearAndPresent(queue, drawable, validatePresent);
 		}
 	}
 
