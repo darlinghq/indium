@@ -3,6 +3,7 @@
 #include <indium-kit/layer.private.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace DynamicVK = Indium::DynamicVK;
 
@@ -32,10 +33,34 @@ namespace {
 		void* display;
 		void* surface;
 	};
+
+	struct SurfaceLifetimes {
+		std::mutex mutex;
+		std::unordered_map<VkSurfaceKHR, std::shared_ptr<Indium::VulkanInstanceLifetime>> instances;
+	};
+
+	SurfaceLifetimes& surfaceLifetimes() {
+		// Native windows can release their surfaces during image teardown.
+		static auto* lifetimes = new SurfaceLifetimes;
+		return *lifetimes;
+	}
+
+	VkSurfaceKHR retainSurface(VkSurfaceKHR surface, const std::shared_ptr<Indium::VulkanInstanceLifetime>& instance) {
+		auto& lifetimes = surfaceLifetimes();
+		try {
+			std::lock_guard lock(lifetimes.mutex);
+			lifetimes.instances.emplace(surface, instance);
+		} catch (...) {
+			DynamicVK::vkDestroySurfaceKHR(Indium::globalInstance, surface, nullptr);
+			throw;
+		}
+		return surface;
+	}
 };
 
 VkSurfaceKHR IndiumKit::createXlibSurface(void* display, unsigned long window) {
-	if (Indium::globalInstance == VK_NULL_HANDLE || !DynamicVK::vkCreateXlibSurfaceKHR.isAvailable()) {
+	auto instance = Indium::retainVulkanInstance();
+	if (!instance || !DynamicVK::vkCreateXlibSurfaceKHR.isAvailable()) {
 		return VK_NULL_HANDLE;
 	}
 
@@ -48,11 +73,12 @@ VkSurfaceKHR IndiumKit::createXlibSurface(void* display, unsigned long window) {
 	if (DynamicVK::vkCreateXlibSurfaceKHR(Indium::globalInstance, &info, nullptr, &surface) != VK_SUCCESS) {
 		return VK_NULL_HANDLE;
 	}
-	return surface;
+	return retainSurface(surface, instance);
 };
 
 VkSurfaceKHR IndiumKit::createWaylandSurface(void* display, void* wlSurface) {
-	if (Indium::globalInstance == VK_NULL_HANDLE || !DynamicVK::vkCreateWaylandSurfaceKHR.isAvailable()) {
+	auto instance = Indium::retainVulkanInstance();
+	if (!instance || !DynamicVK::vkCreateWaylandSurfaceKHR.isAvailable()) {
 		return VK_NULL_HANDLE;
 	}
 
@@ -65,10 +91,19 @@ VkSurfaceKHR IndiumKit::createWaylandSurface(void* display, void* wlSurface) {
 	if (DynamicVK::vkCreateWaylandSurfaceKHR(Indium::globalInstance, &info, nullptr, &surface) != VK_SUCCESS) {
 		return VK_NULL_HANDLE;
 	}
-	return surface;
+	return retainSurface(surface, instance);
 };
 
 void IndiumKit::destroySurface(VkSurfaceKHR surface) {
+	auto& lifetimes = surfaceLifetimes();
+	std::shared_ptr<Indium::VulkanInstanceLifetime> instance;
+	{
+		std::lock_guard lock(lifetimes.mutex);
+		auto entry = lifetimes.instances.extract(surface);
+		if (!entry.empty()) {
+			instance = std::move(entry.mapped());
+		}
+	}
 	if (surface != VK_NULL_HANDLE && Indium::globalInstance != VK_NULL_HANDLE) {
 		DynamicVK::vkDestroySurfaceKHR(Indium::globalInstance, surface, nullptr);
 	}

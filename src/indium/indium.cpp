@@ -5,6 +5,7 @@
 #include <iridium/iridium.hpp>
 
 #include <unordered_set>
+#include <mutex>
 #include <vector>
 
 #include <cstring>
@@ -14,7 +15,32 @@
 
 VkInstance Indium::globalInstance = VK_NULL_HANDLE;
 
-static VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
+class Indium::VulkanInstanceLifetime {
+public:
+	~VulkanInstanceLifetime();
+	VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
+};
+
+namespace {
+	struct InstanceOwner {
+		std::mutex mutex;
+		std::shared_ptr<Indium::VulkanInstanceLifetime> lifetime;
+		bool started = false;
+	};
+
+	InstanceOwner& instanceOwner() {
+		// Metal uses explicit image teardown, whose order relative to C++ static
+		// destructors is platform-dependent.
+		static auto* owner = new InstanceOwner;
+		return *owner;
+	}
+}
+
+std::shared_ptr<Indium::VulkanInstanceLifetime> Indium::retainVulkanInstance() {
+	auto& owner = instanceOwner();
+	std::lock_guard lock(owner.mutex);
+	return owner.lifetime;
+}
 
 static volatile int noOptOut;
 
@@ -30,6 +56,17 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityF
 };
 
 void Indium::init(const char** additionalExtensions, size_t additionalExtensionCount, bool enableValidation) {
+	auto& owner = instanceOwner();
+	{
+		std::lock_guard lock(owner.mutex);
+		// The dynamic dispatch tables cache entry points for a single instance.
+		if (owner.started) {
+			return;
+		}
+		owner.started = true;
+	}
+
+	auto lifetime = std::make_shared<VulkanInstanceLifetime>();
 	if (!Iridium::init()) {
 		return;
 	}
@@ -147,17 +184,34 @@ void Indium::init(const char** additionalExtensions, size_t additionalExtensionC
 		debugCreateInfo.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
 		debugCreateInfo.pfnUserCallback = debugCallback;
 
-		if (DynamicVK::vkCreateDebugUtilsMessengerEXT(globalInstance, &debugCreateInfo, nullptr, &debugMessenger) != VK_SUCCESS) {
+		if (DynamicVK::vkCreateDebugUtilsMessengerEXT(globalInstance, &debugCreateInfo, nullptr, &lifetime->debugMessenger) != VK_SUCCESS) {
 			// TODO: maybe warn?
 		}
 	}
 
+	{
+		std::lock_guard lock(owner.mutex);
+		owner.lifetime = lifetime;
+	}
 	initGlobalDeviceList();
 };
 
 void Indium::finit() {
+	std::shared_ptr<VulkanInstanceLifetime> lifetime;
+	{
+		auto& owner = instanceOwner();
+		std::lock_guard lock(owner.mutex);
+		lifetime = std::move(owner.lifetime);
+	}
+	if (!lifetime) {
+		return;
+	}
 	finitGlobalDeviceList();
+	// Live devices and native surfaces retain the instance until their own
+	// Vulkan teardown finishes.
+};
 
+Indium::VulkanInstanceLifetime::~VulkanInstanceLifetime() {
 	if (debugMessenger && DynamicVK::vkDestroyDebugUtilsMessengerEXT) {
 		DynamicVK::vkDestroyDebugUtilsMessengerEXT(globalInstance, debugMessenger, nullptr);
 	}

@@ -370,7 +370,14 @@ auto result = DynamicVK::vkEnumeratePhysicalDevices(globalInstance, &count, null
 	}
 
 	for (size_t index: orderDevices(acceptedTypes)) {
-		globalDeviceList.push_back(std::make_shared<PrivateDevice>(accepted[index]));
+		// All clients, including shared_from_this(), use this control block.
+		// Release the instance after destruction even if weak device observers remain.
+		auto device = std::shared_ptr<PrivateDevice>(new PrivateDevice(accepted[index]),
+			[lifetime = retainVulkanInstance()](PrivateDevice* device) mutable {
+				delete device;
+				lifetime.reset();
+			});
+		globalDeviceList.push_back(std::move(device));
 	}
 };
 
