@@ -27,6 +27,7 @@
 namespace Indium {
 	class PrivateDevice;
 	class PrivateBuffer;
+	class VulkanInstanceLifetime;
 
 	extern std::vector<std::shared_ptr<PrivateDevice>> globalDeviceList;
 
@@ -35,7 +36,8 @@ namespace Indium {
 
 	class PrivateDevice: public Device, public std::enable_shared_from_this<PrivateDevice> {
 	private:
-
+		// Released after the device and all its other members have been destroyed.
+		std::shared_ptr<VulkanInstanceLifetime> _instanceLifetime;
 		std::mutex _eventLoopMutex;
 		std::mutex _pollingMutex;
 

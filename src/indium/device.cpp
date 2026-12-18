@@ -387,6 +387,7 @@ void Indium::finitGlobalDeviceList() {
 Indium::Device::~Device() {};
 
 Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
+	_instanceLifetime(retainVulkanInstance()),
 	_physicalDevice(physicalDevice)
 {
 	DynamicVK::vkGetPhysicalDeviceProperties(_physicalDevice, &_properties);
