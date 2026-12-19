@@ -129,10 +129,13 @@ std::string structureOf(const std::vector<Block>& blocks) {
 			nameOfLabel[currentLabel] = blocks[tagOfConstant[words[at + 4]] - firstTag].name;
 		}
 	}
+	// A kernel starts with the check that leaves for a thread beyond the grid size: its own block and the block that
+	// returns come first and are left out, so that the blocks of the case count from the entry block.
+	constexpr size_t gridCheckBlocks = 2;
 	// a block the translator added has no tag
 	auto name = [&](uint32_t label) {
 		auto found = nameOfLabel.find(label);
-		return found == nameOfLabel.end() ? "#" + std::to_string(positionOfLabel.at(label)) : found->second;
+		return found == nameOfLabel.end() ? "#" + std::to_string(positionOfLabel.at(label) - gridCheckBlocks) : found->second;
 	};
 	std::vector<std::string> structure;
 	currentLabel = 0;
@@ -141,6 +144,9 @@ std::string structureOf(const std::vector<Block>& blocks) {
 		if (opcode == opLabel) {
 			currentLabel = words[at + 1];
 		} else if (opcode == opSelectionMerge) {
+			if (positionOfLabel.at(currentLabel) == 0) {
+				continue;
+			}
 			structure.push_back(name(currentLabel) + ":S>" + name(words[at + 1]));
 		} else if (opcode == opLoopMerge) {
 			structure.push_back(name(currentLabel) + ":L>" + name(words[at + 1]) + "," + name(words[at + 2]));
