@@ -126,7 +126,8 @@ int main(int argc, char** argv) {
 	}
 
 	check(specConstants >= 6 && specBooleans >= 5, "numeric constants are OpSpecConstant, the boolean and the defined flags are OpSpecConstantFalse");
-	check(specIds.size() == 3 + 8, "the threadgroup size and the four constants with their defined flags have SpecIds");
+	// the grid size the kernel keeps its threads inside is three more
+	check(specIds.size() == 3 + 8 + 3, "the threadgroup size, the grid size and the four constants with their defined flags have SpecIds");
 
 	// the optional buffer is still a buffer argument of the function
 	auto& arguments = info.functionInfos["fc_kernel"].arguments;

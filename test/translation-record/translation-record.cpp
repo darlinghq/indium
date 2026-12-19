@@ -92,6 +92,7 @@ Indium::TranslationCache::Entry handMade() {
 	vertex.stageInterface.push_back(Iridium::FunctionInfo::StageInterfaceField { "uv", "Dv2_f", 3 });
 	vertex.maxTotalThreadsPerThreadgroup = 1024;
 	vertex.stageInRegionSpecializationIDs = std::array<uint32_t, 6> { 1, 2, 3, 4, 5, 6 };
+	vertex.gridSizeSpecializationIDs = std::array<uint32_t, 3> { 7, 8, 9 };
 	entry.outputInfo.functionInfos["vertex_main"] = vertex;
 
 	FunctionInfo kernel;
@@ -131,6 +132,7 @@ void testHandMade() {
 	report(vertex.stageInterface.size() == 2 && vertex.stageInterface[1].name == "uv" && vertex.stageInterface[1].type == "Dv2_f" && vertex.stageInterface[1].location == 3 && vertex.stageInterface[0].name == "position", "stage interface");
 	report(vertex.maxTotalThreadsPerThreadgroup == 1024 && vertex.stageInRegionSpecializationIDs && (*vertex.stageInRegionSpecializationIDs)[5] == 6, "thread limit and stage-in region");
 	report(!decoded.outputInfo.functionInfos.at("a_kernel").stageInRegionSpecializationIDs && decoded.outputInfo.functionInfos.size() == 2, "an absent stage-in region stays absent");
+	report(vertex.gridSizeSpecializationIDs && (*vertex.gridSizeSpecializationIDs)[2] == 9 && !decoded.outputInfo.functionInfos.at("a_kernel").gridSizeSpecializationIDs, "grid size constants survive and absent ones stay absent");
 }
 
 void testRefusals(const Indium::Sha256Digest& key, const std::vector<uint8_t>& bytes, const std::string& name) {
