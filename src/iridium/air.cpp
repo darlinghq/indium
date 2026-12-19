@@ -3666,6 +3666,23 @@ static constexpr uint32_t firstStageInRegionSpecializationID = firstFunctionCons
 // The grid size a kernel keeps its threads inside (see FunctionInfo::gridSizeSpecializationIDs) follows the stage-in region.
 static constexpr uint32_t firstGridSizeSpecializationID = firstStageInRegionSpecializationID + 6;
 
+// Whether the function calls the threadgroup barrier, whose threads must all arrive and so cannot leave early.
+static bool hasWorkgroupBarrier(LLVMValueRef function) {
+	for (LLVMBasicBlockRef bb = DynamicLLVM::LLVMGetFirstBasicBlock(function); bb != nullptr; bb = DynamicLLVM::LLVMGetNextBasicBlock(bb)) {
+		for (LLVMValueRef inst = DynamicLLVM::LLVMGetFirstInstruction(bb); inst != nullptr; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+			if (DynamicLLVM::LLVMGetInstructionOpcode(inst) != LLVMCall) {
+				continue;
+			}
+			size_t len = 0;
+			auto rawName = DynamicLLVM::LLVMGetValueName2(DynamicLLVM::LLVMGetCalledValue(inst), &len);
+			if (rawName && std::string_view(rawName, len) == "air.wg.barrier") {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 // A set of the basic blocks of a function, a bit for each block's position in the function.
 struct BlockSet {
 	std::vector<uint64_t> words;
@@ -4442,6 +4459,17 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				load = builder.encodeOp(SPIRV::Opcode::CompositeConstruct, uvec3Type, { computeLocalSizeX, computeLocalSizeY, computeLocalSizeZ });
 				if (kind == "air.threads_per_grid") {
 					load = builder.encodeArithBinop(SPIRV::Opcode::IMul, uvec3Type, load, computeInput(SPIRV::BuiltinID::NumWorkgroups, uvec3Type));
+					if (!hasWorkgroupBarrier(_function)) {
+						// A dispatch of threads over a grid that the threadgroups cut covers more threads than the grid has;
+						// the grid size specialization constants (see masksGrid) hold the grid's own size, and are the
+						// largest value when the dispatch is of whole threadgroups.
+						auto gridSize = builder.encodeOp(SPIRV::Opcode::CompositeConstruct, uvec3Type, {
+							builder.declareConstantScalar<uint32_t>(UINT32_MAX, firstGridSizeSpecializationID),
+							builder.declareConstantScalar<uint32_t>(UINT32_MAX, firstGridSizeSpecializationID + 1),
+							builder.declareConstantScalar<uint32_t>(UINT32_MAX, firstGridSizeSpecializationID + 2),
+						});
+						load = builder.encodeGLSLOp(SPIRV::GLSLOpcode::UMin, uvec3Type, { load, gridSize });
+					}
 				}
 			}
 			auto typeInst = *builder.reverseLookupType(type);
@@ -4828,24 +4856,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	// only differs from the grid of whole threadgroups when the application dispatches threads (Metal's
 	// dispatchThreads:) over a grid that is not a multiple of the threadgroup size. The check is the first
 	// thing the function does, so the entry block of the AIR function gets a label of its own after it.
-	bool masksGrid = false;
-	if (funcInfo.type == FunctionType::Kernel) {
-		masksGrid = true;
-		for (LLVMBasicBlockRef bb = DynamicLLVM::LLVMGetFirstBasicBlock(_function); bb != nullptr && masksGrid; bb = DynamicLLVM::LLVMGetNextBasicBlock(bb)) {
-			for (LLVMValueRef inst = DynamicLLVM::LLVMGetFirstInstruction(bb); inst != nullptr; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
-				if (DynamicLLVM::LLVMGetInstructionOpcode(inst) != LLVMCall) {
-					continue;
-				}
-				size_t len = 0;
-				auto rawName = DynamicLLVM::LLVMGetValueName2(DynamicLLVM::LLVMGetCalledValue(inst), &len);
-				// the threads that wait at a barrier must all arrive, so they cannot leave early
-				if (rawName && std::string_view(rawName, len) == "air.wg.barrier") {
-					masksGrid = false;
-					break;
-				}
-			}
-		}
-	}
+	const bool masksGrid = funcInfo.type == FunctionType::Kernel && !hasWorkgroupBarrier(_function);
 
 	// assign an ID to each block
 	bool isFirst = true;

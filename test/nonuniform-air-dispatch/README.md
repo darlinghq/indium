@@ -12,7 +12,7 @@ No Metal compiler was used. `shadersrc/nonuniform-air-dispatch.ll` is hand-writt
 `nonuniform-air-dispatch.metallib` wraps it in the MTLB container Iridium reads:
 
     llvm-as shadersrc/nonuniform-air-dispatch.ll -o nonuniform-air-dispatch.air
-    ../air-ops/make-metallib.py nonuniform-air-dispatch.air nonuniform-air-dispatch.metallib kernel:mark1D kernel:mark2D kernel:mark3D kernel:mark_branch kernel:mark_barrier
+    ../air-ops/make-metallib.py nonuniform-air-dispatch.air nonuniform-air-dispatch.metallib kernel:mark1D kernel:mark2D kernel:mark3D kernel:mark_branch kernel:mark_barrier kernel:mark_grid_size
 
 Assemble it with the oldest LLVM Iridium supports (LLVM 19), since bitcode written by a newer LLVM
 may not be readable by an older one.

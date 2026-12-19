@@ -9,6 +9,7 @@
 ;   mark_branch  out[x]                = x + 1 for even x and x + 101 for odd x, through a conditional branch
 ;                in the entry block, so the code after the grid check has a block of its own to branch from
 ;   mark_barrier out[x]                = x + 1, after a threadgroup barrier
+;   mark_grid_size out[x]              = the x size of the grid the kernel reports as its [[threads_per_grid]]
 ; See README.md for how this becomes nonuniform-air-dispatch.metallib.
 
 source_filename = "nonuniform-air-dispatch"
@@ -94,6 +95,16 @@ entry:
   ret void
 }
 
+define void @mark_grid_size(ptr addrspace(1) noalias nocapture %out, <3 x i32> %gid, <3 x i32> %tpg) local_unnamed_addr #0 {
+entry:
+  %x = extractelement <3 x i32> %gid, i32 0
+  %w = extractelement <3 x i32> %tpg, i32 0
+  %i = zext i32 %x to i64
+  %p = getelementptr inbounds i32, ptr addrspace(1) %out, i64 %i
+  store i32 %w, ptr addrspace(1) %p, align 4
+  ret void
+}
+
 declare void @air.wg.barrier(i32, i32) local_unnamed_addr #1
 
 attributes #0 = { nounwind }
@@ -102,7 +113,7 @@ attributes #1 = { convergent nounwind }
 !llvm.module.flags = !{!0}
 !air.version = !{!1}
 !air.language_version = !{!2}
-!air.kernel = !{!100, !101, !102, !103, !104}
+!air.kernel = !{!100, !101, !102, !103, !104, !105}
 
 !0 = !{i32 1, !"wchar_size", i32 4}
 !1 = !{i32 2, i32 4, i32 0}
@@ -111,8 +122,11 @@ attributes #1 = { convergent nounwind }
 !4 = !{!5, !6}
 !5 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"out"}
 !6 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"gid"}
+!7 = !{i32 2, !"air.threads_per_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"tpg"}
+!8 = !{!5, !6, !7}
 !100 = !{ptr @mark1D, !3, !4}
 !101 = !{ptr @mark2D, !3, !4}
 !102 = !{ptr @mark3D, !3, !4}
 !103 = !{ptr @mark_branch, !3, !4}
 !104 = !{ptr @mark_barrier, !3, !4}
+!105 = !{ptr @mark_grid_size, !3, !8}
