@@ -275,7 +275,7 @@ void write(Writer& out, const Iridium::FunctionInfo::StageInterfaceField& value)
 }
 
 void write(Writer& out, const Iridium::FunctionInfo& value) {
-	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs] = value;
+	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs] = value;
 	out.enumerator(type);
 	out.u32(static_cast<uint32_t>(functionConstants.size()));
 	for (const auto& item: functionConstants) {
@@ -301,6 +301,12 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 	out.boolean(stageInRegionSpecializationIDs.has_value());
 	if (stageInRegionSpecializationIDs) {
 		for (auto id: *stageInRegionSpecializationIDs) {
+			out.u32(id);
+		}
+	}
+	out.boolean(gridSizeSpecializationIDs.has_value());
+	if (gridSizeSpecializationIDs) {
+		for (auto id: *gridSizeSpecializationIDs) {
 			out.u32(id);
 		}
 	}
@@ -410,6 +416,13 @@ void read(Reader& in, Iridium::FunctionInfo& value) {
 			id = in.u32();
 		}
 		value.stageInRegionSpecializationIDs = ids;
+	}
+	if (in.boolean()) {
+		std::array<uint32_t, 3> ids;
+		for (auto& id: ids) {
+			id = in.u32();
+		}
+		value.gridSizeSpecializationIDs = ids;
 	}
 }
 

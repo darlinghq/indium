@@ -3663,6 +3663,8 @@ static constexpr uint32_t firstFunctionConstantSpecializationID = 3;
 static constexpr size_t maxFunctionConstantIndex = 65535;
 // The stage-in region of a kernel, the origin and then the size, follows the function constants.
 static constexpr uint32_t firstStageInRegionSpecializationID = firstFunctionConstantSpecializationID + 2 * (maxFunctionConstantIndex + 1);
+// The grid size a kernel keeps its threads inside (see FunctionInfo::gridSizeSpecializationIDs) follows the stage-in region.
+static constexpr uint32_t firstGridSizeSpecializationID = firstStageInRegionSpecializationID + 6;
 
 // A set of the basic blocks of a function, a bit for each block's position in the function.
 struct BlockSet {
@@ -4822,15 +4824,39 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		}
 	}
 
+	// A kernel without a threadgroup barrier skips every thread beyond the grid size it is dispatched over, which
+	// only differs from the grid of whole threadgroups when the application dispatches threads (Metal's
+	// dispatchThreads:) over a grid that is not a multiple of the threadgroup size. The check is the first
+	// thing the function does, so the entry block of the AIR function gets a label of its own after it.
+	bool masksGrid = false;
+	if (funcInfo.type == FunctionType::Kernel) {
+		masksGrid = true;
+		for (LLVMBasicBlockRef bb = DynamicLLVM::LLVMGetFirstBasicBlock(_function); bb != nullptr && masksGrid; bb = DynamicLLVM::LLVMGetNextBasicBlock(bb)) {
+			for (LLVMValueRef inst = DynamicLLVM::LLVMGetFirstInstruction(bb); inst != nullptr; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+				if (DynamicLLVM::LLVMGetInstructionOpcode(inst) != LLVMCall) {
+					continue;
+				}
+				size_t len = 0;
+				auto rawName = DynamicLLVM::LLVMGetValueName2(DynamicLLVM::LLVMGetCalledValue(inst), &len);
+				// the threads that wait at a barrier must all arrive, so they cannot leave early
+				if (rawName && std::string_view(rawName, len) == "air.wg.barrier") {
+					masksGrid = false;
+					break;
+				}
+			}
+		}
+	}
+
 	// assign an ID to each block
 	bool isFirst = true;
 	for (LLVMBasicBlockRef bb = DynamicLLVM::LLVMGetFirstBasicBlock(_function); bb != nullptr; bb = DynamicLLVM::LLVMGetNextBasicBlock(bb)) {
-		if (isFirst) {
+		if (isFirst && !masksGrid) {
 			isFirst = false;
 
 			// assign the existing ID
 			builder.associateExistingResultID(firstLabelID, reinterpret_cast<uintptr_t>(bb));
 		} else {
+			isFirst = false;
 			// assign a new ID
 			builder.associateResultID(reinterpret_cast<uintptr_t>(bb));
 		}
@@ -5126,6 +5152,31 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			isFirst = false;
 
 			// we already have a label inserted
+			if (masksGrid) {
+				std::array<uint32_t, 3> ids;
+				for (uint32_t i = 0; i < 3; ++i) {
+					ids[i] = firstGridSizeSpecializationID + i;
+				}
+				funcInfo.gridSizeSpecializationIDs = ids;
+
+				// every component of the thread's position in the grid is below the grid size, which keeps
+				// every thread until a dispatch sets it
+				auto boolType = builder.declareType(SPIRV::Type(SPIRV::Type::BooleanTag {}));
+				auto position = builder.encodeLoad(uvec3Type, globalInvocationIdVar);
+				SPIRV::ResultID inside = SPIRV::ResultIDInvalid;
+				for (uint32_t i = 0; i < 3; ++i) {
+					auto component = builder.encodeCompositeExtract(u32Type, position, { i });
+					auto below = builder.encodeOp(SPIRV::Opcode::ULessThan, boolType, { component, builder.declareConstantScalar<uint32_t>(UINT32_MAX, ids[i]) });
+					inside = inside == SPIRV::ResultIDInvalid ? below : builder.encodeOp(SPIRV::Opcode::LogicalAnd, boolType, { inside, below });
+				}
+				auto leave = builder.reserveResultID();
+				auto stay = builder.lookupResultID(reinterpret_cast<uintptr_t>(bb));
+				builder.encodeSelectionMerge(stay);
+				builder.encodeBranchConditional(inside, stay, leave);
+				builder.insertLabel(leave);
+				builder.encodeReturn();
+				builder.insertLabel(stay);
+			}
 		} else {
 			// insert a new label
 			builder.insertLabel(builder.lookupResultID(reinterpret_cast<uintptr_t>(bb)));

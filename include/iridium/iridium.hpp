@@ -171,6 +171,13 @@ namespace Iridium {
 		 * origin and size, x, y and z of each, 32-bit unsigned integers.
 		 */
 		std::optional<std::array<uint32_t, 6>> stageInRegionSpecializationIDs;
+
+		/**
+		 * For a kernel that skips the threads beyond a grid size: the SpecIds of the grid size, x, y and z, 32-bit
+		 * unsigned integers that default to the largest value, which keeps every thread. A kernel with a
+		 * threadgroup barrier has none, because all of its threads must reach the barrier.
+		 */
+		std::optional<std::array<uint32_t, 3>> gridSizeSpecializationIDs;
 	};
 
 	struct OutputInfo {

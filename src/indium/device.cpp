@@ -213,6 +213,7 @@ namespace {
 			}
 
 			functionInfo.stageInRegionSpecializationIDs = info.stageInRegionSpecializationIDs;
+			functionInfo.gridSizeSpecializationIDs = info.gridSizeSpecializationIDs;
 
 			{
 				std::unordered_set<std::string> interfaceNames;
