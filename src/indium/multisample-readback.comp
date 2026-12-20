@@ -1,0 +1,33 @@
+// Copyright (C) 2026 Lubos Dolezel
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// The host read of a multisample depth texture (see MultisampleReadbackKernel). A Vulkan multisample image can be
+// neither mapped nor copied to a buffer, so each sample of a region is fetched and written to a buffer in the layout
+// Metal's getBytes gives: the samples of a pixel adjacent, pixel after pixel, row after row, without padding.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2DMS depthImage;
+layout(set = 0, binding = 1, std430) writeonly buffer Samples {
+	float values[];
+} samples;
+
+layout(push_constant) uniform Params {
+	uint originX;
+	uint originY;
+	uint width;
+	uint height;
+	uint sampleCount;
+} params;
+
+void main() {
+	uvec2 pixel = gl_GlobalInvocationID.xy;
+	if (pixel.x >= params.width || pixel.y >= params.height) {
+		return;
+	}
+	uint first = (pixel.y * params.width + pixel.x) * params.sampleCount;
+	for (uint sampleIndex = 0; sampleIndex < params.sampleCount; ++sampleIndex) {
+		samples.values[first + sampleIndex] = texelFetch(depthImage, ivec2(params.originX + pixel.x, params.originY + pixel.y), int(sampleIndex)).r;
+	}
+}
