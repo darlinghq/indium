@@ -594,18 +594,18 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 	bool isColor = (imageAspect & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
 	bool isDepthStencil = (imageAspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
 
-	// QUIRK: a Depth32Float multisample texture can have shared or managed storage. A Vulkan multisample image cannot be
+	// QUIRK: a Depth32Float or Depth32Float_Stencil8 multisample texture can have shared or managed storage. A Vulkan multisample image cannot be
 	// mapped, so the image stays in device memory and getBytes reads its samples with a compute pass
 	// (MultisampleReadbackKernel). Evidence (tier 1, black-box probes P7 and P8 on macOS 26.1, Apple M1 Pro): Shared
-	// 2DMultisample Depth32Float textures of four samples are made, an MTKView's
+	// 2DMultisample Depth32Float and Depth32Float_Stencil8 textures of four samples are made, an MTKView's
 	// depthStencilStorageMode set to Shared gives one, and getBytes on it returns the raw samples (see downloadRegion).
-	// Other formats are not probed and stay private (Depth32Float_Stencil8 is stored as 8 bytes a pixel on a Mac, so
-	// what getBytes returns for it is not known).
+	// Probe P11 shows getBytes on the combined format writes the depth only, as it does for Depth32Float. Other formats
+	// are not probed and stay private.
 	// Test: depth-get-bytes in indium's tests
 	const bool multisampleDepthReadback = _descriptor.sampleCount > 1 && _storageMode != StorageMode::Private
-		&& _descriptor.pixelFormat == PixelFormat::Depth32Float;
+		&& (_descriptor.pixelFormat == PixelFormat::Depth32Float || _descriptor.pixelFormat == PixelFormat::Depth32Float_Stencil8);
 	if (_descriptor.sampleCount > 1 && (info.imageType != VK_IMAGE_TYPE_2D || info.mipLevels != 1 || (_storageMode != StorageMode::Private && !multisampleDepthReadback))) {
-		throw std::runtime_error("Multisample textures require private 2D storage with one mip level (shared or managed storage only for Depth32Float)");
+		throw std::runtime_error("Multisample textures require private 2D storage with one mip level (shared or managed storage only for Depth32Float and Depth32Float_Stencil8)");
 	}
 
 	bool canBeLinear = true;
@@ -1649,6 +1649,10 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 		throw std::runtime_error("Invalid usage of getBytes on non-managed and non-shared texture");
 	}
 	if (_descriptor.sampleCount > 1) {
+		// the samples are read as depth floats; a stencil view of the texture would need its own pass
+		if (accessFormat != PixelFormat::Depth32Float && accessFormat != PixelFormat::Depth32Float_Stencil8) {
+			throw std::runtime_error("Invalid usage of getBytes on a view of a multisample texture in a format with no known texel size");
+		}
 		downloadMultisample(region, mipmapLevel, slice, bytes, bytesPerRow);
 		return;
 	}
@@ -1661,9 +1665,13 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 	// read only by their storage mode, and does not say that a depth texture is refused. Evidence (tier 5, inference):
 	// Apple's Chess sample (the Metal renderer of Chess 3.18) reads the depth under the mouse with getBytes on the
 	// depth texture of its MTKView, which is shared, to find the square that was clicked, and works on macOS. Not
-	// observed on a Mac (no Metal device was available). The combined depth/stencil formats stay refused.
+	// observed on a Mac (no Metal device was available).
+	// QUIRK: getBytes on a Depth32Float_Stencil8 texture writes the depth floats only, 4 bytes a pixel, with no stencil
+	// byte, instead of failing. Evidence (tier 1, black-box probe P11 on macOS 26.1, Apple M1 Pro): a 2x1 read of a
+	// single-sample texture cleared to 0.25 writes two floats of 0.25 at bytesPerRow 8 and 16. The stencil is read on a
+	// Mac through an X32_Stencil8 view, which is not handled here.
 	// Test: depth-get-bytes in indium's tests
-	const size_t depthTexelBytes = accessFormat == PixelFormat::Depth32Float ? 4 : accessFormat == PixelFormat::Depth16Unorm ? 2 : 0;
+	const size_t depthTexelBytes = accessFormat == PixelFormat::Depth32Float || accessFormat == PixelFormat::Depth32Float_Stencil8 ? 4 : accessFormat == PixelFormat::Depth16Unorm ? 2 : 0;
 	if (block.bytes == 0 && depthTexelBytes != 0) {
 		block = { 1, 1, depthTexelBytes };
 	}
@@ -1766,7 +1774,8 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 	}
 	copyInfo.bufferRowLength = pitch.rowLength;
 	copyInfo.bufferImageHeight = pitch.imageHeight;
-	copyInfo.imageSubresource.aspectMask = aspect;
+	// a copy names one aspect: the depth of a combined format (the layout change above names both)
+	copyInfo.imageSubresource.aspectMask = accessFormat == PixelFormat::Depth32Float_Stencil8 ? VK_IMAGE_ASPECT_DEPTH_BIT : aspect;
 	copyInfo.imageSubresource.mipLevel = mipmapLevel;
 	copyInfo.imageSubresource.baseArrayLayer = slice;
 	copyInfo.imageSubresource.layerCount = 1;
@@ -1852,14 +1861,16 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 	}
 };
 
-// QUIRK: getBytes on a shared or managed multisample Depth32Float texture writes every sample of every pixel of the region, the
+// QUIRK: getBytes on a shared or managed multisample Depth32Float or Depth32Float_Stencil8 texture writes every sample of every pixel of the region, the
 // samples of a pixel adjacent (pixel 0 sample 0..n-1, pixel 1 sample 0..n-1, ...), and moves to the next row of the caller's
 // bytes by bytesPerRow. A bytesPerRow of width * 4 * sampleCount gives the samples with no gap; a smaller one makes the rows
 // overlap, so the next row overwrites the end of the last one. The samples are not resolved: the pixels a primitive covers in
 // part have mixed values. Evidence (tier 1, black-box probe P8 on macOS 26.1, Apple M1 Pro, Depth32Float, four samples, 4x4):
 // a full-screen triangle at depth 0.25 over a clear of 1.0 reads back 0.25 in all 64 floats with bytesPerRow 64, and a diagonal
 // triangle reads "1 1 0.25 0.25 | 1 1 1 1 ..." in the first row; with bytesPerRow 16 every row holds the four samples of the
-// first pixel of its row. Neither raises.
+// first pixel of its row. Neither raises. Probe P11 (same Mac) on Depth32Float_Stencil8, 4 samples, region 2x1: 8 floats of
+// depth, 4 bytes a sample and no stencil byte, the same as Depth32Float. Stencil is not read: a Mac reads it through an
+// X32_Stencil8 view (one byte a sample), which is not handled here.
 // Test: depth-get-bytes in indium's tests
 void Indium::ConcreteTexture::downloadMultisample(Indium::Region region, size_t mipmapLevel, size_t slice, void* bytes, size_t bytesPerRow) {
 	if (mipmapLevel != 0 || slice != 0 || region.origin.z != 0 || region.size.depth > 1
