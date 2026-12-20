@@ -80,6 +80,7 @@ set(indium_sources
 	src/indium/sampler.cpp
 	src/indium/spirv-scan.cpp
 	src/indium/extended-range-kernel.cpp
+	src/indium/multisample-readback-kernel.cpp
 	src/indium/sha256.cpp
 	src/indium/texture.cpp
 	src/indium/visibility-results.cpp
