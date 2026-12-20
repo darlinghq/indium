@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Lubos Dolezel
 //
 // QUIRK test (see the QUIRK comment in ConcreteTexture::downloadRegion): getBytes on a shared Depth32Float texture
-// that a render pass cleared reads the depth values. A combined depth/stencil texture is still refused.
+// that a render pass cleared reads the depth values, and so does a combined depth/stencil texture (probe P11).
 //
 // Also the QUIRK in ConcreteTexture::downloadMultisample: getBytes on a shared multisample depth texture returns the raw
 // samples, the samples of a pixel adjacent, with the layout the Mac probe P8 measured. Needs a Vulkan device.
@@ -54,26 +54,52 @@ int main() {
         for (float value : row) all = all && value == 0.5f;
         check(all, "a row reads the cleared depth");
 
-        // negative control: a combined depth/stencil texture has no single texel size
+        // P11: getBytes of a combined depth/stencil texture writes the depth floats only, 4 bytes a pixel
+        auto clearDepth025 = [&](const std::shared_ptr<Indium::Texture>& texture) {
+            Indium::RenderPassDescriptor combinedPass {};
+            Indium::RenderPassDepthAttachmentDescriptor depthPart {};
+            depthPart.texture = texture;
+            depthPart.loadAction = Indium::LoadAction::Clear;
+            depthPart.storeAction = Indium::StoreAction::Store;
+            depthPart.clearDepth = 0.25;
+            combinedPass.depthAttachment = depthPart;
+            Indium::RenderPassStencilAttachmentDescriptor stencilPart {};
+            stencilPart.texture = texture;
+            stencilPart.loadAction = Indium::LoadAction::Clear;
+            stencilPart.storeAction = Indium::StoreAction::Store;
+            stencilPart.clearStencil = 0x5A;
+            combinedPass.stencilAttachment = stencilPart;
+            auto clearCommand = queue->commandBuffer();
+            clearCommand->renderCommandEncoder(combinedPass)->endEncoding();
+            clearCommand->commit();
+            clearCommand->waitUntilCompleted();
+        };
+        // the floats that a 2x1 read wrote into 16 floats filled with -7, and whether the rest is untouched
+        auto writtenFloats = [](const std::vector<float>& floats) {
+            size_t written = 0;
+            while (written < floats.size() && floats[written] != -7.0f) ++written;
+            bool restUntouched = true;
+            for (size_t i = written; i < floats.size(); ++i) restUntouched = restUntouched && floats[i] == -7.0f;
+            return restUntouched ? written : floats.size() + 1;
+        };
         auto combined = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::Depth32Float_Stencil8, 4, 4, false);
         combined.resourceOptions = Indium::ResourceOptions::StorageModeShared;
         combined.usage = Indium::TextureUsage::RenderTarget;
         auto both = device->newTexture(combined);
-        bool refused = false;
+        check(both != nullptr, "the shared depth/stencil texture is made");
         if (both) {
-            try {
-                float bytes[4];
-                both->getBytes(Indium::Region { 0, 0, 0, 1, 1, 1 }, 0, bytes, 16);
-            } catch (const std::exception&) {
-                refused = true;
+            clearDepth025(both);
+            for (size_t bytesPerRow : { 8, 16 }) {
+                std::vector<float> floats(16, -7.0f);
+                both->getBytes(Indium::Region::make2D(0, 0, 2, 1), 0, floats.data(), bytesPerRow);
+                bool depths = floats[0] == 0.25f && floats[1] == 0.25f;
+                check(depths && writtenFloats(floats) == 2, "a depth/stencil read writes two floats of depth for 2x1 (P11)");
             }
         }
-        check(both == nullptr || refused, "negative control: a depth/stencil texture is still refused");
 
         // a shared multisample depth texture: draw depth 0.25 over a clear of 1.0 and read the samples back
-        {
-            const auto format = Indium::PixelFormat::Depth32Float;
-            const char* name = "Depth32Float";
+        for (auto format : { Indium::PixelFormat::Depth32Float, Indium::PixelFormat::Depth32Float_Stencil8 }) {
+            const char* name = format == Indium::PixelFormat::Depth32Float ? "Depth32Float" : "Depth32Float_Stencil8";
             constexpr size_t size = 4, samples = 4, rowFloats = size * samples;
             auto msDescriptor = Indium::TextureDescriptor::texture2DDescriptor(format, size, size, false);
             msDescriptor.textureType = Indium::TextureType::e2DMultisample;
@@ -83,6 +109,7 @@ int main() {
             auto msaa = device->newTexture(msDescriptor);
             check(msaa != nullptr, "a shared multisample depth texture is made");
             if (!msaa) throw std::runtime_error("no shared multisample depth texture");
+            const bool combinedFormat = format == Indium::PixelFormat::Depth32Float_Stencil8;
 
             Indium::LibraryReflection reflection;
             reflection.functions["main"].functionType = Indium::FunctionType::Vertex;
@@ -91,6 +118,7 @@ int main() {
             pipelineDescriptor.vertexFunction = library->newFunction("main");
             pipelineDescriptor.rasterSampleCount = samples;
             pipelineDescriptor.depthAttachmentPixelFormat = format;
+            if (combinedFormat) pipelineDescriptor.stencilAttachmentPixelFormat = format;
             auto pipeline = device->newRenderPipelineState(pipelineDescriptor);
             Indium::DepthStencilDescriptor depthDescriptor {};
             depthDescriptor.depthCompareFunction = Indium::CompareFunction::Always;
@@ -106,6 +134,14 @@ int main() {
                 msAttachment.storeAction = Indium::StoreAction::Store;
                 msAttachment.clearDepth = 1.0;
                 msPass.depthAttachment = msAttachment;
+                if (combinedFormat) {
+                    Indium::RenderPassStencilAttachmentDescriptor stencil {};
+                    stencil.texture = msaa;
+                    stencil.loadAction = Indium::LoadAction::Clear;
+                    stencil.storeAction = Indium::StoreAction::Store;
+                    stencil.clearStencil = 0x5A;
+                    msPass.stencilAttachment = stencil;
+                }
                 auto msCommand = queue->commandBuffer();
                 auto encoder = msCommand->renderCommandEncoder(msPass);
                 encoder->setRenderPipelineState(pipeline);
@@ -135,6 +171,31 @@ int main() {
                 std::snprintf(what, sizeof(what), "%s %s: the covered pixels (%zu of 16) and mixed ones (%zu) are as drawn", name, label, covered, mixed);
                 if (firstVertex == 0) {
                     check(covered == 16 && mixed == 0, what);
+
+                    // P11: a 2x1 read of four samples writes eight floats, whatever the format
+                    std::vector<float> two(16, -7.0f);
+                    msaa->getBytes(Indium::Region::make2D(0, 0, 2, 1), 0, two.data(), 2 * samples * sizeof(float));
+                    bool eight = writtenFloats(two) == 8;
+                    for (size_t i = 0; i < 8; ++i) eight = eight && two[i] == 0.25f;
+                    std::snprintf(what, sizeof(what), "%s: a 2x1 read of four samples writes eight floats of depth (P11)", name);
+                    check(eight, what);
+
+                    if (combinedFormat) {
+                        // negative control: a stencil view is refused (a Mac writes stencil bytes, which are not read here)
+                        auto stencilView = msaa->newTextureView(Indium::PixelFormat::X32_Stencil8);
+                        bool refusedView = stencilView == nullptr;
+                        std::vector<unsigned char> untouched(64, 0xEE);
+                        if (stencilView) {
+                            try {
+                                stencilView->getBytes(Indium::Region::make2D(0, 0, 2, 1), 0, untouched.data(), 8);
+                            } catch (const std::exception&) {
+                                refusedView = true;
+                            }
+                        }
+                        bool unchanged = true;
+                        for (unsigned char byte : untouched) unchanged = unchanged && byte == 0xEE;
+                        check(refusedView && unchanged, "negative control: getBytes on a stencil view of the multisample texture throws and writes nothing");
+                    }
                 } else if (firstVertex == 3) {
                     // pixel-major: pixels 0 and 1 of each row are all 0.25, pixels 2 and 3 all 1.0
                     bool layout = covered == 8 && mixed == 0;
