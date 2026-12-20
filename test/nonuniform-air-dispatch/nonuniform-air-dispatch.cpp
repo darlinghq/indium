@@ -123,6 +123,14 @@ int main() {
 			ok = run("mark_branch", { 11, 1, 1 }, { 4, 1, 1 }, true, branch, written);
 			report(ok && written == 11, "a kernel with a branch runs exactly the threads of a cut grid");
 
+			// [[threads_per_grid]] is the grid that was dispatched, not the whole threadgroups that cover it
+			ok = run("mark_grid_size", { 10, 1, 1 }, { 4, 1, 1 }, true, [](size_t) { return uint32_t(10); }, written);
+			report(ok && written == 10, "threads_per_grid of a cut grid is the size of the grid");
+			ok = run("mark_grid_size", { 12, 1, 1 }, { 4, 1, 1 }, true, [](size_t) { return uint32_t(12); }, written);
+			report(ok && written == 12, "threads_per_grid of a grid of whole threadgroups is the size of the grid");
+			ok = run("mark_grid_size", { 3, 1, 1 }, { 4, 1, 1 }, false, [](size_t) { return uint32_t(12); }, written);
+			report(ok && written == 12, "threads_per_grid of dispatchThreadgroups is the threads of its threadgroups");
+
 			// a kernel that cannot skip threads
 			ok = run("mark_barrier", { 8, 1, 1 }, { 4, 1, 1 }, true, sequence, written);
 			report(ok && written == 8, "a kernel with a barrier runs a grid that is a whole number of threadgroups");
