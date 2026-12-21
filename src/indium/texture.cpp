@@ -596,7 +596,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 
 	// QUIRK: a Depth32Float or Depth32Float_Stencil8 multisample texture can have shared or managed storage. A Vulkan multisample image cannot be
 	// mapped, so the image stays in device memory and getBytes reads its samples with a compute pass
-	// (MultisampleReadbackKernel). Evidence (tier 1, black-box probes P7 and P8 on macOS 26.1, Apple M1 Pro): Shared
+	// (MultisampleReadbackKernel). Evidence (tier 2, black-box probes P7 and P8 on macOS 26.1, Apple M1 Pro): Shared
 	// 2DMultisample Depth32Float and Depth32Float_Stencil8 textures of four samples are made, an MTKView's
 	// depthStencilStorageMode set to Shared gives one, and getBytes on it returns the raw samples (see downloadRegion).
 	// Probe P11 shows getBytes on the combined format writes the depth only, as it does for Depth32Float. Other formats
@@ -1667,7 +1667,7 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 	// depth texture of its MTKView, which is shared, to find the square that was clicked, and works on macOS. Not
 	// observed on a Mac (no Metal device was available).
 	// QUIRK: getBytes on a Depth32Float_Stencil8 texture writes the depth floats only, 4 bytes a pixel, with no stencil
-	// byte, instead of failing. Evidence (tier 1, black-box probe P11 on macOS 26.1, Apple M1 Pro): a 2x1 read of a
+	// byte, instead of failing. Evidence (tier 2, black-box probe P11 on macOS 26.1, Apple M1 Pro): a 2x1 read of a
 	// single-sample texture cleared to 0.25 writes two floats of 0.25 at bytesPerRow 8 and 16. The stencil is read on a
 	// Mac through an X32_Stencil8 view, which is not handled here.
 	// Test: depth-get-bytes in indium's tests
@@ -1865,7 +1865,7 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 // samples of a pixel adjacent (pixel 0 sample 0..n-1, pixel 1 sample 0..n-1, ...), and moves to the next row of the caller's
 // bytes by bytesPerRow. A bytesPerRow of width * 4 * sampleCount gives the samples with no gap; a smaller one makes the rows
 // overlap, so the next row overwrites the end of the last one. The samples are not resolved: the pixels a primitive covers in
-// part have mixed values. Evidence (tier 1, black-box probe P8 on macOS 26.1, Apple M1 Pro, Depth32Float, four samples, 4x4):
+// part have mixed values. Evidence (tier 2, black-box probe P8 on macOS 26.1, Apple M1 Pro, Depth32Float, four samples, 4x4):
 // a full-screen triangle at depth 0.25 over a clear of 1.0 reads back 0.25 in all 64 floats with bytesPerRow 64, and a diagonal
 // triangle reads "1 1 0.25 0.25 | 1 1 1 1 ..." in the first row; with bytesPerRow 16 every row holds the four samples of the
 // first pixel of its row. Neither raises. Probe P11 (same Mac) on Depth32Float_Stencil8, 4 samples, region 2x1: 8 floats of
