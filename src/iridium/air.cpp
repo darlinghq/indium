@@ -2285,6 +2285,20 @@ static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef
 			resID = builder.encodeOp(Opcode::FRem, type, { operand(0), operand(1) });
 			return true;
 		}
+		if (fn == "fmin3" || fn == "fmax3" || fn == "fmedian3") {
+			// the minimum, the maximum and the middle value of three floats, MSL's fmin3, fmax3 and fmedian3
+			auto min = [&](ResultID a, ResultID b) { return builder.encodeGLSLOp(GLSLOpcode::FMin, type, { a, b }); };
+			auto max = [&](ResultID a, ResultID b) { return builder.encodeGLSLOp(GLSLOpcode::FMax, type, { a, b }); };
+			auto x = operand(0), y = operand(1), z = operand(2);
+			if (fn == "fmin3") {
+				resID = min(x, min(y, z));
+			} else if (fn == "fmax3") {
+				resID = max(x, max(y, z));
+			} else {
+				resID = max(min(x, y), min(max(x, y), z));
+			}
+			return true;
+		}
 		if (fn == "dot") {
 			resID = builder.encodeArithBinop(Opcode::Dot, type, operand(0), operand(1));
 			return true;
