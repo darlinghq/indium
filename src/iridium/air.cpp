@@ -4295,6 +4295,22 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			_parameterIDs.push_back(load);
 			builder.associateExistingResultID(load, llparamVal);
 			builder.setResultType(load, boolType);
+		} else if (kind == "air.point_coord") {
+			// the position of the fragment within the point being rasterized, [[point_coord]] in MSL: a float2
+			auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
+			if (DynamicLLVM::LLVMGetTypeKind(parameterType) != LLVMVectorTypeKind || DynamicLLVM::LLVMGetVectorSize(parameterType) != 2 ||
+				DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMGetElementType(parameterType)) != LLVMFloatTypeKind) {
+				throw ImpossibleResultID("point_coord must be a float2");
+			}
+			auto vec2Type = llvmTypeToSPIRVType(builder, parameterType);
+			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, vec2Type, 8));
+			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Input);
+			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::PointCoord) } });
+			builder.referenceGlobalVariable(var);
+			auto load = builder.encodeLoad(vec2Type, var);
+			_parameterIDs.push_back(load);
+			builder.associateExistingResultID(load, llparamVal);
+			builder.setResultType(load, vec2Type);
 		} else if (kind == "air.position") {
 			auto load = builder.encodeLoad(vec4Type, fragCoordVar);
 			_parameterIDs.push_back(load);

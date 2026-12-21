@@ -149,6 +149,9 @@ add_test(NAME physical-pointer
 	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/physical-pointer/check.sh" $<TARGET_FILE:mtl2spv> "${CMAKE_CURRENT_BINARY_DIR}/physical-pointer-out")
 add_test(NAME narrow-texel-indices
 	COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/texture-write/check-narrow-indices.sh" $<TARGET_FILE:mtl2spv> "${CMAKE_CURRENT_BINARY_DIR}/narrow-texel-indices-out")
+add_iridium_check(indium-test-point-coord point-coord/point-coord-module.cpp)
+add_test(NAME point-coord
+	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/point-coord/check.sh" $<TARGET_FILE:indium-test-point-coord> "${CMAKE_CURRENT_BINARY_DIR}/point-coord-out")
 add_iridium_check(indium-test-vector-types vector-layout/vector-types.cpp)
 add_test(NAME vector-types COMMAND indium-test-vector-types)
 # built so a Type constructor change cannot silently break it; its spirv-val step is manual
