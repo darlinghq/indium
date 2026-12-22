@@ -152,6 +152,9 @@ add_test(NAME narrow-texel-indices
 add_iridium_check(indium-test-point-coord point-coord/point-coord-module.cpp)
 add_test(NAME point-coord
 	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/point-coord/check.sh" $<TARGET_FILE:indium-test-point-coord> "${CMAKE_CURRENT_BINARY_DIR}/point-coord-out")
+add_iridium_check(indium-test-half-derivatives half-derivatives/half-derivatives-module.cpp)
+add_test(NAME half-derivatives
+	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/half-derivatives/check.sh" $<TARGET_FILE:indium-test-half-derivatives> "${CMAKE_CURRENT_BINARY_DIR}/half-derivatives-out")
 add_iridium_check(indium-test-float-min-max3 float-min-max3/float-min-max3.cpp)
 add_test(NAME float-min-max3
 	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/float-min-max3/check.sh" $<TARGET_FILE:indium-test-float-min-max3> "${CMAKE_CURRENT_BINARY_DIR}/float-min-max3-out")
