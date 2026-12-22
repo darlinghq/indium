@@ -5,6 +5,7 @@
 #include <indium/view-formats.private.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <indium/dmabuf-export.private.hpp>
+#include <indium/multisample-readback-kernel.private.hpp>
 
 #include <stdexcept>
 #include <cstring>
@@ -629,8 +630,18 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 	bool isColor = (imageAspect & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
 	bool isDepthStencil = (imageAspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
 
-	if (_descriptor.sampleCount > 1 && (info.imageType != VK_IMAGE_TYPE_2D || info.mipLevels != 1 || _storageMode != StorageMode::Private)) {
-		throw std::runtime_error("Multisample textures require private 2D storage with one mip level");
+	// QUIRK: a Depth32Float or Depth32Float_Stencil8 multisample texture can have shared or managed storage. A Vulkan multisample image cannot be
+	// mapped, so the image stays in device memory and getBytes reads its samples with a compute pass
+	// (MultisampleReadbackKernel). Evidence (tier 2, black-box probes P7 and P8 on macOS 26.1, Apple M1 Pro): Shared
+	// 2DMultisample Depth32Float and Depth32Float_Stencil8 textures of four samples are made, an MTKView's
+	// depthStencilStorageMode set to Shared gives one, and getBytes on it returns the raw samples (see downloadRegion).
+	// Probe P11 shows getBytes on the combined format writes the depth only, as it does for Depth32Float. Other formats
+	// are not probed and stay private.
+	// Test: depth-get-bytes in indium's tests
+	const bool multisampleDepthReadback = _descriptor.sampleCount > 1 && _storageMode != StorageMode::Private
+		&& (_descriptor.pixelFormat == PixelFormat::Depth32Float || _descriptor.pixelFormat == PixelFormat::Depth32Float_Stencil8);
+	if (_descriptor.sampleCount > 1 && (info.imageType != VK_IMAGE_TYPE_2D || info.mipLevels != 1 || (_storageMode != StorageMode::Private && !multisampleDepthReadback))) {
+		throw std::runtime_error("Multisample textures require private 2D storage with one mip level (shared or managed storage only for Depth32Float and Depth32Float_Stencil8)");
 	}
 
 	bool canBeLinear = true;
@@ -816,6 +827,13 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 	// that it fails. Not observed on a Mac (no Metal device was available).
 	// Test: depth-shader-write in indium's tests
 	const bool multisample = _descriptor.sampleCount > 1;
+	if (multisampleDepthReadback) {
+		// the readback pass fetches the samples through a sampled view
+		if (!(features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+			throw std::runtime_error("The device cannot sample a multisample depth texture, which getBytes needs");
+		}
+		info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+	}
 	if ((descriptor.usage & TextureUsage::ShaderWrite) != TextureUsage::Unknown && !compressedFormat && !multisample && !isDepthStencil) {
 		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
 	} else if (unknownUsage && _descriptor.sampleCount == 1 && (_descriptor.pixelFormat != PixelFormat::A8Unorm || _device->nativeA8UnormEnabled()) && (features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
@@ -1520,6 +1538,9 @@ void Indium::ConcreteTexture::uploadRegion(Indium::Region region, size_t mipmapL
 	if (_storageMode != StorageMode::Managed && _storageMode != StorageMode::Shared) {
 		throw std::runtime_error("Invalid usage of replaceRegion on non-managed and non-shared texture");
 	}
+	if (_descriptor.sampleCount > 1) {
+		throw std::runtime_error("Invalid usage of replaceRegion on a multisample texture");
+	}
 
 	if (_backingBuffer) {
 		// the rows of the texture are the buffer's, so this is a host write to the buffer (a shadow image is
@@ -1663,6 +1684,14 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 	if (_storageMode != StorageMode::Managed && _storageMode != StorageMode::Shared) {
 		throw std::runtime_error("Invalid usage of getBytes on non-managed and non-shared texture");
 	}
+	if (_descriptor.sampleCount > 1) {
+		// the samples are read as depth floats; a stencil view of the texture would need its own pass
+		if (accessFormat != PixelFormat::Depth32Float && accessFormat != PixelFormat::Depth32Float_Stencil8) {
+			throw std::runtime_error("Invalid usage of getBytes on a view of a multisample texture in a format with no known texel size");
+		}
+		downloadMultisample(region, mipmapLevel, slice, bytes, bytesPerRow);
+		return;
+	}
 
 	// The unit of a buffer row: one texel, or for a block-compressed format one block, whose rows are
 	// bytesPerRow apart (a "row" of a compressed format is a row of blocks, as in replaceRegion).
@@ -1672,9 +1701,13 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 	// read only by their storage mode, and does not say that a depth texture is refused. Evidence (tier 5, inference):
 	// Apple's Chess sample (the Metal renderer of Chess 3.18) reads the depth under the mouse with getBytes on the
 	// depth texture of its MTKView, which is shared, to find the square that was clicked, and works on macOS. Not
-	// observed on a Mac (no Metal device was available). The combined depth/stencil formats stay refused.
+	// observed on a Mac (no Metal device was available).
+	// QUIRK: getBytes on a Depth32Float_Stencil8 texture writes the depth floats only, 4 bytes a pixel, with no stencil
+	// byte, instead of failing. Evidence (tier 2, black-box probe P11 on macOS 26.1, Apple M1 Pro): a 2x1 read of a
+	// single-sample texture cleared to 0.25 writes two floats of 0.25 at bytesPerRow 8 and 16. The stencil is read on a
+	// Mac through an X32_Stencil8 view, which is not handled here.
 	// Test: depth-get-bytes in indium's tests
-	const size_t depthTexelBytes = accessFormat == PixelFormat::Depth32Float ? 4 : accessFormat == PixelFormat::Depth16Unorm ? 2 : 0;
+	const size_t depthTexelBytes = accessFormat == PixelFormat::Depth32Float || accessFormat == PixelFormat::Depth32Float_Stencil8 ? 4 : accessFormat == PixelFormat::Depth16Unorm ? 2 : 0;
 	if (block.bytes == 0 && depthTexelBytes != 0) {
 		block = { 1, 1, depthTexelBytes };
 	}
@@ -1777,7 +1810,8 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 	}
 	copyInfo.bufferRowLength = pitch.rowLength;
 	copyInfo.bufferImageHeight = pitch.imageHeight;
-	copyInfo.imageSubresource.aspectMask = aspect;
+	// a copy names one aspect: the depth of a combined format (the layout change above names both)
+	copyInfo.imageSubresource.aspectMask = accessFormat == PixelFormat::Depth32Float_Stencil8 ? VK_IMAGE_ASPECT_DEPTH_BIT : aspect;
 	copyInfo.imageSubresource.mipLevel = mipmapLevel;
 	copyInfo.imageSubresource.baseArrayLayer = slice;
 	copyInfo.imageSubresource.layerCount = 1;
@@ -1860,6 +1894,136 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 		for (size_t row = 0; row < rows; ++row) {
 			std::memcpy(static_cast<uint8_t*>(bytes) + image * imageStride + row * bytesPerRow, tmpBytes + image * imageStride + row * bytesPerRow, rowBytes);
 		}
+	}
+};
+
+// QUIRK: getBytes on a shared or managed multisample Depth32Float or Depth32Float_Stencil8 texture writes every sample of every pixel of the region, the
+// samples of a pixel adjacent (pixel 0 sample 0..n-1, pixel 1 sample 0..n-1, ...), and moves to the next row of the caller's
+// bytes by bytesPerRow. A bytesPerRow of width * 4 * sampleCount gives the samples with no gap; a smaller one makes the rows
+// overlap, so the next row overwrites the end of the last one. The samples are not resolved: the pixels a primitive covers in
+// part have mixed values. Evidence (tier 2, black-box probe P8 on macOS 26.1, Apple M1 Pro, Depth32Float, four samples, 4x4):
+// a full-screen triangle at depth 0.25 over a clear of 1.0 reads back 0.25 in all 64 floats with bytesPerRow 64, and a diagonal
+// triangle reads "1 1 0.25 0.25 | 1 1 1 1 ..." in the first row; with bytesPerRow 16 every row holds the four samples of the
+// first pixel of its row. Neither raises. Probe P11 (same Mac) on Depth32Float_Stencil8, 4 samples, region 2x1: 8 floats of
+// depth, 4 bytes a sample and no stencil byte, the same as Depth32Float. Stencil is not read: a Mac reads it through an
+// X32_Stencil8 view (one byte a sample), which is not handled here.
+// Test: depth-get-bytes in indium's tests
+void Indium::ConcreteTexture::downloadMultisample(Indium::Region region, size_t mipmapLevel, size_t slice, void* bytes, size_t bytesPerRow) {
+	if (mipmapLevel != 0 || slice != 0 || region.origin.z != 0 || region.size.depth > 1
+		|| region.origin.x + region.size.width > _descriptor.width || region.origin.y + region.size.height > _descriptor.height) {
+		throw std::runtime_error("Invalid region for getBytes on a multisample texture");
+	}
+	const size_t width = region.size.width;
+	const size_t height = region.size.height;
+	if (width == 0 || height == 0) {
+		return;
+	}
+	const size_t samples = _descriptor.sampleCount;
+	const size_t rowBytes = width * samples * sizeof(float);
+	auto tmpBuf = std::dynamic_pointer_cast<PrivateBuffer>(_device->newBuffer(rowBytes * height, ResourceOptions::StorageModeShared));
+	if (!tmpBuf) {
+		throw std::runtime_error("Cannot allocate the staging buffer to read a multisample texture");
+	}
+
+	_device->textureUploader().flush();
+
+	// made for each read: getBytes on a multisample texture is rare (the depth under the mouse), and the device's
+	// pipeline cache makes the pipeline cheap to make again
+	MultisampleReadbackKernel kernel(*_device);
+	VkDevice device = _device->device();
+
+	VkDescriptorPoolSize poolSizes[2] {};
+	poolSizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	poolSizes[0].descriptorCount = 1;
+	poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	poolSizes[1].descriptorCount = 1;
+	VkDescriptorPoolCreateInfo poolInfo {};
+	poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	poolInfo.maxSets = 1;
+	poolInfo.poolSizeCount = 2;
+	poolInfo.pPoolSizes = poolSizes;
+	VkDescriptorPool pool = VK_NULL_HANDLE;
+	if (DynamicVK::vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool) != VK_SUCCESS) {
+		throw std::runtime_error("Cannot create a descriptor pool to read a multisample texture");
+	}
+	VkDescriptorSetLayout setLayout = kernel.setLayout();
+	VkDescriptorSetAllocateInfo setInfo {};
+	setInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	setInfo.descriptorPool = pool;
+	setInfo.descriptorSetCount = 1;
+	setInfo.pSetLayouts = &setLayout;
+	VkDescriptorSet set = VK_NULL_HANDLE;
+	if (DynamicVK::vkAllocateDescriptorSets(device, &setInfo, &set) != VK_SUCCESS) {
+		DynamicVK::vkDestroyDescriptorPool(device, pool, nullptr);
+		throw std::runtime_error("Cannot allocate a descriptor set to read a multisample texture");
+	}
+
+	// the one-shot command pool is shared by every thread that uploads or reads back
+	std::unique_lock oneshotLock(_device->oneshotCommandPoolMutex());
+	VkCommandBufferAllocateInfo cmdBufAllocInfo {};
+	cmdBufAllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	cmdBufAllocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cmdBufAllocInfo.commandPool = _device->oneshotCommandPool();
+	cmdBufAllocInfo.commandBufferCount = 1;
+	VkCommandBuffer cmdBuf;
+	if (DynamicVK::vkAllocateCommandBuffers(device, &cmdBufAllocInfo, &cmdBuf) != VK_SUCCESS) {
+		abort();
+	}
+
+	VkCommandBufferBeginInfo cmdBufBeginInfo {};
+	cmdBufBeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	cmdBufBeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	DynamicVK::vkBeginCommandBuffer(cmdBuf, &cmdBufBeginInfo);
+
+	// what the GPU wrote to the image earlier is visible to the pass; the image stays in the general layout
+	VkMemoryBarrier toShader {};
+	toShader.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	toShader.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+	toShader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	DynamicVK::vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &toShader, 0, nullptr, 0, nullptr);
+
+	kernel.record(cmdBuf, set, sampledImageView(), tmpBuf->buffer(), tmpBuf->bufferOffset(),
+		static_cast<uint32_t>(region.origin.x), static_cast<uint32_t>(region.origin.y), static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+		static_cast<uint32_t>(samples));
+
+	VkMemoryBarrier toHost {};
+	toHost.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	toHost.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	DynamicVK::vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
+	DynamicVK::vkEndCommandBuffer(cmdBuf);
+
+	VkFenceCreateInfo fenceCreateInfo {};
+	fenceCreateInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	VkFence theFence = VK_NULL_HANDLE;
+	if (DynamicVK::vkCreateFence(device, &fenceCreateInfo, nullptr, &theFence) != VK_SUCCESS) {
+		abort();
+	}
+
+	VkSubmitInfo submitInfo {};
+	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submitInfo.commandBufferCount = 1;
+	submitInfo.pCommandBuffers = &cmdBuf;
+	VkResult submitted;
+	{
+		std::lock_guard queueLock(_device->graphicsQueueMutex());
+		submitted = DynamicVK::vkQueueSubmit(_device->graphicsQueue(), 1, &submitInfo, theFence);
+	}
+	// the pass comes after the work already submitted on the queue, which may take longer than a second
+	if (submitted == VK_SUCCESS && DynamicVK::vkWaitForFences(device, 1, &theFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+		abort();
+	}
+	DynamicVK::vkDestroyFence(device, theFence, nullptr);
+	DynamicVK::vkFreeCommandBuffers(device, _device->oneshotCommandPool(), 1, &cmdBuf);
+	oneshotLock.unlock();
+	DynamicVK::vkDestroyDescriptorPool(device, pool, nullptr);
+	if (submitted != VK_SUCCESS) {
+		throw std::runtime_error("Cannot submit the pass that reads a multisample texture");
+	}
+
+	const auto* tmpBytes = static_cast<const uint8_t*>(tmpBuf->contents());
+	for (size_t row = 0; row < height; ++row) {
+		std::memcpy(static_cast<uint8_t*>(bytes) + row * bytesPerRow, tmpBytes + row * rowBytes, rowBytes);
 	}
 };
 
