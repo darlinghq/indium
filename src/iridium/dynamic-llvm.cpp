@@ -8,6 +8,11 @@
 #ifdef DARLING
 	#include <elfcalls.h>
 	extern "C" struct elf_calls* _elfcalls;
+
+	#ifdef HOST_LLVM_SONAME
+		// Darling's package tooling (elfdep) reads this section to list the library in the package's dependencies.
+		__attribute__((used, section("__TEXT,__elfoptional"))) static const char hostLibrarySoname[] = HOST_LLVM_SONAME;
+	#endif
 #endif
 
 static void* libraryHandle = NULL;

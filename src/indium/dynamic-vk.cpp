@@ -4,6 +4,9 @@
 #ifdef DARLING
 	#include <elfcalls.h>
 	extern "C" struct elf_calls* _elfcalls;
+
+	// Darling's package tooling (elfdep) reads this section to list the library in the package's dependencies.
+	__attribute__((used, section("__TEXT,__elfoptional"))) static const char hostLibrarySoname[] = "libvulkan.so.1";
 #endif
 
 static void* libraryHandle = NULL;
