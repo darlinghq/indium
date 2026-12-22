@@ -36,6 +36,9 @@ namespace Indium {
 		std::shared_ptr<BinarySemaphore> _presentationSemaphore;
 		std::shared_ptr<PrivateDevice> _device;
 
+		std::mutex _storageLevelMutex;
+		std::vector<VkImageView> _storageLevelViews;
+
 	public:
 		explicit PrivateTexture(std::shared_ptr<PrivateDevice> device);
 		virtual ~PrivateTexture() = 0;
@@ -113,6 +116,9 @@ namespace Indium {
 		 */
 		virtual VkImageView storageImageView() { return imageView(); }
 
+		/** The Vulkan format `storageImageView()` has. */
+		virtual VkFormat storageImageFormat();
+
 		/**
 		 * Whether the texture has an sRGB pixel format and a shader writes it through `storageImageView()`, which
 		 * has the UNORM format: the shader has to encode the values it writes (the sRGB write flag of the
@@ -132,6 +138,13 @@ namespace Indium {
 		 * or cube array is viewed as the 2D array of its faces, as an image fetch takes no cube image.
 		 */
 		virtual VkImageView fetchImageView() { return sampledImageView(); }
+
+		/**
+		 * A view of one level of the texture, for the image of a storage image array that a kernel picks the level of
+		 * at run time. `level` counts from the texture's own level 0; a level past the last one gives the last. Made
+		 * when first asked for.
+		 */
+		VkImageView storageLevelImageView(size_t level);
 
 		virtual size_t vulkanArrayLength() const;
 
@@ -476,6 +489,7 @@ namespace Indium {
 
 		virtual VkImageView imageView() override;
 		virtual VkImageView storageImageView() override { return _storageImageView ? _storageImageView : _imageView; }
+		virtual VkFormat storageImageFormat() override { return _storageImageFormat != VK_FORMAT_UNDEFINED ? _storageImageFormat : PrivateTexture::storageImageFormat(); }
 		virtual bool storesSrgb() override { return _storageImageView != VK_NULL_HANDLE; }
 		virtual VkImageUsageFlags viewUsageWithoutStorage() override { return _storageImageFormat != VK_FORMAT_UNDEFINED ? _imageUsage & ~VK_IMAGE_USAGE_STORAGE_BIT : 0; }
 		virtual VkImageView sampledImageView() override;

@@ -106,6 +106,7 @@ namespace Iridium {
 			ImageMSArray = 48,
 			StorageImageReadWithoutFormat = 55,
 			StorageImageWriteWithoutFormat = 56,
+			StorageImageArrayDynamicIndexing = 31,
 			PhysicalStorageBufferAddresses = 5347,
 			AtomicFloat32AddEXT = 6033,
 		};

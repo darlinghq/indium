@@ -125,6 +125,13 @@ namespace Indium {
 		bool texelBuffer = false;
 
 		/**
+		 * Only meaningful for BindingType::Texture: the number of descriptors the binding is. It is more than one for a
+		 * storage texture that the function writes at a level other than 0: the binding is an array with an image per level,
+		 * starting at the texture's level 0.
+		 */
+		uint32_t arraySize = 1;
+
+		/**
 		 * Only meaningful for BindingType::Buffer: the member of the address block (the uniform buffer at descriptor
 		 * binding 0 that holds the buffer addresses) this buffer's address is written to. When it is not set the
 		 * buffer takes the member after the one the previous Buffer binding has, from 0, so the Buffer bindings

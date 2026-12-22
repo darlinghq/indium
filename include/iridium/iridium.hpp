@@ -42,6 +42,9 @@ namespace Iridium {
 		size_t embeddedSamplerIndex;
 		// a texture_buffer: bound as a texel buffer instead of an image (Sample means uniform, otherwise storage)
 		bool texelBuffer = false;
+		// the number of descriptors the binding is: more than one for a storage texture that a kernel writes at a level only
+		// known at run time, which is an array of images with one image per level, starting at level 0
+		uint32_t arraySize = 1;
 	};
 
 	struct EmbeddedSampler {

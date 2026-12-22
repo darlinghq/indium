@@ -18,7 +18,43 @@
 #include <unistd.h>
 
 Indium::Texture::~Texture() {};
-Indium::PrivateTexture::~PrivateTexture() {};
+Indium::PrivateTexture::~PrivateTexture() {
+	for (auto view: _storageLevelViews) {
+		if (view != VK_NULL_HANDLE) {
+			DynamicVK::vkDestroyImageView(_device->device(), view, nullptr);
+		}
+	}
+};
+
+VkFormat Indium::PrivateTexture::storageImageFormat() {
+	return _device->textureVkFormat(pixelFormat());
+};
+
+VkImageView Indium::PrivateTexture::storageLevelImageView(size_t level) {
+	std::lock_guard lock(_storageLevelMutex);
+	auto levels = std::max<size_t>(mipmapLevelCount(), 1);
+	level = std::min(level, levels - 1);
+	if (_storageLevelViews.size() < levels) {
+		_storageLevelViews.resize(levels, VK_NULL_HANDLE);
+	}
+	if (_storageLevelViews[level] == VK_NULL_HANDLE) {
+		VkImageViewCreateInfo info {};
+		info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+		info.image = image();
+		info.viewType = textureTypeToVkImageViewType(textureType());
+		info.format = storageImageFormat();
+		// a storage image is not swizzled
+		info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		info.subresourceRange.baseMipLevel = imageBaseLevel() + level;
+		info.subresourceRange.levelCount = 1;
+		info.subresourceRange.baseArrayLayer = imageBaseLayer();
+		info.subresourceRange.layerCount = vulkanArrayLength();
+		if (DynamicVK::vkCreateImageView(_device->device(), &info, nullptr, &_storageLevelViews[level]) != VK_SUCCESS) {
+			return imageView();
+		}
+	}
+	return _storageLevelViews[level];
+};
 
 std::shared_ptr<Indium::Texture> Indium::Texture::parentTexture() const {
 	return nullptr;
