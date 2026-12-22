@@ -3,6 +3,12 @@ A Metal implementation on top of Vulkan. Implements a C++ API similar to the off
 an ABI-compatible implementation of Metal. It is NOT a drop-in replacement
 for Metal in an existing codebase.
 
+In [Darling](https://github.com/darlinghq/darling), that implementation is
+[darling-metal](https://github.com/darlinghq/darling-metal), which has this repository as its
+`deps/indium` submodule. Shaders reach Indium in one of two forms: precompiled Metal libraries, which
+[Iridium](#iridium) translates, and SPIR-V that [mslc](https://github.com/darlinghq/mslc) has compiled
+from Metal source.
+
 ## Vulkan and Device Requirements
 
 The current implementation targets Vulkan 1.3. This version of Vulkan includes
@@ -13,6 +19,40 @@ should also be enough, though support for these extensions as substitutes for
 Vulkan 1.3 support is not currently implemented.
 
 Indium also requires timeline semaphore support (supported by most devices).
+
+## Building
+
+Darling builds Indium for its guest as part of its own build, so there's nothing to do here if you only
+want to use it in Darling. To work on Indium itself you can build it for the Linux host. You need:
+
+* CMake 3.20 or newer and a C++17 compiler
+* the Vulkan headers and loader
+* LLVM with its headers, `llvm-config` and a shared `libLLVM`. Iridium loads that library at run time, and
+  it has to be the major version that Iridium was built against.
+
+```sh
+cmake -B build
+cmake --build build --parallel
+```
+
+This builds `libindium`, `libindium_kit`, `libiridium` and the `mtl2spv` tool. If CMake picks the wrong
+LLVM, pass `-DLLVM_DIR=<prefix>/lib/cmake/llvm`.
+
+## Testing
+
+The tests are built with `-DENABLE_TESTS=ON`, only in a host build. They also need GLFW, GLM, X11,
+`xxd`, `glslangValidator` and SPIRV-Tools (`spirv-val` and `spirv-dis`).
+
+```sh
+cmake -B build -DENABLE_TESTS=ON
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+Some tests run without a GPU, on fake devices or on the translator's output alone, and the others need a
+Vulkan device. CTest runs only part of the tests: many GPU tests, such as `indium-test-heaps`, are built
+but not registered with it, so run those programs by hand. A few of them, such as `indium-test-triangle`,
+open a window.
 
 ## Important API Distinctions
 
@@ -52,6 +92,13 @@ can use.
 Indium uses Iridium internally to translate shaders at runtime, but a CLI tool
 for translating shaders called `mtl2spv` is also included in this repository,
 mainly for testing purposes.
+
+```sh
+mtl2spv <input.metallib> [output.spv]
+```
+
+It writes the SPIR-V to the output path (by default the input path with a `.spv` extension) and a
+description of the functions and their bindings next to it, as `<output>.json`.
 
 ## Caches
 
