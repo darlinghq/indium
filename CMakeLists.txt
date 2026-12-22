@@ -272,6 +272,7 @@ foreach(candidate IN ITEMS "${LLVM_TOOLS_BINARY_DIR}/llvm-config" llvm-config)
 			OUTPUT_STRIP_TRAILING_WHITESPACE
 		)
 		if (candidate_status EQUAL 0 AND HOST_LLVM_LIBNAME)
+			set(HOST_LLVM_CONFIG "${candidate}")
 			break()
 		endif()
 		set(HOST_LLVM_LIBNAME "")
@@ -285,6 +286,26 @@ endif()
 target_compile_definitions(iridium PRIVATE
 	"HOST_LLVM_LIBNAME=\"${HOST_LLVM_LIBNAME}\""
 )
+
+# Darling's packages take their host library dependencies from sonames recorded in the Mach-O files. llvm-config only
+# knows the development name (libLLVM-21.so), so read the soname (libLLVM.so.21.1) from the library.
+if (DARLING)
+	execute_process(
+		COMMAND "${HOST_LLVM_CONFIG}" --link-shared --libfiles
+		OUTPUT_VARIABLE HOST_LLVM_LIBFILE
+		OUTPUT_STRIP_TRAILING_WHITESPACE
+	)
+	execute_process(
+		COMMAND "${CMAKE_READELF}" -d "${HOST_LLVM_LIBFILE}"
+		OUTPUT_VARIABLE HOST_LLVM_DYNAMIC
+		ERROR_QUIET
+	)
+	if (HOST_LLVM_DYNAMIC MATCHES "SONAME[^\n]*\\[([^]\n]+)\\]")
+		target_compile_definitions(iridium PRIVATE "HOST_LLVM_SONAME=\"${CMAKE_MATCH_1}\"")
+	else()
+		message(WARNING "Cannot read the soname of ${HOST_LLVM_LIBFILE}; packages of this build will not recommend LLVM")
+	endif()
+endif()
 
 if (DARLING)
 	target_link_libraries(iridium PRIVATE
