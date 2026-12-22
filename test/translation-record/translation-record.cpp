@@ -72,7 +72,7 @@ Indium::TranslationCache::Entry handMade() {
 	vertex.type = FunctionType::Vertex;
 	vertex.functionConstants.push_back(FunctionConstantInfo { "flag", FunctionConstantInfo::Type::Bool, 7, 11, 12 });
 	vertex.functionConstants.push_back(FunctionConstantInfo { "scale", FunctionConstantInfo::Type::Float, 8, 13, 14 });
-	vertex.bindings.push_back(BindingInfo { BindingType::Texture, 3, 5, TextureAccessType::ReadWrite, 9, true });
+	vertex.bindings.push_back(BindingInfo { BindingType::Texture, 3, 5, TextureAccessType::ReadWrite, 9, true, 16 });
 	vertex.bindings.push_back(BindingInfo { BindingType::VertexInput, 1, 2, TextureAccessType::Sample, 0, false });
 	vertex.embeddedSamplers.push_back(EmbeddedSampler {
 		EmbeddedSampler::AddressMode::MirrorRepeat, EmbeddedSampler::AddressMode::ClampToBorderColor, EmbeddedSampler::AddressMode::Repeat,
@@ -122,7 +122,7 @@ void testHandMade() {
 		vertex.functionConstants[1].specializationID == 13 && vertex.functionConstants[1].definedSpecializationID == 14, "function constants");
 	report(vertex.bindings.size() == 2 && vertex.bindings[0].type == Iridium::BindingType::Texture && vertex.bindings[0].index == 3 &&
 		vertex.bindings[0].internalIndex == 5 && vertex.bindings[0].textureAccessType == Iridium::TextureAccessType::ReadWrite &&
-		vertex.bindings[0].embeddedSamplerIndex == 9 && vertex.bindings[0].texelBuffer, "bindings");
+		vertex.bindings[0].embeddedSamplerIndex == 9 && vertex.bindings[0].texelBuffer && vertex.bindings[0].arraySize == 16 && vertex.bindings[1].arraySize == 1, "bindings");
 	report(vertex.embeddedSamplers.size() == 1 && vertex.embeddedSamplers[0].widthAddressMode == Iridium::EmbeddedSampler::AddressMode::MirrorRepeat &&
 		vertex.embeddedSamplers[0].compareFunction == Iridium::EmbeddedSampler::CompareFunction::Never && vertex.embeddedSamplers[0].anisotropyLevel == 16 &&
 		vertex.embeddedSamplers[0].lodMax == 12.25f && vertex.embeddedSamplers[0].usesNormalizedCoordinates, "embedded samplers");

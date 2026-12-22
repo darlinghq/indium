@@ -628,6 +628,25 @@ namespace Indium {
 						|| bindingInfo.textureAccessType == TextureAccessType::Fetch;
 					VkImageView imageView = VK_NULL_HANDLE;
 					VkBufferView bufferView = VK_NULL_HANDLE;
+					if (privateTexture && bindingInfo.arraySize > 1) {
+						// one image per level; a level the texture does not have repeats its last one, which a descriptor
+						// that the shader may index has to be (the level is the shader's to keep in range)
+						auto& infos = arrayImageInfos.emplace_front();
+						for (uint32_t level = 0; level < bindingInfo.arraySize; ++level) {
+							auto& info = infos.emplace_back();
+							info.imageView = privateTexture->storageLevelImageView(level);
+							info.imageLayout = privateTexture->imageLayout();
+						}
+						auto& descSet = writeDescSet.emplace_back();
+						descSet.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+						descSet.dstSet = descriptorSets[i];
+						descSet.dstBinding = bindingInfo.internalIndex;
+						descSet.dstArrayElement = 0;
+						descSet.descriptorType = textureDescriptorType(bindingInfo);
+						descSet.descriptorCount = bindingInfo.arraySize;
+						descSet.pImageInfo = infos.data();
+						return;
+					}
 					if (privateTexture) {
 						if (bindingInfo.texelBuffer) {
 							bufferView = privateTexture->bufferView();

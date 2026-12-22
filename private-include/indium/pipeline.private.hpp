@@ -49,7 +49,7 @@ namespace Indium {
 						auto& binding = bindings.emplace_back();
 						binding.binding = bindingInfo.internalIndex;
 						binding.descriptorType = textureDescriptorType(bindingInfo);
-						binding.descriptorCount = 1;
+						binding.descriptorCount = bindingInfo.arraySize;
 						binding.stageFlags = functionTypeToVkShaderStageFlags(function->functionInfo().functionType);
 					} else if (bindingInfo.type == BindingType::InputAttachment) {
 						auto& binding = bindings.emplace_back();

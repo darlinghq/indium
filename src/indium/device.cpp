@@ -186,6 +186,7 @@ namespace {
 				descriptor.textureAccessType = static_cast<Indium::TextureAccessType>(binding.textureAccessType);
 				descriptor.embeddedSamplerIndex = binding.embeddedSamplerIndex;
 				descriptor.texelBuffer = binding.texelBuffer;
+				descriptor.arraySize = binding.arraySize;
 
 				functionInfo.bindings.push_back(descriptor);
 			}
