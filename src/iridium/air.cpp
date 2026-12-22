@@ -2131,6 +2131,21 @@ static bool translateCopysign(Iridium::SPIRV::Builder& builder, LLVMValueRef ins
 	return true;
 }
 
+// llvm.fma.<type> and llvm.fmuladd.<type>: a * b + c. fma must round once; fmuladd may round once or twice, so
+// GLSL.std.450 Fma, which rounds once where the device can, serves both
+static bool translateFusedMultiplyAdd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID type, Iridium::SPIRV::ResultID& resID) {
+	using namespace Iridium::SPIRV;
+	if (name.substr(0, 9) != "llvm.fma." && name.substr(0, 13) != "llvm.fmuladd.") {
+		return false;
+	}
+	std::vector<ResultID> arguments;
+	for (unsigned i = 0; i < 3; ++i) {
+		arguments.push_back(llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, i)));
+	}
+	resID = builder.encodeGLSLOp(GLSLOpcode::Fma, type, arguments);
+	return true;
+}
+
 // "f32", "f16", "v3f32", ...
 static bool airTypeTokenIsFloat(std::string_view token) {
 	if (!token.empty() && token[0] == 'v') {
@@ -5770,6 +5785,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					}, resID)) {
 						// handled
 					} else if (translateCopysign(builder, inst, name, type, resID)) {
+						// handled
+					} else if (translateFusedMultiplyAdd(builder, inst, name, type, resID)) {
 						// handled
 					} else if (isFloatWidthConversion(name)) {
 						auto arg = DynamicLLVM::LLVMGetOperand(inst, 0);
