@@ -201,6 +201,17 @@ namespace Indium {
 	};
 
 	/**
+	 * A member of an argument buffer that no function describes, for Device::newArgumentEncoder()
+	 * (MTLArgumentDescriptor).
+	 */
+	struct ArgumentEncoderMember {
+		/** The `[[id]]` of element 0. An array member of `arrayLength` elements owns the ids `id` to `id + arrayLength - 1`. */
+		size_t id = 0;
+		size_t arrayLength = 1;
+		ArgumentBufferMemberKind kind = ArgumentBufferMemberKind::Texture;
+	};
+
+	/**
 	 * The state of a sampler declared in the shader source rather than supplied
 	 * by the caller. Mirrors the MSL `[[sampler(...)]]` attribute.
 	 */

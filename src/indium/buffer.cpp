@@ -359,6 +359,7 @@ uint64_t Indium::PrivateBuffer::gpuAddress() {
 	info.buffer = _buffer;
 	_gpuAddress = DynamicVK::vkGetBufferDeviceAddress(_privateDevice->device(), &info);
 	_gpuAddress += _bufferOffset;
+	registerBufferAddress(weak_from_this().lock(), _gpuAddress, _length);
 	return _gpuAddress;
 };
 

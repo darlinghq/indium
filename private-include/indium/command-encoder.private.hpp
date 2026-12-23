@@ -201,15 +201,15 @@ namespace Indium {
 	}
 
 	/**
-	 * What an ArgumentEncoder recorded for the argument buffer that is bound at its index, or nullptr when the
-	 * buffer bound there (or its offset) was never encoded into.
+	 * What an ArgumentEncoder recorded for, or the app wrote to, the argument buffer that is bound at its index, or
+	 * nullptr when the buffer bound there (or its offset) was never encoded into and holds nothing.
 	 */
 	inline std::shared_ptr<ArgumentTable> argumentTableOf(const FunctionResources& resources, const ArgumentBufferInfo& argumentBuffer) {
 		if (argumentBuffer.index >= resources.buffers.size()) {
 			return nullptr;
 		}
 		auto buffer = std::dynamic_pointer_cast<PrivateBuffer>(resources.buffers[argumentBuffer.index].first);
-		return buffer ? buffer->existingArgumentTable(resources.buffers[argumentBuffer.index].second) : nullptr;
+		return buffer ? syncedArgumentTable(*buffer, resources.buffers[argumentBuffer.index].second, argumentBuffer) : nullptr;
 	}
 
 	/**
