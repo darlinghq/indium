@@ -58,6 +58,14 @@ namespace Indium {
 		virtual void sampleCounters(const std::shared_ptr<CounterSampleBuffer>& sampleBuffer, size_t sampleIndex, bool barrier) = 0;
 
 		/**
+		 * Writes the samples in `range` to `destination` from `destinationOffset` on, one 64-bit value each as
+		 * resolveCounterRange() gives them, in order with the commands around it. `destinationOffset` must be a
+		 * multiple of 4. A range or destination that does not fit, or a sample buffer from another device,
+		 * writes nothing.
+		 */
+		virtual void resolveCounters(const std::shared_ptr<CounterSampleBuffer>& sampleBuffer, Range<size_t> range, const std::shared_ptr<Buffer>& destination, size_t destinationOffset) = 0;
+
+		/**
 		 * Updates `fence` once the commands encoded so far in this encoder have finished. A fence from another
 		 * device throws `std::invalid_argument`.
 		 */

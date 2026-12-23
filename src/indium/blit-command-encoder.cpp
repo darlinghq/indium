@@ -648,3 +648,49 @@ void Indium::PrivateBlitCommandEncoder::sampleCounters(const std::shared_ptr<Cou
 		PrivateCounterSampleBuffer::record(sampleBuffer, commandBuffer->commandBuffer(), sampleIndex, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 	}
 };
+
+void Indium::PrivateBlitCommandEncoder::resolveCounters(const std::shared_ptr<CounterSampleBuffer>& sampleBuffer, Range<size_t> range, const std::shared_ptr<Buffer>& destination, size_t destinationOffset) {
+	auto samples = std::dynamic_pointer_cast<PrivateCounterSampleBuffer>(sampleBuffer);
+	auto privateDest = std::dynamic_pointer_cast<PrivateBuffer>(destination);
+	if (!samples || samples->device() != _privateDevice || !privateDest) {
+		return;
+	}
+	if (range.length == 0 || range.start >= samples->sampleCount() || range.length > samples->sampleCount() - range.start) {
+		return;
+	}
+	if (destinationOffset % 4 != 0 || destinationOffset > privateDest->length() || range.length > (privateDest->length() - destinationOffset) / sizeof(uint64_t)) {
+		return;
+	}
+	writeNanoseconds(std::dynamic_pointer_cast<PrivateBuffer>(samples->ticks()), range.start * sizeof(uint64_t), privateDest, destinationOffset, range.length,
+		_privateDevice->timestampPeriod(), _privateDevice->timestampValidBits());
+};
+
+void Indium::PrivateBlitCommandEncoder::writeNanoseconds(const std::shared_ptr<PrivateBuffer>& source, size_t sourceOffset, const std::shared_ptr<PrivateBuffer>& destination, size_t destinationOffset, size_t count, double period, uint32_t validBits) {
+	auto cmdbuf = _privateCommandBuffer.lock();
+	if (!cmdbuf) {
+		return;
+	}
+	cmdbuf->retainResource(source);
+	cmdbuf->retainResource(destination);
+
+	const size_t size = count * sizeof(uint64_t);
+
+	// ticks that are nanoseconds already are copied
+	if (period == 1.0 && validBits >= 64) {
+		VkBufferCopy info {};
+		info.srcOffset = sourceOffset + source->bufferOffset();
+		info.dstOffset = destinationOffset + destination->bufferOffset();
+		info.size = size;
+		useBuffer(*cmdbuf, destination, destinationOffset, size, true);
+		flushUses(*cmdbuf);
+		DynamicVK::vkCmdCopyBuffer(cmdbuf->commandBuffer(), source->buffer(), destination->buffer(), 1, &info);
+		return;
+	}
+
+	if (cmdbuf->hazardsTracked() && isTracked(destination)) {
+		cmdbuf->hazards().use(destination->hazardRange(destinationOffset, size), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	}
+	flushUses(*cmdbuf);
+	_privateDevice->timestampConvertKernel().record(cmdbuf->commandBuffer(), source->gpuAddress() + sourceOffset, destination->gpuAddress() + destinationOffset,
+		static_cast<uint32_t>(count), period, validBits);
+};
