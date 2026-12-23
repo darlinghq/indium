@@ -272,12 +272,14 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 
 	// SPIR-V requires structured control flow, while AIR may contain any reducible CFG and keeps local
 	// aggregates in memory. Promote locals to SSA values and give every selection and loop its own merge
-	// block before translating. LLVM has no AIR target, so present the module as the SPIR-V it is being
-	// lowered to while the passes run, and restore its triple afterwards.
+	// block before translating. The structurizer only handles two-way branches (it replaces a switch
+	// terminator with a branch on an undefined condition), and simplifycfg may turn compare chains into
+	// switches, so switches are lowered to branches between the two. LLVM has no AIR target, so present the
+	// module as the SPIR-V it is being lowered to while the passes run, and restore its triple afterwards.
 	std::string triple = DynamicLLVM::LLVMGetTarget(moduleRef);
 	DynamicLLVM::LLVMSetTarget(moduleRef, "spirv64-unknown-unknown");
 	auto passOptions = DynamicLLVM::LLVMCreatePassBuilderOptions();
-	auto passError = DynamicLLVM::LLVMRunPasses(moduleRef, "always-inline,function(sroa,mem2reg,loop-unroll,sroa,mem2reg,simplifycfg,structurizecfg)", nullptr, passOptions);
+	auto passError = DynamicLLVM::LLVMRunPasses(moduleRef, "always-inline,function(sroa,mem2reg,loop-unroll,sroa,mem2reg,simplifycfg,lower-switch,structurizecfg)", nullptr, passOptions);
 	DynamicLLVM::LLVMDisposePassBuilderOptions(passOptions);
 	DynamicLLVM::LLVMSetTarget(moduleRef, triple.c_str());
 
