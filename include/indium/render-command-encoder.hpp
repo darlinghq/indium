@@ -44,6 +44,12 @@ namespace Indium {
 		virtual void setCullMode(CullMode cullMode) = 0;
 		virtual void setDepthBias(float depthBias, float slopeScale, float clamp) = 0;
 		virtual void setDepthClipMode(DepthClipMode depthClipMode) = 0;
+		/**
+		 * The depth bounds test (MTLRenderCommandEncoder's setDepthTestMinBound:maxBound:): a fragment passes only if the
+		 * depth already stored for its sample lies in [minBound, maxBound]. The default range, 0 to 1, lets every
+		 * fragment pass. Both bounds are clamped to that range. Nothing on a device without Vulkan's depthBounds feature.
+		 */
+		virtual void setDepthTestBounds(float minBound, float maxBound) = 0;
 		virtual void setViewport(const Viewport& viewport) = 0;
 		virtual void setViewports(const Viewport* viewports, size_t count) = 0;
 		virtual void setViewports(const std::vector<Viewport>& viewports) = 0;

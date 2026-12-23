@@ -621,6 +621,17 @@ void Indium::PrivateRenderCommandEncoder::setDepthBias(float depthBias, float sl
 	DynamicVK::vkCmdSetDepthBias(vkCmdBuf, depthBias, clamp, slopeScale);
 };
 
+void Indium::PrivateRenderCommandEncoder::setDepthTestBounds(float minBound, float maxBound) {
+	if (!_renderPass || !_privateDevice->depthBoundsEnabled()) return;
+	auto buf = _privateCommandBuffer.lock();
+	auto vkCmdBuf = buf->commandBuffer();
+	// not above 1 or below 0 without VK_EXT_depth_range_unrestricted
+	const float lower = std::min(std::max(minBound, 0.0f), 1.0f);
+	const float upper = std::min(std::max(maxBound, 0.0f), 1.0f);
+	DynamicVK::vkCmdSetDepthBounds(vkCmdBuf, lower, upper);
+	DynamicVK::vkCmdSetDepthBoundsTestEnable(vkCmdBuf, lower > 0.0f || upper < 1.0f);
+};
+
 void Indium::PrivateRenderCommandEncoder::setDepthClipMode(DepthClipMode depthClipMode) {
 	if (!_renderPass) return;
 	// takes effect with the pipeline bound by the next draw

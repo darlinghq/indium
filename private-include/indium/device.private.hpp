@@ -98,6 +98,7 @@ namespace Indium {
 		bool _nullDescriptor = false;
 		bool _fillModeNonSolid = false;
 		bool _depthClamp = false;
+		bool _depthBounds = false;
 		bool _occlusionQueryPrecise = false;
 		bool _hostQueryReset = false;
 		uint32_t _timestampValidBits = 0;
@@ -314,6 +315,9 @@ namespace Indium {
 		 * depthClamp, which is enabled when the device has it).
 		 */
 		bool depthClampEnabled() const { return _depthClamp; }
+
+		/** Whether the depth bounds test is available (Vulkan's depthBounds, enabled when the device has it). */
+		bool depthBoundsEnabled() const { return _depthBounds; }
 
 		/**
 		 * Whether occlusion queries can count samples (Vulkan's occlusionQueryPrecise, enabled when the device has
