@@ -74,6 +74,9 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 
 			_vertexInputBindings.push_back(binding.metalIndex);
 			_vertexInputFallbackSafe.push_back(binding.fallbackSafe);
+			_vertexInputStrides.push_back(binding.dynamicStride ? vertexStrideDynamic : binding.stride);
+			_vertexInputExtents.push_back(0);
+			_usesDynamicVertexStride |= binding.dynamicStride;
 		}
 
 		for (const auto& attribute: plan.attributes) {
@@ -83,6 +86,7 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 			attrDesc.format = vertexFormatToVkFormat(attribute.format);
 			attrDesc.offset = attribute.offset;
 			_vertexAttrDescs.push_back(attrDesc);
+			_vertexInputExtents[attribute.binding] = std::max(_vertexInputExtents[attribute.binding], attribute.offset + vertexFormatSize(attribute.format));
 		}
 	}
 
@@ -352,6 +356,10 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 		VK_DYNAMIC_STATE_BLEND_CONSTANTS,
 		VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
 	};
+	// the strides of all bindings are then given when the buffers are bound (core in Vulkan 1.3)
+	if (_usesDynamicVertexStride) {
+		dynamicStates.push_back(VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE);
+	}
 	auto& dynamicState = recipe->dynamicState;
 	dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
 	dynamicState.dynamicStateCount = dynamicStates.size();

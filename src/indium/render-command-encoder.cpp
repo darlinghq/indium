@@ -770,7 +770,29 @@ bool Indium::PrivateRenderCommandEncoder::updateBindings() {
 			}
 		}
 
-		DynamicVK::vkCmdBindVertexBuffers(buf->commandBuffer(), 0, vertexInputBindings.size(), buffers.data(), offsets.data());
+		if (!_privatePSO->usesDynamicVertexStride()) {
+			DynamicVK::vkCmdBindVertexBuffers(buf->commandBuffer(), 0, vertexInputBindings.size(), buffers.data(), offsets.data());
+		} else {
+			const auto& layoutStrides = _privatePSO->vertexInputStrides();
+			const auto& extents = _privatePSO->vertexInputExtents();
+			const size_t maxStride = _privateDevice->properties().limits.maxVertexInputBindingStride;
+			std::vector<VkDeviceSize> strides(vertexInputBindings.size());
+
+			for (size_t vulkanIndex = 0; vulkanIndex < vertexInputBindings.size(); ++vulkanIndex) {
+				size_t stride = layoutStrides[vulkanIndex];
+				if (stride == vertexStrideDynamic) {
+					const auto metalIndex = vertexInputBindings[vulkanIndex];
+					stride = metalIndex < _vertexStrides.size() ? _vertexStrides[metalIndex] : vertexStrideDynamic;
+					// no stride was set, or one Vulkan cannot draw with: skip the draw
+					if (stride > maxStride || (stride != 0 && stride < extents[vulkanIndex])) {
+						return false;
+					}
+				}
+				strides[vulkanIndex] = stride;
+			}
+
+			DynamicVK::vkCmdBindVertexBuffers2(buf->commandBuffer(), 0, vertexInputBindings.size(), buffers.data(), offsets.data(), nullptr, strides.data());
+		}
 	}
 
 	noteBindings();
@@ -1162,6 +1184,17 @@ void Indium::PrivateRenderCommandEncoder::setVertexBuffers(const std::vector<std
 
 void Indium::PrivateRenderCommandEncoder::setVertexBufferOffset(size_t offset, size_t index) {
 	_functionResources[0].setBufferOffset(offset, index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setVertexBufferStride(size_t stride, size_t index) {
+	// far above any device's maxVertexInputBindings
+	if (index >= 1024) {
+		return;
+	}
+	if (index >= _vertexStrides.size()) {
+		_vertexStrides.resize(index + 1, vertexStrideDynamic);
+	}
+	_vertexStrides[index] = stride;
 };
 
 void Indium::PrivateRenderCommandEncoder::setVertexSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) {

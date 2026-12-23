@@ -44,6 +44,8 @@ namespace Indium {
 		// the occlusion queries behind the visibility results; null without a visibility result buffer
 		std::unique_ptr<VisibilityResults> _visibilityResults;
 
+		// the dynamic vertex strides set so far, by buffer index; vertexStrideDynamic where none was set
+		std::vector<size_t> _vertexStrides;
 		// one per stage; see saveFunctionResources()
 		std::array<SavedFunctionResources, 2> _savedFunctionResources;
 
@@ -176,6 +178,7 @@ namespace Indium {
 		virtual void setVertexBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) override;
 		virtual void setVertexBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) override;
 		virtual void setVertexBufferOffset(size_t offset, size_t index) override;
+		virtual void setVertexBufferStride(size_t stride, size_t index) override;
 		virtual void setVertexSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) override;
 		virtual void setVertexSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) override;
 		virtual void setVertexSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) override;

@@ -30,6 +30,9 @@ namespace Indium {
 
 			bool perInstance = false;
 
+			/** The stride is set on the encoder (vertexStrideDynamic); `stride` is then zero. */
+			bool dynamicStride = false;
+
 			/**
 			 * Whether the device's zero-filled fallback buffer can stand in when the application
 			 * binds nothing at `metalIndex`: only when every fetch reads the same bytes (stride 0)
@@ -176,10 +179,12 @@ namespace Indium {
 				if (layout.stepFunction != VertexStepFunction::PerVertex && layout.stepFunction != VertexStepFunction::PerInstance) {
 					throw std::runtime_error("Only the constant, per-vertex and per-instance vertex step functions are supported");
 				}
-				binding.stride = layout.stride;
+				binding.dynamicStride = layout.stride == vertexStrideDynamic;
+				binding.stride = binding.dynamicStride ? 0 : layout.stride;
 				binding.perInstance = layout.stepFunction == VertexStepFunction::PerInstance;
 			}
-			binding.fallbackSafe = binding.stride == 0;
+			// a dynamic stride is not known until the draw, so nothing can stand in for its buffer
+			binding.fallbackSafe = binding.stride == 0 && !binding.dynamicStride;
 			plan.bindings.push_back(binding);
 		}
 

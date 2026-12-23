@@ -143,5 +143,16 @@ int main() {
 		report(sizes, "vertex format sizes");
 	}
 
+	// a dynamic stride is set per draw, so it has none of its own and nothing can stand in for its buffer
+	{
+		auto d = descriptor();
+		d.layouts[0].stride = vertexStrideDynamic;
+		d.layouts[2].stride = vertexStrideDynamic;
+		auto plan = planVertexInput(d, std::nullopt, 65536);
+		report(plan.bindings[0].dynamicStride && plan.bindings[0].stride == 0 && !plan.bindings[0].fallbackSafe, "a dynamic stride is marked, without a stride or fallback");
+		report(!plan.bindings[1].dynamicStride && plan.bindings[1].stride == 8, "the other layouts keep their stride");
+		report(!plan.bindings[2].dynamicStride && plan.bindings[2].fallbackSafe, "a constant step function has no stride to set");
+	}
+
 	return failures ? 1 : 0;
 }
