@@ -90,8 +90,7 @@ void Indium::VisibilityResults::resolve(const std::shared_ptr<PrivateCommandBuff
 	auto vkCommandBuffer = commandBuffer->commandBuffer();
 
 	// the 64-bit results of all the queries, in query order
-	auto scratch = _device->newBuffer(static_cast<size_t>(_queryCount) * sizeof(uint64_t), ResourceOptions::StorageModePrivate);
-	auto privateScratch = std::dynamic_pointer_cast<PrivateBuffer>(scratch);
+	auto privateScratch = std::make_shared<PrivateBuffer>(_device, static_cast<size_t>(_queryCount) * sizeof(uint64_t), ResourceOptions::StorageModePrivate, PrivateBuffer::Contents::Undefined);
 	for (size_t i = 0; i < _pools.size(); ++i) {
 		uint32_t first = static_cast<uint32_t>(i) * queriesPerPool;
 		uint32_t count = std::min(queriesPerPool, _queryCount - first);
@@ -112,7 +111,7 @@ void Indium::VisibilityResults::resolve(const std::shared_ptr<PrivateCommandBuff
 	uint32_t spanCount = static_cast<uint32_t>(_spans.size());
 	_resolver->setBuffer(_buffer, 0, 0);
 	_resolver->setBytes(_spans.data(), _spans.size() * sizeof(Span), 1);
-	_resolver->setBuffer(scratch, 0, 2);
+	_resolver->setBuffer(privateScratch, 0, 2);
 	_resolver->setBytes(&spanCount, sizeof(spanCount), 3);
 	_resolver->dispatchThreadgroups(Size { 1, 1, 1 }, Size { 1, 1, 1 });
 

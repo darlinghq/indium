@@ -2131,6 +2131,21 @@ static bool translateCopysign(Iridium::SPIRV::Builder& builder, LLVMValueRef ins
 	return true;
 }
 
+// llvm.fma.<type> and llvm.fmuladd.<type>: a * b + c. fma must round once; fmuladd may round once or twice, so
+// GLSL.std.450 Fma, which rounds once where the device can, serves both
+static bool translateFusedMultiplyAdd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID type, Iridium::SPIRV::ResultID& resID) {
+	using namespace Iridium::SPIRV;
+	if (name.substr(0, 9) != "llvm.fma." && name.substr(0, 13) != "llvm.fmuladd.") {
+		return false;
+	}
+	std::vector<ResultID> arguments;
+	for (unsigned i = 0; i < 3; ++i) {
+		arguments.push_back(llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, i)));
+	}
+	resID = builder.encodeGLSLOp(GLSLOpcode::Fma, type, arguments);
+	return true;
+}
+
 // "f32", "f16", "v3f32", ...
 static bool airTypeTokenIsFloat(std::string_view token) {
 	if (!token.empty() && token[0] == 'v') {
@@ -4631,8 +4646,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				if (writeName.substr(0, 18) != "air.write_texture_") {
 					continue;
 				}
-				// write(texture, coordinates, [layer,] color, level, ...)
-				unsigned levelIndex = writeName.find("_array") != writeName.npos ? 4 : 3;
+				// write(texture, coordinates, [face,] [layer,] color, level, ...): a cube has a face operand, an array a layer
+				unsigned layerOperands = (writeName.find("_cube") != writeName.npos ? 1 : 0) + (writeName.find("_array") != writeName.npos ? 1 : 0);
+				unsigned levelIndex = 3 + layerOperands;
 				if (levelIndex >= static_cast<unsigned>(DynamicLLVM::LLVMGetNumOperands(inst)) - 1) {
 					continue;
 				}
@@ -5809,6 +5825,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						// handled
 					} else if (translateCopysign(builder, inst, name, type, resID)) {
 						// handled
+					} else if (translateFusedMultiplyAdd(builder, inst, name, type, resID)) {
+						// handled
 					} else if (isFloatWidthConversion(name)) {
 						auto arg = DynamicLLVM::LLVMGetOperand(inst, 0);
 
@@ -5961,12 +5979,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				} break;
 
 				case LLVMSelect: {
-					auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(inst));
-					auto resID = builder.encodeOp(SPIRV::Opcode::Select, type, {
-						llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 0)),
-						llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 1)),
-						llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 2)),
-					});
+					// A select between two device or constant addresses yields one, with the physical pointer type
+					// every such address has, as a pointer PHI does. Pointers to anything else (variables, textures,
+					// samplers) are refused: SPIR-V can't select between them without variable pointers.
+					auto lltype = DynamicLLVM::LLVMTypeOf(inst);
+					bool pointer = DynamicLLVM::LLVMGetTypeKind(lltype) == LLVMPointerTypeKind;
+					auto type = llvmTypeToSPIRVType(builder, lltype, pointer);
+					auto condition = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 0));
+					auto ifTrue = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 1));
+					auto ifFalse = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 2));
+					if (pointer && (builder.lookupResultType(ifTrue) != type || builder.lookupResultType(ifFalse) != type)) {
+						throw ImpossibleResultID("select operand is not a physical buffer address");
+					}
+					auto resID = builder.encodeOp(SPIRV::Opcode::Select, type, { condition, ifTrue, ifFalse });
 
 					builder.associateExistingResultID(resID, reinterpret_cast<uintptr_t>(inst));
 					builder.setResultType(resID, type);

@@ -44,6 +44,8 @@ namespace Indium {
 		// the occlusion queries behind the visibility results; null without a visibility result buffer
 		std::unique_ptr<VisibilityResults> _visibilityResults;
 
+		// the dynamic vertex strides set so far, by buffer index; vertexStrideDynamic where none was set
+		std::vector<size_t> _vertexStrides;
 		// one per stage; see saveFunctionResources()
 		std::array<SavedFunctionResources, 2> _savedFunctionResources;
 
@@ -61,6 +63,20 @@ namespace Indium {
 		// color attachments whose multisample resolve is part of the pass itself; the others are resolved,
 		// if their store action says so by the time the pass ends, after it (see endEncoding())
 		std::vector<bool> _resolvedInPass;
+
+	public:
+		// A color attachment that the pass renders to an optimally tiled copy of (see
+		// PrivateDevice::rendersLinearAttachmentsThroughCopies()): the copy is written back to the texture after the
+		// pass unless the final store action discards it.
+		struct LinearAttachmentCopy {
+			size_t index;
+			std::shared_ptr<Texture> texture;
+			std::shared_ptr<Texture> copy;
+		};
+		void setLinearAttachmentCopies(std::vector<LinearAttachmentCopy> copies) { _linearAttachmentCopies = std::move(copies); }
+
+	private:
+		std::vector<LinearAttachmentCopy> _linearAttachmentCopies;
 		void resolveLateColorAttachments(VkCommandBuffer commandBuffer);
 		void roundExtendedRangeAttachments(VkCommandBuffer commandBuffer);
 
@@ -141,6 +157,7 @@ namespace Indium {
 		virtual void setCullMode(CullMode cullMode) override;
 		virtual void setDepthBias(float depthBias, float slopeScale, float clamp) override;
 		virtual void setDepthClipMode(DepthClipMode depthClipMode) override;
+		virtual void setDepthTestBounds(float minBound, float maxBound) override;
 		virtual void setViewport(const Viewport& viewport) override;
 		virtual void setViewports(const Viewport* viewports, size_t count) override;
 		virtual void setViewports(const std::vector<Viewport>& viewports) override;
@@ -175,6 +192,7 @@ namespace Indium {
 		virtual void setVertexBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) override;
 		virtual void setVertexBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) override;
 		virtual void setVertexBufferOffset(size_t offset, size_t index) override;
+		virtual void setVertexBufferStride(size_t stride, size_t index) override;
 		virtual void setVertexSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) override;
 		virtual void setVertexSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) override;
 		virtual void setVertexSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) override;
@@ -206,6 +224,7 @@ namespace Indium {
 		virtual void waitForFence(const std::shared_ptr<Fence>& fence, RenderStages before) override;
 
 		virtual void endEncoding() override;
+		void writeBackLinearAttachments(const std::shared_ptr<PrivateCommandBuffer>& buf);
 
 		INDIUM_PROPERTY_OBJECT_VECTOR(Texture, r, R,eadOnlyTextures);
 		INDIUM_PROPERTY_OBJECT_VECTOR(Texture, r, R,eadWriteTextures);

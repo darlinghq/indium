@@ -7,6 +7,7 @@
 #include "mslc-reflection.hpp"
 
 #include <indium/indium.hpp>
+#include <indium/argument-encoder.hpp>
 #include <indium/command-buffer.private.hpp>
 #include <indium/compute-command-encoder.private.hpp>
 #include <indium/dynamic-vk.hpp>
@@ -220,6 +221,86 @@ int main() {
 				commandBuffer->waitUntilCompleted();
 				report(matches(static_cast<const float*>(outA->contents()), texelsA, 2.0f, 3.0f),
 					"an encode after the dispatch call and before the commit is not seen by that dispatch");
+			}
+
+			// resource IDs and addresses: what an app writes to an argument buffer itself, or copies there, binds
+			{
+				auto run = [&](const std::shared_ptr<Indium::Buffer>& arguments) {
+					std::fill_n(static_cast<float*>(outA->contents()), 16, poison);
+					auto commandBuffer = queue->commandBuffer();
+					auto compute = commandBuffer->computeCommandEncoder();
+					compute->setComputePipelineState(pipeline);
+					compute->setBuffer(arguments, 0, 0);
+					compute->setBytes(&widthValue, sizeof(widthValue), 1);
+					compute->dispatchThreadgroups(Indium::Size { width, 1, 1 }, Indium::Size { 1, 1, 1 });
+					compute->endEncoding();
+					commandBuffer->commit();
+					commandBuffer->waitUntilCompleted();
+					return static_cast<const float*>(outA->contents());
+				};
+
+				const uint64_t idA = Indium::textureResourceID(textureA);
+				const uint64_t idB = Indium::textureResourceID(textureB);
+				const uint64_t idSampler = Indium::samplerResourceID(sampler);
+				report(idA && idB && idSampler && idA != idB && idA != idSampler && idB != idSampler
+					&& Indium::textureResourceID(textureA) == idA && Indium::textureResourceID(nullptr) == 0,
+					"resource IDs are stable, distinct between textures and samplers, and 0 for nothing");
+
+				auto written = device->newBuffer(64, Indium::ResourceOptions::StorageModeShared);
+				uint64_t values[4] = { idA, idSampler, outA->gpuAddress(), scaleA->gpuAddress() };
+				std::memcpy(written->contents(), values, sizeof(values));
+				report(matches(run(written), texelsA, 2.0f, 3.0f), "resource IDs and addresses written by the app bind their resources");
+
+				values[0] = idB;
+				values[3] = scaleB->gpuAddress();
+				std::memcpy(written->contents(), values, sizeof(values));
+				report(matches(run(written), texelsB, 0.5f, 10.0f), "the app's later writes are used");
+
+				auto encoded = device->newBuffer(64, Indium::ResourceOptions::StorageModeShared);
+				auto recorder = function->newArgumentEncoder(0);
+				recorder->setArgumentBuffer(encoded, 0);
+				recorder->setTexture(textureA, 0);
+				recorder->setSamplerState(sampler, 1);
+				recorder->setBuffer(outA, 0, 2);
+				recorder->setBuffer(scaleA, 0, 3);
+				auto copy = device->newBuffer(64, Indium::ResourceOptions::StorageModeShared);
+				std::memcpy(copy->contents(), encoded->contents(), 64);
+				report(matches(run(copy), texelsA, 2.0f, 3.0f), "a copied argument buffer binds what was encoded into the original");
+				std::memcpy(encoded->contents(), &idB, sizeof(idB));
+				report(matches(run(encoded), texelsB, 2.0f, 3.0f), "a resource ID written over an encoded slot wins");
+
+				// an encoder made from members alone, in the order and layout of the struct in args.metal
+				using Kind = Indium::ArgumentBufferMemberKind;
+				auto described = device->newArgumentEncoder({ { 0, 1, Kind::Texture }, { 1, 1, Kind::Sampler }, { 2, 1, Kind::Pointer }, { 3, 1, Kind::Pointer } });
+				report(described && described->encodedLength() == 32 && described->alignment() == 8,
+					"an encoder for argument descriptors takes 8 bytes per element");
+				if (described) {
+					auto target = device->newBuffer(64, Indium::ResourceOptions::StorageModeShared);
+					described->setArgumentBuffer(target, 0);
+					described->setTexture(textureB, 0);
+					described->setSamplerState(sampler, 1);
+					described->setBuffer(outA, 0, 2);
+					described->setBuffer(scaleB, 0, 3);
+					report(matches(run(target), texelsB, 0.5f, 10.0f), "what a descriptor encoder encodes binds to a function's argument buffer");
+				}
+				// ids out of order: the layout follows the list
+				auto shuffled = device->newArgumentEncoder({ { 2, 1, Kind::Pointer }, { 0, 1, Kind::Pointer }, { 1, 1, Kind::Texture } });
+				if (shuffled) {
+					auto target = device->newBuffer(24, Indium::ResourceOptions::StorageModeShared);
+					std::memset(target->contents(), 0, 24);
+					shuffled->setArgumentBuffer(target, 0);
+					shuffled->setBuffer(outA, 0, 0);
+					shuffled->setTexture(textureB, 1);
+					const auto slots = static_cast<const uint64_t*>(target->contents());
+					report(slots[0] == 0 && slots[1] == outA->gpuAddress() && slots[2] == Indium::textureResourceID(textureB),
+						"a descriptor encoder lays its members out in the order they are listed");
+				} else {
+					report(false, "a descriptor encoder takes ids out of order");
+				}
+				report(!device->newArgumentEncoder({}) && !device->newArgumentEncoder({ { 0, 0, Kind::Texture } })
+					&& !device->newArgumentEncoder({ { 0, 2, Kind::Texture }, { 1, 1, Kind::Sampler } })
+					&& !device->newArgumentEncoder({ { 4, 1, Kind::Texture }, { 4, 1, Kind::Sampler } }),
+					"no members, an empty member and overlapping ids are refused");
 			}
 
 			// the buffers an argument buffer points to are ordered like the ones bound by index: one dispatch writes

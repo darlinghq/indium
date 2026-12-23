@@ -13,6 +13,7 @@
 #include <indium/buffer.private.hpp>
 #include <indium/library.private.hpp>
 #include <indium/sampler.private.hpp>
+#include <indium/argument-encoder.private.hpp>
 #include <indium/texture.private.hpp>
 #include <indium/depth-stencil.private.hpp>
 #include <indium/sparse-tile.private.hpp>
@@ -401,12 +402,16 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 	DynamicVK::vkGetPhysicalDeviceProperties(_physicalDevice, &_properties);
 
 	{
+		VkPhysicalDeviceDriverProperties driver {};
+		driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
 		VkPhysicalDeviceFloatControlsProperties floatControls {};
 		floatControls.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+		floatControls.pNext = &driver;
 		VkPhysicalDeviceProperties2 properties2 {};
 		properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 		properties2.pNext = &floatControls;
 		DynamicVK::vkGetPhysicalDeviceProperties2(_physicalDevice, &properties2);
+		_rendersLinearAttachmentsThroughCopies = driver.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
 		_signedZeroInfNanPreserve = (floatControls.shaderSignedZeroInfNanPreserveFloat16 ? SignedZeroInfNanPreserve16 : 0)
 			| (floatControls.shaderSignedZeroInfNanPreserveFloat32 ? SignedZeroInfNanPreserve32 : 0)
 			| (floatControls.shaderSignedZeroInfNanPreserveFloat64 ? SignedZeroInfNanPreserve64 : 0);
@@ -519,6 +524,7 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		DynamicVK::vkGetPhysicalDeviceFeatures2(_physicalDevice, &supported);
 		_fillModeNonSolid = supported.features.fillModeNonSolid;
 		_depthClamp = supported.features.depthClamp;
+		_depthBounds = supported.features.depthBounds;
 		_occlusionQueryPrecise = supported.features.occlusionQueryPrecise;
 		_hostQueryReset = supported12.hostQueryReset;
 		_shaderCapabilityFeatures.storageBuffer8BitAccess = supported12.storageBuffer8BitAccess;
@@ -857,6 +863,13 @@ void Indium::PrivateDevice::createLogicalDevice() {
 	_logicalDeviceCondition.notify_all();
 };
 
+Indium::TimestampConvertKernel& Indium::PrivateDevice::timestampConvertKernel() {
+	std::call_once(_timestampConvertKernelOnce, [this]() {
+		_timestampConvertKernel = std::make_unique<TimestampConvertKernel>(*this);
+	});
+	return *_timestampConvertKernel;
+};
+
 Indium::PrivateDevice::~PrivateDevice() {
 	if (!_logicalDeviceCreated.load(std::memory_order_acquire)) {
 		// nothing was created: render passes and memory blocks only exist once the device does
@@ -864,6 +877,7 @@ Indium::PrivateDevice::~PrivateDevice() {
 	}
 	_textureUploader.releaseAll();
 	_extendedRangeKernel.reset();
+	_timestampConvertKernel.reset();
 	// every buffer and texture holds a reference to the device, so none is left
 	_memoryPool.releaseAll(_device);
 	// saves the cache; every pipeline made with it is gone with the pipeline states, which hold the device
@@ -1324,6 +1338,76 @@ void Indium::PrivateDevice::syncShadowBuffers(bool toDevice) {
 		} else {
 			buffer->syncShadowFromDevice();
 		}
+	}
+};
+
+void Indium::PrivateDevice::clearMemory(const MemoryPool::Allocation& allocation, uint32_t memoryTypeIndex, VkBuffer buffer) {
+	const auto flags = memoryProperties().memoryTypes[memoryTypeIndex].propertyFlags;
+	if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+		void* mapped = _memoryPool.map(device(), allocation);
+		if (!mapped) {
+			throw std::runtime_error("Failed to map new memory");
+		}
+		std::memset(mapped, 0, allocation.size);
+		if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+			auto range = MemoryPool::flushRange(allocation, 0, allocation.size, properties().limits.nonCoherentAtomSize);
+			if (DynamicVK::vkFlushMappedMemoryRanges(device(), 1, &range) != VK_SUCCESS) {
+				throw std::runtime_error("Failed to flush new memory");
+			}
+		}
+		return;
+	}
+
+	// nothing can run on the GPU, so nothing can read the memory either
+	if (oneshotCommandPool() == VK_NULL_HANDLE) {
+		return;
+	}
+
+	std::unique_lock poolLock(oneshotCommandPoolMutex());
+
+	VkCommandBufferAllocateInfo allocateInfo {};
+	allocateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	allocateInfo.commandPool = oneshotCommandPool();
+	allocateInfo.commandBufferCount = 1;
+	VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+	if (DynamicVK::vkAllocateCommandBuffers(device(), &allocateInfo, &commandBuffer) != VK_SUCCESS) {
+		throw std::runtime_error("Failed to clear new memory");
+	}
+
+	VkCommandBufferBeginInfo beginInfo {};
+	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	DynamicVK::vkBeginCommandBuffer(commandBuffer, &beginInfo);
+	DynamicVK::vkCmdFillBuffer(commandBuffer, buffer, 0, VK_WHOLE_SIZE, 0);
+	VkMemoryBarrier barrier {};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+	DynamicVK::vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+	DynamicVK::vkEndCommandBuffer(commandBuffer);
+
+	VkFenceCreateInfo fenceInfo {};
+	fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	VkFence fence = VK_NULL_HANDLE;
+	VkResult result = DynamicVK::vkCreateFence(device(), &fenceInfo, nullptr, &fence);
+	if (result == VK_SUCCESS) {
+		VkSubmitInfo submitInfo {};
+		submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		submitInfo.commandBufferCount = 1;
+		submitInfo.pCommandBuffers = &commandBuffer;
+		{
+			std::lock_guard queueLock(graphicsQueueMutex());
+			result = DynamicVK::vkQueueSubmit(graphicsQueue(), 1, &submitInfo, fence);
+		}
+		if (result == VK_SUCCESS) {
+			result = DynamicVK::vkWaitForFences(device(), 1, &fence, VK_TRUE, UINT64_MAX);
+		}
+		DynamicVK::vkDestroyFence(device(), fence, nullptr);
+	}
+	DynamicVK::vkFreeCommandBuffers(device(), oneshotCommandPool(), 1, &commandBuffer);
+	if (result != VK_SUCCESS) {
+		throw std::runtime_error("Failed to clear new memory");
 	}
 };
 
@@ -1957,6 +2041,50 @@ std::shared_ptr<Indium::Texture> Indium::PrivateDevice::newVulkanPeerTextureWith
 	}
 }
 
+std::shared_ptr<Indium::ArgumentEncoder> Indium::PrivateDevice::newArgumentEncoder(const std::vector<ArgumentEncoderMember>& members) {
+	std::map<size_t, ArgumentEncoderMember> byID;
+	for (const auto& member: members) {
+		if (member.arrayLength == 0 || member.id > std::numeric_limits<size_t>::max() - member.arrayLength || !byID.emplace(member.id, member).second) {
+			return nullptr;
+		}
+	}
+	if (byID.empty()) {
+		return nullptr;
+	}
+
+	ArgumentBufferInfo info;
+	info.name = "argument descriptors";
+	size_t nextID = 0;
+	for (const auto& [id, member]: byID) {
+		// an array owns the ids up to its end, and the next member may not start inside it
+		if (id < nextID) {
+			return nullptr;
+		}
+		nextID = id + member.arrayLength;
+	}
+
+	// QUIRK: the layout follows the order the members are given in, not their index order: for descriptors listed as
+	// ids 2, 0, 1 the slot of id 2 comes first. Not documented. Evidence: black-box observation of
+	// newArgumentEncoderWithArguments: on an Apple M2, macOS 27.3. Test: argument-encoder's dispatch.cpp, "a
+	// descriptor encoder lays its members out in the order they are listed".
+	for (const auto& member: members) {
+		const size_t id = member.id;
+		if (member.arrayLength > (std::numeric_limits<uint32_t>::max() - info.encodedLength) / sizeof(uint64_t)) {
+			return nullptr;
+		}
+
+		ArgumentBufferMember out;
+		out.name = "id " + std::to_string(id);
+		out.kind = member.kind;
+		out.id = id;
+		out.arrayLength = member.arrayLength;
+		out.offset = info.encodedLength;
+		info.members.push_back(std::move(out));
+		info.encodedLength += member.arrayLength * sizeof(uint64_t);
+	}
+	return std::make_shared<PrivateArgumentEncoder>(shared_from_this(), std::move(info));
+};
+
 std::shared_ptr<Indium::SamplerState> Indium::PrivateDevice::newSamplerState(const SamplerDescriptor& descriptor) {
 	ensureLogicalDevice();
 	return std::make_shared<PrivateSamplerState>(shared_from_this(), descriptor);
@@ -2057,7 +2185,11 @@ std::shared_ptr<Indium::CounterSampleBuffer> Indium::PrivateDevice::newCounterSa
 	// the samples read as zero until they are written
 	DynamicVK::vkResetQueryPool(device(), pool, 0, info.queryCount);
 
-	return std::make_shared<PrivateCounterSampleBuffer>(shared_from_this(), pool, descriptor.sampleCount);
+	auto ticks = newBuffer(descriptor.sampleCount * sizeof(uint64_t), ResourceOptions::StorageModeShared);
+	std::memset(ticks->contents(), 0, ticks->length());
+	ticks->didModifyRange({ 0, ticks->length() });
+
+	return std::make_shared<PrivateCounterSampleBuffer>(shared_from_this(), pool, descriptor.sampleCount, std::move(ticks));
 };
 
 void Indium::PrivateDevice::sampleTimestamps(uint64_t* cpuTimestamp, uint64_t* gpuTimestamp) {

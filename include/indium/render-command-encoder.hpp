@@ -44,6 +44,12 @@ namespace Indium {
 		virtual void setCullMode(CullMode cullMode) = 0;
 		virtual void setDepthBias(float depthBias, float slopeScale, float clamp) = 0;
 		virtual void setDepthClipMode(DepthClipMode depthClipMode) = 0;
+		/**
+		 * The depth bounds test (MTLRenderCommandEncoder's setDepthTestMinBound:maxBound:): a fragment passes only if the
+		 * depth already stored for its sample lies in [minBound, maxBound]. The default range, 0 to 1, lets every
+		 * fragment pass. Both bounds are clamped to that range. Nothing on a device without Vulkan's depthBounds feature.
+		 */
+		virtual void setDepthTestBounds(float minBound, float maxBound) = 0;
 		virtual void setViewport(const Viewport& viewport) = 0;
 		virtual void setViewports(const Viewport* viewports, size_t count) = 0;
 		virtual void setViewports(const std::vector<Viewport>& viewports) = 0;
@@ -99,6 +105,11 @@ namespace Indium {
 		virtual void setVertexBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) = 0;
 		virtual void setVertexBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) = 0;
 		virtual void setVertexBufferOffset(size_t offset, size_t index) = 0;
+		/**
+		 * The stride of buffer `index` for pipelines whose layout for it is vertexStrideDynamic. It stays until
+		 * it is set again; pipelines with a stride of their own do not read it.
+		 */
+		virtual void setVertexBufferStride(size_t stride, size_t index) = 0;
 		virtual void setVertexSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) = 0;
 		virtual void setVertexSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) = 0;
 		virtual void setVertexSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) = 0;

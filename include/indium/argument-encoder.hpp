@@ -4,6 +4,7 @@
 #include <indium/types.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -12,6 +13,13 @@ namespace Indium {
 	class Device;
 	class SamplerState;
 	class Texture;
+
+	/**
+	 * The MTLResourceID of a texture or sampler: a number that is unique among both and never reused, which an app
+	 * may write to an argument buffer's memory in place of using an ArgumentEncoder. 0 for a null resource.
+	 */
+	uint64_t textureResourceID(const std::shared_ptr<Texture>& texture);
+	uint64_t samplerResourceID(const std::shared_ptr<SamplerState>& sampler);
 
 	/**
 	 * Writes the resources of an argument buffer, the way MTLArgumentEncoder does: a `constant S&` or `device S&`
@@ -29,9 +37,12 @@ namespace Indium {
 	 *
 	 * The recorded resources are read when a draw or dispatch is encoded, not when the command buffer runs, which is
 	 * when Metal reads the memory of the argument buffer. An encode made after a dispatch call and before the
-	 * command buffer is committed is therefore not seen by that dispatch (it is by the next one). The memory is
-	 * never read: an argument buffer whose bytes were copied (memcpy, a blit) or written by the app (resource IDs)
-	 * has no recorded resources at its buffer and offset, and its members are not bound.
+	 * command buffer is committed is therefore not seen by that dispatch (it is by the next one). The encoder also
+	 * writes each resource's ID (textureResourceID(), samplerResourceID()) or address to the buffer's memory, where
+	 * the buffer is mapped, and memory the app changed since wins: an argument buffer whose bytes were copied by the
+	 * CPU, or written by the app with resource IDs and gpuAddress() values, binds what those values name. Memory is
+	 * read at the same time as the recorded resources, so a copy the GPU makes (a blit) is not seen, and a buffer in
+	 * private storage only has what an encoder recorded.
 	 *
 	 * An id that the argument buffer has no member of, or one that holds another kind of resource than the call
 	 * sets, is a programming error: the calls throw std::invalid_argument. So does any call made before the

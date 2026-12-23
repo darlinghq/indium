@@ -95,6 +95,7 @@ namespace Indium {
 			_macro(vkCmdBindIndexBuffer) \
 			_macro(vkCmdBindPipeline) \
 			_macro(vkCmdBindVertexBuffers) \
+			_macro(vkCmdBindVertexBuffers2) \
 			_macro(vkCmdBlitImage) \
 			_macro(vkCmdCopyBuffer) \
 			_macro(vkCmdCopyBufferToImage) \
@@ -121,6 +122,7 @@ namespace Indium {
 			_macro(vkCmdSetCullMode) \
 			_macro(vkCmdSetDepthBias) \
 			_macro(vkCmdSetDepthBiasEnable) \
+			_macro(vkCmdSetDepthBounds) \
 			_macro(vkCmdSetDepthBoundsTestEnable) \
 			_macro(vkCmdSetDepthCompareOp) \
 			_macro(vkCmdSetDepthTestEnable) \

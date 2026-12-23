@@ -327,6 +327,15 @@ namespace Indium {
 		 */
 		virtual std::shared_ptr<Texture> newTextureWithDMABuf(const TextureDescriptor& descriptor, int fd, uint64_t offset, uint64_t bytesPerRow) = 0;
 		virtual std::shared_ptr<SamplerState> newSamplerState(const SamplerDescriptor& descriptor) = 0;
+
+		/**
+		 * An encoder for an argument buffer of `members`, without a function (MTLDevice's
+		 * newArgumentEncoderWithArguments:). The members are laid out in the order given, 8 bytes per element (Metal
+		 * on an Apple GPU does so for descriptors listed out of index order), as the compiler lays out the members of
+		 * a struct declared in that order. Returns nullptr for no
+		 * members, a member without elements, or ids that two members have.
+		 */
+		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(const std::vector<ArgumentEncoderMember>& members) = 0;
 		virtual std::shared_ptr<DepthStencilState> newDepthStencilState(const DepthStencilDescriptor& descriptor) = 0;
 
 		/**

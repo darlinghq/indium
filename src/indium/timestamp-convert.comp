@@ -1,0 +1,59 @@
+// Copyright (C) 2026 Lubos Dolezel
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// Turns timestamp ticks into nanoseconds (see TimestampConvertKernel). Every value is 64 bits, held as two words,
+// low word first, so that the pass needs no 64-bit integer feature. A nanosecond value is (ticks & mask) * factor
+// / 2^32, where factor is the length of a tick in nanoseconds in units of 2^-32.
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Ticks {
+	uint words[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Nanoseconds {
+	uint words[];
+};
+
+layout(push_constant) uniform Params {
+	uvec2 source;
+	uvec2 destination;
+	uvec2 factor;
+	uvec2 mask;
+	uint count;
+} params;
+
+// the low 64 bits of a + b
+uvec2 add(uvec2 a, uvec2 b) {
+	uint carry;
+	uint low = uaddCarry(a.x, b.x, carry);
+	return uvec2(low, a.y + b.y + carry);
+}
+
+// the 64-bit product of two words
+uvec2 multiply(uint a, uint b) {
+	uint high, low;
+	umulExtended(a, b, high, low);
+	return uvec2(low, high);
+}
+
+void main() {
+	uint i = gl_GlobalInvocationID.x;
+	if (i >= params.count) {
+		return;
+	}
+
+	Ticks source = Ticks(params.source);
+	Nanoseconds destination = Nanoseconds(params.destination);
+	uvec2 ticks = uvec2(source.words[2 * i], source.words[2 * i + 1]) & params.mask;
+
+	// bits 32 to 95 of the 128-bit product
+	uvec2 result = uvec2(multiply(ticks.x, params.factor.x).y, 0u);
+	result = add(result, multiply(ticks.x, params.factor.y));
+	result = add(result, multiply(ticks.y, params.factor.x));
+	result.y += ticks.y * params.factor.y;
+
+	destination.words[2 * i] = result.x;
+	destination.words[2 * i + 1] = result.y;
+}

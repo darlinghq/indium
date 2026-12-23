@@ -4,6 +4,7 @@
 //  - TriangleFillMode::Lines draws the outline of a triangle instead of its interior, Fill goes back;
 //  - DepthClipMode::Clamp draws a triangle that lies beyond the far plane (depth is clamped to the viewport range),
 //    Clip, the default, discards it;
+//  - setDepthTestBounds() passes a fragment only if the depth stored for it lies in the bounds;
 //  - both persist across a pipeline change and a new encoder starts with the defaults.
 // The shaders are mslc's output for graphics.metal in this directory.
 // Prints SKIP and exits 0 without a Vulkan device.
@@ -183,6 +184,65 @@ int main() {
 				draw(e);
 			});
 			report(both.red > 0 && both.red < size * size, "Lines and Clamp together draw the outline of the triangle beyond the far plane");
+
+			// --- depth bounds test: against the depth stored in the attachment, which a cleared pass holds 0.5 in
+			auto depthDescriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::Depth32Float, size, size, false);
+			depthDescriptor.usage = Indium::TextureUsage::RenderTarget;
+			depthDescriptor.resourceOptions = Indium::ResourceOptions::StorageModePrivate;
+			auto depth = device->newTexture(depthDescriptor);
+			auto boundedRun = [&](const std::function<void(Indium::RenderCommandEncoder&)>& body) {
+				Indium::RenderPassDescriptor pass {};
+				pass.colorAttachments.emplace_back();
+				pass.colorAttachments[0].texture = target;
+				pass.colorAttachments[0].loadAction = Indium::LoadAction::Clear;
+				pass.colorAttachments[0].storeAction = Indium::StoreAction::Store;
+				pass.colorAttachments[0].clearColor = Indium::ClearColor(0, 0, 0, 0);
+				pass.depthAttachment = Indium::RenderPassDepthAttachmentDescriptor {};
+				pass.depthAttachment->texture = depth;
+				pass.depthAttachment->loadAction = Indium::LoadAction::Clear;
+				pass.depthAttachment->clearDepth = 0.5;
+				auto commandBuffer = queue->commandBuffer();
+				auto encoder = commandBuffer->renderCommandEncoder(pass);
+				body(*encoder);
+				encoder->endEncoding();
+				commandBuffer->commit();
+				commandBuffer->waitUntilCompleted();
+				std::vector<uint32_t> pixels(size * size);
+				target->getBytes(Indium::Region::make2D(0, 0, size, size), 0, pixels.data(), size * 4);
+				size_t red = 0;
+				for (auto pixel : pixels) {
+					red += pixel == 0xFF0000FFu;
+				}
+				return red;
+			};
+			auto depthPipeline = [&]() {
+				Indium::RenderPipelineDescriptor descriptor {};
+				descriptor.vertexFunction = library->newFunction("smallVertex");
+				descriptor.fragmentFunction = library->newFunction("redFragment");
+				descriptor.colorAttachments.emplace_back();
+				descriptor.colorAttachments[0].pixelFormat = Indium::PixelFormat::RGBA8Unorm;
+				descriptor.depthAttachmentPixelFormat = Indium::PixelFormat::Depth32Float;
+				return device->newRenderPipelineState(descriptor);
+			}();
+			auto bounded = [&](float minBound, float maxBound) {
+				return boundedRun([&](auto& e) {
+					e.setRenderPipelineState(depthPipeline);
+					e.setDepthTestBounds(minBound, maxBound);
+					draw(e);
+				});
+			};
+			auto unbounded = boundedRun([&](auto& e) { e.setRenderPipelineState(depthPipeline); draw(e); });
+			report(unbounded > 0, "without bounds the triangle is drawn over the stored depth");
+			report(bounded(0.4f, 0.6f) == unbounded, "a stored depth inside the bounds passes");
+			report(bounded(0.0f, 1.0f) == unbounded, "the default bounds pass everything");
+			report(bounded(0.6f, 1.0f) == 0, "a stored depth below the lower bound fails");
+			report(bounded(0.0f, 0.4f) == 0, "a stored depth above the upper bound fails");
+			report(boundedRun([&](auto& e) {
+				e.setRenderPipelineState(depthPipeline);
+				e.setDepthTestBounds(0.6f, 1.0f);
+				e.setDepthTestBounds(0.0f, 1.0f);
+				draw(e);
+			}) == unbounded, "the last bounds set apply");
 
 			// the other primitive types are not changed by the fill mode
 			auto lines = run([&](auto& e) {

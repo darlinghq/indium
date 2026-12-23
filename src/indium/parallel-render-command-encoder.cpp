@@ -56,6 +56,12 @@ void Indium::RecordingRenderCommandEncoder::setDepthBias(float depthBias, float 
 	});
 };
 
+void Indium::RecordingRenderCommandEncoder::setDepthTestBounds(float minBound, float maxBound) {
+	record([minBound, maxBound](RenderCommandEncoder& encoder) {
+		encoder.setDepthTestBounds(minBound, maxBound);
+	});
+};
+
 void Indium::RecordingRenderCommandEncoder::setDepthClipMode(DepthClipMode depthClipMode) {
 	record([depthClipMode = depthClipMode](RenderCommandEncoder& encoder) mutable {
 		encoder.setDepthClipMode(depthClipMode);
@@ -239,6 +245,12 @@ void Indium::RecordingRenderCommandEncoder::setVertexBuffers(const std::vector<s
 void Indium::RecordingRenderCommandEncoder::setVertexBufferOffset(size_t offset, size_t index) {
 	record([offset = offset, index = index](RenderCommandEncoder& encoder) mutable {
 		encoder.setVertexBufferOffset(offset, index);
+	});
+};
+
+void Indium::RecordingRenderCommandEncoder::setVertexBufferStride(size_t stride, size_t index) {
+	record([stride = stride, index = index](RenderCommandEncoder& encoder) mutable {
+		encoder.setVertexBufferStride(stride, index);
 	});
 };
 

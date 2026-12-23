@@ -8,6 +8,7 @@
 #include <indium/device.hpp>
 #include <indium/types.private.hpp>
 #include <indium/extended-range-kernel.private.hpp>
+#include <indium/timestamp-convert-kernel.private.hpp>
 #include <indium/render-pass-key.private.hpp>
 #include <indium/memory-pool.private.hpp>
 
@@ -98,8 +99,10 @@ namespace Indium {
 		bool _nullDescriptor = false;
 		bool _fillModeNonSolid = false;
 		bool _depthClamp = false;
+		bool _depthBounds = false;
 		bool _occlusionQueryPrecise = false;
 		bool _hostQueryReset = false;
+		bool _rendersLinearAttachmentsThroughCopies = false;
 		uint32_t _timestampValidBits = 0;
 		bool _calibratedTimestamps = false;
 		std::atomic<bool> _pipelineTiming { false };
@@ -178,6 +181,15 @@ namespace Indium {
 		PipelineTimingTable& pipelineTimingTable() { return _pipelineTimingTable; }
 		/** Nanoseconds per timestamp tick, and the bits of a timestamp the graphics queue keeps. */
 		double timestampPeriod() const { return _properties.limits.timestampPeriod; }
+
+		/**
+		 * Whether a render pass that has a linear color attachment (a texture whose image shares the memory of a
+		 * buffer or a DMA-BUF) besides other attachments renders to an optimally tiled copy of it instead. NVIDIA's
+		 * proprietary driver faults the GPU channel (Xid 69) at the first draw of such a pass.
+		 */
+		bool rendersLinearAttachmentsThroughCopies() const { return _rendersLinearAttachmentsThroughCopies; }
+		// for the tests, which check both ways on any device
+		void setRendersLinearAttachmentsThroughCopies(bool copies) { _rendersLinearAttachmentsThroughCopies = copies; }
 		uint32_t timestampValidBits() const { return _timestampValidBits; }
 
 		/** Heaps are counted here (see DeviceStatistics); called by PrivateHeap. */
@@ -225,6 +237,7 @@ namespace Indium {
 		std::shared_ptr<Texture> newVulkanPeerTextureWithDMABuf(const TextureDescriptor& descriptor,
 		                                                      int fd, uint64_t offset, uint64_t bytesPerRow);
 		virtual std::shared_ptr<SamplerState> newSamplerState(const SamplerDescriptor& descriptor) override;
+		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(const std::vector<ArgumentEncoderMember>& members) override;
 		virtual std::shared_ptr<DepthStencilState> newDepthStencilState(const DepthStencilDescriptor& descriptor) override;
 		virtual std::shared_ptr<Event> newEvent() override;
 		virtual std::shared_ptr<SharedEvent> newSharedEvent() override;
@@ -314,6 +327,9 @@ namespace Indium {
 		 */
 		bool depthClampEnabled() const { return _depthClamp; }
 
+		/** Whether the depth bounds test is available (Vulkan's depthBounds, enabled when the device has it). */
+		bool depthBoundsEnabled() const { return _depthBounds; }
+
 		/**
 		 * Whether occlusion queries can count samples (Vulkan's occlusionQueryPrecise, enabled when the device has
 		 * it). Without it a query only tells whether any sample passed.
@@ -377,6 +393,9 @@ namespace Indium {
 		/** The compute pass over the images of extended-range textures, made when first asked for. */
 		ExtendedRangeKernel& extendedRangeKernel();
 
+		/** Made on first use. */
+		TimestampConvertKernel& timestampConvertKernel();
+
 		/** What a shader sees of the stored channels of `pixelFormat` on this device. */
 		bool needsImplicitSwizzle(PixelFormat pixelFormat) const {
 			return pixelFormatNeedsImplicitSwizzle(pixelFormat) && !_nativeA8Unorm;
@@ -397,6 +416,14 @@ namespace Indium {
 		 * `memoryTypeBits` allows; SIZE_MAX if none fits.
 		 */
 		size_t findMemoryType(uint32_t memoryTypeBits, StorageMode storageMode, CPUCacheMode cacheMode) const;
+
+		/**
+		 * Zeroes memory that a new buffer or heap has just been given: device memory holds whatever
+		 * was in it before, both fresh from the driver and reused by the memory pool. `buffer` is bound
+		 * to the whole of `allocation`, whose memory type is `memoryTypeIndex`; host-visible memory is
+		 * cleared through its mapping, other memory by the GPU, waiting for it.
+		 */
+		void clearMemory(const MemoryPool::Allocation& allocation, uint32_t memoryTypeIndex, VkBuffer buffer);
 
 		/**
 		 * The Vulkan device and its queues. They are created by the first call to any of these or to
@@ -467,5 +494,7 @@ namespace Indium {
 		TextureUploader _textureUploader { *this };
 		std::unique_ptr<PipelineCache> _pipelineCache;
 		ShaderCapabilityFeatures _shaderCapabilityFeatures {};
+		std::once_flag _timestampConvertKernelOnce;
+		std::unique_ptr<TimestampConvertKernel> _timestampConvertKernel;
 	};
 };
