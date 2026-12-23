@@ -2,33 +2,190 @@
 #include <indium/buffer.private.hpp>
 #include <indium/device.private.hpp>
 
+#include <algorithm>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <string>
 
 namespace {
 	// Metal writes one 8-byte value (a resource ID or an address) for every id of an argument buffer
 	constexpr size_t idSize = sizeof(uint64_t);
+
+	/**
+	 * What the values an app may write into an argument buffer name. Entries are weak, and one that expired is
+	 * dropped when the maps grow.
+	 */
+	struct Resources {
+		std::mutex mutex;
+		// far from zero, so that the small integers other data holds name no resource
+		uint64_t lastID = uint64_t(1) << 48;
+		// the object's address to its ID; the weak pointer tells a new object at a reused address from the old one
+		std::map<const void*, std::pair<uint64_t, std::weak_ptr<void>>> ids;
+		std::map<uint64_t, std::weak_ptr<Indium::Texture>> textures;
+		std::map<uint64_t, std::weak_ptr<Indium::SamplerState>> samplers;
+		struct Range {
+			size_t length;
+			std::weak_ptr<Indium::PrivateBuffer> buffer;
+		};
+		std::map<uint64_t, Range> buffers;
+		size_t purgeAt = 64;
+
+		void purge() {
+			if (ids.size() + buffers.size() < purgeAt) {
+				return;
+			}
+			for (auto it = ids.begin(); it != ids.end();) {
+				if (it->second.second.expired()) {
+					textures.erase(it->second.first);
+					samplers.erase(it->second.first);
+					it = ids.erase(it);
+				} else {
+					++it;
+				}
+			}
+			for (auto it = buffers.begin(); it != buffers.end();) {
+				it = it->second.buffer.expired() ? buffers.erase(it) : std::next(it);
+			}
+			purgeAt = std::max<size_t>(64, 2 * (ids.size() + buffers.size()));
+		}
+	};
+
+	Resources& resources() {
+		// not destroyed: resources may be released while the process exits
+		static Resources* instance = new Resources;
+		return *instance;
+	}
+
+	template<typename T>
+	uint64_t resourceID(const std::shared_ptr<T>& object, std::map<uint64_t, std::weak_ptr<T>> Resources::* byID) {
+		if (!object) {
+			return 0;
+		}
+		auto& all = resources();
+		std::lock_guard lock(all.mutex);
+		auto it = all.ids.find(object.get());
+		if (it != all.ids.end() && !it->second.second.expired()) {
+			return it->second.first;
+		}
+		all.purge();
+		const uint64_t id = ++all.lastID;
+		all.ids[object.get()] = { id, object };
+		(all.*byID)[id] = object;
+		return id;
+	}
+
+	template<typename T>
+	std::shared_ptr<T> resourceOf(uint64_t id, std::map<uint64_t, std::weak_ptr<T>> Resources::* byID) {
+		auto& all = resources();
+		std::lock_guard lock(all.mutex);
+		auto it = (all.*byID).find(id);
+		return it == (all.*byID).end() ? nullptr : it->second.lock();
+	}
+
+	Indium::ArgumentTable::BufferEntry bufferAt(uint64_t address) {
+		auto& all = resources();
+		std::lock_guard lock(all.mutex);
+		auto it = all.buffers.upper_bound(address);
+		if (it == all.buffers.begin()) {
+			return {};
+		}
+		--it;
+		if (address - it->first >= it->second.length) {
+			return {};
+		}
+		auto buffer = it->second.buffer.lock();
+		if (!buffer) {
+			return {};
+		}
+		return { std::move(buffer), static_cast<size_t>(address - it->first) };
+	}
+};
+
+uint64_t Indium::textureResourceID(const std::shared_ptr<Texture>& texture) {
+	return resourceID(texture, &Resources::textures);
+};
+
+uint64_t Indium::samplerResourceID(const std::shared_ptr<SamplerState>& sampler) {
+	return resourceID(sampler, &Resources::samplers);
+};
+
+void Indium::registerBufferAddress(const std::shared_ptr<PrivateBuffer>& buffer, uint64_t address, size_t length) {
+	if (!buffer || !address) {
+		return;
+	}
+	auto& all = resources();
+	std::lock_guard lock(all.mutex);
+	all.purge();
+	all.buffers[address] = Resources::Range { length, buffer };
+};
+
+std::shared_ptr<Indium::ArgumentTable> Indium::syncedArgumentTable(PrivateBuffer& buffer, size_t offset, const ArgumentBufferInfo& info) {
+	auto table = buffer.existingArgumentTable(offset);
+	auto memory = static_cast<const char*>(buffer.contents());
+	if (!memory || offset > buffer.length() || buffer.length() - offset < info.encodedLength) {
+		return table;
+	}
+	for (const auto& member: info.members) {
+		for (size_t element = 0; element < member.arrayLength; ++element) {
+			uint64_t value = 0;
+			std::memcpy(&value, memory + offset + member.offset + element * idSize, idSize);
+			if (!table) {
+				if (!value) {
+					continue;
+				}
+				table = buffer.argumentTable(offset);
+			}
+			table->sync(member.id + element, member.kind, value);
+		}
+	}
+	return table;
 };
 
 Indium::ArgumentEncoder::~ArgumentEncoder() {};
 
-void Indium::ArgumentTable::setTexture(size_t id, std::shared_ptr<Texture> texture) {
+void Indium::ArgumentTable::setTexture(size_t id, std::shared_ptr<Texture> texture, uint64_t written) {
 	std::lock_guard lock(_mutex);
 	_textures[id] = std::move(texture);
+	_written[id] = written;
 	++_revision;
 };
 
-void Indium::ArgumentTable::setSampler(size_t id, std::shared_ptr<SamplerState> sampler) {
+void Indium::ArgumentTable::setSampler(size_t id, std::shared_ptr<SamplerState> sampler, uint64_t written) {
 	std::lock_guard lock(_mutex);
 	_samplers[id] = std::move(sampler);
+	_written[id] = written;
 	++_revision;
 };
 
-void Indium::ArgumentTable::setBuffer(size_t id, std::shared_ptr<Buffer> buffer, size_t offset) {
+void Indium::ArgumentTable::setBuffer(size_t id, std::shared_ptr<Buffer> buffer, size_t offset, uint64_t written) {
 	std::lock_guard lock(_mutex);
 	_buffers[id] = WeakBufferEntry { buffer, offset };
+	_written[id] = written;
 	++_revision;
+};
+
+void Indium::ArgumentTable::sync(size_t id, ArgumentBufferMemberKind kind, uint64_t value) {
+	{
+		std::lock_guard lock(_mutex);
+		auto it = _written.find(id);
+		if (value == (it == _written.end() ? 0 : it->second)) {
+			return;
+		}
+	}
+	switch (kind) {
+		case ArgumentBufferMemberKind::Texture:
+			setTexture(id, resourceOf(value, &Resources::textures), value);
+			break;
+		case ArgumentBufferMemberKind::Sampler:
+			setSampler(id, resourceOf(value, &Resources::samplers), value);
+			break;
+		case ArgumentBufferMemberKind::Pointer: {
+			auto entry = bufferAt(value);
+			setBuffer(id, entry.buffer, entry.offset, value);
+			break;
+		}
+	}
 };
 
 std::shared_ptr<Indium::Texture> Indium::ArgumentTable::texture(size_t id) const {
@@ -157,19 +314,22 @@ void Indium::PrivateArgumentEncoder::setArgumentBuffer(std::shared_ptr<Buffer> b
 	_offset = offset;
 };
 
+void Indium::PrivateArgumentEncoder::writeSlot(const ArgumentBufferMember& member, size_t index, uint64_t value) {
+	if (auto memory = static_cast<char*>(_buffer->contents())) {
+		const size_t at = _offset + member.offset + (index - member.id) * idSize;
+		std::memcpy(memory + at, &value, idSize);
+		_buffer->didModifyRange({ at, idSize });
+	}
+};
+
 void Indium::PrivateArgumentEncoder::setBuffer(std::shared_ptr<Buffer> buffer, size_t offset, size_t index) {
 	const auto& member = memberAt(index, ArgumentBufferMemberKind::Pointer);
 	auto& argumentTable = table();
 
-	argumentTable.setBuffer(index, buffer, offset);
-
-	// the address is also where Metal puts it, for an app that reads the argument buffer back
-	if (auto memory = static_cast<char*>(_buffer->contents())) {
-		const size_t at = _offset + member.offset + (index - member.id) * idSize;
-		uint64_t address = buffer ? buffer->gpuAddress() + offset : 0;
-		std::memcpy(memory + at, &address, idSize);
-		_buffer->didModifyRange({ at, idSize });
-	}
+	// the address is also where Metal puts it, for an app that reads or copies the argument buffer
+	const uint64_t address = buffer ? buffer->gpuAddress() + offset : 0;
+	argumentTable.setBuffer(index, std::move(buffer), offset, address);
+	writeSlot(member, index, address);
 };
 
 void Indium::PrivateArgumentEncoder::setBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) {
@@ -182,8 +342,10 @@ void Indium::PrivateArgumentEncoder::setBuffers(const std::vector<std::shared_pt
 };
 
 void Indium::PrivateArgumentEncoder::setTexture(std::shared_ptr<Texture> texture, size_t index) {
-	memberAt(index, ArgumentBufferMemberKind::Texture);
-	table().setTexture(index, std::move(texture));
+	const auto& member = memberAt(index, ArgumentBufferMemberKind::Texture);
+	const uint64_t id = textureResourceID(texture);
+	table().setTexture(index, std::move(texture), id);
+	writeSlot(member, index, id);
 };
 
 void Indium::PrivateArgumentEncoder::setTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) {
@@ -196,8 +358,10 @@ void Indium::PrivateArgumentEncoder::setTextures(const std::vector<std::shared_p
 };
 
 void Indium::PrivateArgumentEncoder::setSamplerState(std::shared_ptr<SamplerState> state, size_t index) {
-	memberAt(index, ArgumentBufferMemberKind::Sampler);
-	table().setSampler(index, std::move(state));
+	const auto& member = memberAt(index, ArgumentBufferMemberKind::Sampler);
+	const uint64_t id = samplerResourceID(state);
+	table().setSampler(index, std::move(state), id);
+	writeSlot(member, index, id);
 };
 
 void Indium::PrivateArgumentEncoder::setSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) {

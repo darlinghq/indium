@@ -30,14 +30,20 @@ namespace Indium {
 			size_t offset = 0;
 		};
 
-		void setTexture(size_t id, std::shared_ptr<Texture> texture);
-		void setSampler(size_t id, std::shared_ptr<SamplerState> sampler);
-		void setBuffer(size_t id, std::shared_ptr<Buffer> buffer, size_t offset);
+		void setTexture(size_t id, std::shared_ptr<Texture> texture, uint64_t written);
+		void setSampler(size_t id, std::shared_ptr<SamplerState> sampler, uint64_t written);
+		void setBuffer(size_t id, std::shared_ptr<Buffer> buffer, size_t offset, uint64_t written);
 
 		/** Null (or an empty entry) for an id nothing was set at. */
 		std::shared_ptr<Texture> texture(size_t id) const;
 		std::shared_ptr<SamplerState> sampler(size_t id) const;
 		BufferEntry buffer(size_t id) const;
+
+		/**
+		 * Takes what the argument buffer's memory holds at the slot of `id` when it is not what an encoder wrote
+		 * there last: the resource `value` names (a resource ID, or an address for a pointer), or nothing.
+		 */
+		void sync(size_t id, ArgumentBufferMemberKind kind, uint64_t value);
 
 		/** Adds every resource the table references to `textures` (the textures) and `others` (the samplers and buffers). */
 		void collect(std::vector<std::shared_ptr<Texture>>& textures, std::vector<std::shared_ptr<void>>& others) const;
@@ -58,7 +64,18 @@ namespace Indium {
 		std::unordered_map<size_t, std::weak_ptr<Texture>> _textures;
 		std::unordered_map<size_t, std::weak_ptr<SamplerState>> _samplers;
 		std::unordered_map<size_t, WeakBufferEntry> _buffers;
+		// what each slot of the argument buffer's memory held when the entry was last set
+		std::unordered_map<size_t, uint64_t> _written;
 	};
+
+	/** Makes `address` values written into an argument buffer resolve to `buffer`. */
+	void registerBufferAddress(const std::shared_ptr<PrivateBuffer>& buffer, uint64_t address, size_t length);
+
+	/**
+	 * Takes what the app wrote to the argument buffer's memory at `offset` of `buffer` into the table of that
+	 * buffer and offset (ArgumentTable::sync()), creating it if the memory holds anything.
+	 */
+	std::shared_ptr<ArgumentTable> syncedArgumentTable(PrivateBuffer& buffer, size_t offset, const ArgumentBufferInfo& info);
 
 	/**
 	 * Keeps what the draws and dispatches of an encoder bound through argument buffers alive until the encoder is gone,
@@ -99,6 +116,8 @@ namespace Indium {
 		// the member that owns `id`, which has to be of `kind`; throws std::invalid_argument
 		const ArgumentBufferMember& memberAt(size_t id, ArgumentBufferMemberKind kind) const;
 		ArgumentTable& table() const;
+		// writes `value` to the slot of `index` in the buffer's memory, where the buffer is mapped
+		void writeSlot(const ArgumentBufferMember& member, size_t index, uint64_t value);
 
 		std::shared_ptr<PrivateDevice> _privateDevice;
 		ArgumentBufferInfo _info;

@@ -13,6 +13,7 @@
 #include <indium/buffer.private.hpp>
 #include <indium/library.private.hpp>
 #include <indium/sampler.private.hpp>
+#include <indium/argument-encoder.private.hpp>
 #include <indium/texture.private.hpp>
 #include <indium/depth-stencil.private.hpp>
 #include <indium/sparse-tile.private.hpp>
@@ -1956,6 +1957,39 @@ std::shared_ptr<Indium::Texture> Indium::PrivateDevice::newVulkanPeerTextureWith
 		return nullptr;
 	}
 }
+
+std::shared_ptr<Indium::ArgumentEncoder> Indium::PrivateDevice::newArgumentEncoder(const std::vector<ArgumentEncoderMember>& members) {
+	std::map<size_t, ArgumentEncoderMember> byID;
+	for (const auto& member: members) {
+		if (member.arrayLength == 0 || member.id > std::numeric_limits<size_t>::max() - member.arrayLength || !byID.emplace(member.id, member).second) {
+			return nullptr;
+		}
+	}
+	if (byID.empty()) {
+		return nullptr;
+	}
+
+	ArgumentBufferInfo info;
+	info.name = "argument descriptors";
+	size_t nextID = 0;
+	for (const auto& [id, member]: byID) {
+		// an array owns the ids up to its end, and the next member may not start inside it
+		if (id < nextID || member.arrayLength > (std::numeric_limits<uint32_t>::max() - info.encodedLength) / sizeof(uint64_t)) {
+			return nullptr;
+		}
+		nextID = id + member.arrayLength;
+
+		ArgumentBufferMember out;
+		out.name = "id " + std::to_string(id);
+		out.kind = member.kind;
+		out.id = id;
+		out.arrayLength = member.arrayLength;
+		out.offset = info.encodedLength;
+		info.members.push_back(std::move(out));
+		info.encodedLength += member.arrayLength * sizeof(uint64_t);
+	}
+	return std::make_shared<PrivateArgumentEncoder>(shared_from_this(), std::move(info));
+};
 
 std::shared_ptr<Indium::SamplerState> Indium::PrivateDevice::newSamplerState(const SamplerDescriptor& descriptor) {
 	ensureLogicalDevice();

@@ -225,6 +225,7 @@ namespace Indium {
 		std::shared_ptr<Texture> newVulkanPeerTextureWithDMABuf(const TextureDescriptor& descriptor,
 		                                                      int fd, uint64_t offset, uint64_t bytesPerRow);
 		virtual std::shared_ptr<SamplerState> newSamplerState(const SamplerDescriptor& descriptor) override;
+		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(const std::vector<ArgumentEncoderMember>& members) override;
 		virtual std::shared_ptr<DepthStencilState> newDepthStencilState(const DepthStencilDescriptor& descriptor) override;
 		virtual std::shared_ptr<Event> newEvent() override;
 		virtual std::shared_ptr<SharedEvent> newSharedEvent() override;
