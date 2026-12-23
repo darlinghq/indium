@@ -330,8 +330,9 @@ namespace Indium {
 
 		/**
 		 * An encoder for an argument buffer of `members`, without a function (MTLDevice's
-		 * newArgumentEncoderWithArguments:). The members are laid out in ascending id order, 8 bytes per element, as
-		 * the compiler lays out the members of an argument buffer declared in that order. Returns nullptr for no
+		 * newArgumentEncoderWithArguments:). The members are laid out in the order given, 8 bytes per element (Metal
+		 * on an Apple GPU does so for descriptors listed out of index order), as the compiler lays out the members of
+		 * a struct declared in that order. Returns nullptr for no
 		 * members, a member without elements, or ids that two members have.
 		 */
 		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(const std::vector<ArgumentEncoderMember>& members) = 0;
