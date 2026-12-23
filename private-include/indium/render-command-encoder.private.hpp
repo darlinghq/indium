@@ -141,6 +141,7 @@ namespace Indium {
 		virtual void setCullMode(CullMode cullMode) override;
 		virtual void setDepthBias(float depthBias, float slopeScale, float clamp) override;
 		virtual void setDepthClipMode(DepthClipMode depthClipMode) override;
+		virtual void setDepthTestBounds(float minBound, float maxBound) override;
 		virtual void setViewport(const Viewport& viewport) override;
 		virtual void setViewports(const Viewport* viewports, size_t count) override;
 		virtual void setViewports(const std::vector<Viewport>& viewports) override;

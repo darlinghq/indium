@@ -56,6 +56,12 @@ void Indium::RecordingRenderCommandEncoder::setDepthBias(float depthBias, float 
 	});
 };
 
+void Indium::RecordingRenderCommandEncoder::setDepthTestBounds(float minBound, float maxBound) {
+	record([minBound, maxBound](RenderCommandEncoder& encoder) {
+		encoder.setDepthTestBounds(minBound, maxBound);
+	});
+};
+
 void Indium::RecordingRenderCommandEncoder::setDepthClipMode(DepthClipMode depthClipMode) {
 	record([depthClipMode = depthClipMode](RenderCommandEncoder& encoder) mutable {
 		encoder.setDepthClipMode(depthClipMode);
