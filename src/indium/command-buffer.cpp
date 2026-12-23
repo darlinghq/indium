@@ -219,10 +219,76 @@ Indium::PrivateCommandBuffer::~PrivateCommandBuffer() {
 	}
 };
 
-std::shared_ptr<Indium::RenderCommandEncoder> Indium::PrivateCommandBuffer::renderCommandEncoder(const RenderPassDescriptor& descriptor) {
+// The linear color attachments of a pass that renders to other attachments too, which the pass renders to optimally
+// tiled copies of instead on a device that faults otherwise (PrivateDevice::rendersLinearAttachmentsThroughCopies()).
+// Only a whole single-sample 2D texture without a resolve is replaced: that is what a linear image can be.
+static std::vector<Indium::PrivateRenderCommandEncoder::LinearAttachmentCopy> linearAttachmentCopies(
+	const std::shared_ptr<Indium::PrivateDevice>& device, const Indium::RenderPassDescriptor& descriptor)
+{
+	std::vector<Indium::PrivateRenderCommandEncoder::LinearAttachmentCopy> copies;
+	if (!device->rendersLinearAttachmentsThroughCopies()) {
+		return copies;
+	}
+	size_t attachments = (descriptor.depthAttachment && descriptor.depthAttachment->texture) ||
+		(descriptor.stencilAttachment && descriptor.stencilAttachment->texture) ? 1 : 0;
+	for (const auto& color: descriptor.colorAttachments) {
+		attachments += color.texture ? 1 : 0;
+	}
+	if (attachments < 2) {
+		return copies;
+	}
+	auto linear = [](std::shared_ptr<Indium::Texture> texture) {
+		while (auto view = std::dynamic_pointer_cast<Indium::TextureView>(texture)) {
+			texture = view->original();
+		}
+		auto concrete = std::dynamic_pointer_cast<Indium::ConcreteTexture>(texture);
+		return concrete && concrete->hasLinearImage();
+	};
+	for (size_t index = 0; index < descriptor.colorAttachments.size(); ++index) {
+		const auto& color = descriptor.colorAttachments[index];
+		const auto& texture = color.texture;
+		if (!texture || !linear(texture) || color.resolveTexture || texture->textureType() != Indium::TextureType::e2D ||
+			texture->sampleCount() != 1 || color.level != 0 || color.slice != 0 || color.depthPlane != 0) {
+			continue;
+		}
+		Indium::TextureDescriptor copyDescriptor = Indium::TextureDescriptor::texture2DDescriptor(texture->pixelFormat(),
+			texture->width(), texture->height(), false);
+		copyDescriptor.usage = Indium::TextureUsage::RenderTarget;
+		copyDescriptor.resourceOptions = Indium::ResourceOptions::StorageModePrivate;
+		auto copy = device->newTexture(copyDescriptor);
+		if (copy) {
+			copies.push_back({ index, texture, copy });
+		}
+	}
+	return copies;
+}
+
+std::shared_ptr<Indium::RenderCommandEncoder> Indium::PrivateCommandBuffer::renderCommandEncoder(const RenderPassDescriptor& inDescriptor) {
+	RenderPassDescriptor descriptor = inDescriptor;
+	auto copies = linearAttachmentCopies(privateDevice(), descriptor);
+	std::shared_ptr<BlitCommandEncoder> load;
+	for (const auto& copy: copies) {
+		auto& color = descriptor.colorAttachments[copy.index];
+		// What the pass would load from the texture. A color load action left Default is DontCare, which leaves the
+		// contents of the texture itself in place: the copy starts with them too.
+		if (color.loadAction == LoadAction::Load || color.loadAction == LoadAction::Default) {
+			if (!load) {
+				load = blitCommandEncoder();
+			}
+			load->copy(copy.texture, 0, 0, Origin { 0, 0, 0 }, Size { copy.texture->width(), copy.texture->height(), 1 }, copy.copy, 0, 0, Origin { 0, 0, 0 });
+		}
+		color.texture = copy.copy;
+	}
+	if (load) {
+		load->endEncoding();
+	}
+
 	// the barriers for what the pass reads cannot be recorded once it has begun: they go in front of it
 	beginEncoderSegment(true);
 	auto encoder = std::make_shared<Indium::PrivateRenderCommandEncoder>(shared_from_this(), descriptor);
+	if (!copies.empty()) {
+		encoder->setLinearAttachmentCopies(std::move(copies));
+	}
 	{
 		std::scoped_lock lock(_mutex);
 		_commandEncoders.push_back(encoder);
