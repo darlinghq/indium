@@ -165,6 +165,10 @@ namespace Iridium {
 			_macro(LLVMIsFunctionVarArg) \
 			_macro(LLVMRemoveCallSiteEnumAttribute) \
 			_macro(LLVMRemoveEnumAttributeAtIndex) \
+			_macro(LLVMGetUndef) \
+			_macro(LLVMConstNull) \
+			_macro(LLVMReplaceAllUsesWith) \
+			_macro(LLVMInstructionEraseFromParent) \
 			_macro(LLVMTypeOf)
 
 		#define IRIDIUM_DYNAMICLLVM_FUNCTION_DECL(_name) \
