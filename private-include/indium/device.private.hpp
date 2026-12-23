@@ -404,6 +404,14 @@ namespace Indium {
 		size_t findMemoryType(uint32_t memoryTypeBits, StorageMode storageMode, CPUCacheMode cacheMode) const;
 
 		/**
+		 * Zeroes memory that a new buffer or heap has just been given: device memory holds whatever
+		 * was in it before, both fresh from the driver and reused by the memory pool. `buffer` is bound
+		 * to the whole of `allocation`, whose memory type is `memoryTypeIndex`; host-visible memory is
+		 * cleared through its mapping, other memory by the GPU, waiting for it.
+		 */
+		void clearMemory(const MemoryPool::Allocation& allocation, uint32_t memoryTypeIndex, VkBuffer buffer);
+
+		/**
 		 * The Vulkan device and its queues. They are created by the first call to any of these or to
 		 * a new...() method; until then the device only holds what its VkPhysicalDevice reports.
 		 */

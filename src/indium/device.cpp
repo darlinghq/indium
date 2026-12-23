@@ -1329,6 +1329,76 @@ void Indium::PrivateDevice::syncShadowBuffers(bool toDevice) {
 	}
 };
 
+void Indium::PrivateDevice::clearMemory(const MemoryPool::Allocation& allocation, uint32_t memoryTypeIndex, VkBuffer buffer) {
+	const auto flags = memoryProperties().memoryTypes[memoryTypeIndex].propertyFlags;
+	if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+		void* mapped = _memoryPool.map(device(), allocation);
+		if (!mapped) {
+			throw std::runtime_error("Failed to map new memory");
+		}
+		std::memset(mapped, 0, allocation.size);
+		if (!(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+			auto range = MemoryPool::flushRange(allocation, 0, allocation.size, properties().limits.nonCoherentAtomSize);
+			if (DynamicVK::vkFlushMappedMemoryRanges(device(), 1, &range) != VK_SUCCESS) {
+				throw std::runtime_error("Failed to flush new memory");
+			}
+		}
+		return;
+	}
+
+	// nothing can run on the GPU, so nothing can read the memory either
+	if (oneshotCommandPool() == VK_NULL_HANDLE) {
+		return;
+	}
+
+	std::unique_lock poolLock(oneshotCommandPoolMutex());
+
+	VkCommandBufferAllocateInfo allocateInfo {};
+	allocateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	allocateInfo.commandPool = oneshotCommandPool();
+	allocateInfo.commandBufferCount = 1;
+	VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+	if (DynamicVK::vkAllocateCommandBuffers(device(), &allocateInfo, &commandBuffer) != VK_SUCCESS) {
+		throw std::runtime_error("Failed to clear new memory");
+	}
+
+	VkCommandBufferBeginInfo beginInfo {};
+	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	DynamicVK::vkBeginCommandBuffer(commandBuffer, &beginInfo);
+	DynamicVK::vkCmdFillBuffer(commandBuffer, buffer, 0, VK_WHOLE_SIZE, 0);
+	VkMemoryBarrier barrier {};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+	DynamicVK::vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+	DynamicVK::vkEndCommandBuffer(commandBuffer);
+
+	VkFenceCreateInfo fenceInfo {};
+	fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	VkFence fence = VK_NULL_HANDLE;
+	VkResult result = DynamicVK::vkCreateFence(device(), &fenceInfo, nullptr, &fence);
+	if (result == VK_SUCCESS) {
+		VkSubmitInfo submitInfo {};
+		submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		submitInfo.commandBufferCount = 1;
+		submitInfo.pCommandBuffers = &commandBuffer;
+		{
+			std::lock_guard queueLock(graphicsQueueMutex());
+			result = DynamicVK::vkQueueSubmit(graphicsQueue(), 1, &submitInfo, fence);
+		}
+		if (result == VK_SUCCESS) {
+			result = DynamicVK::vkWaitForFences(device(), 1, &fence, VK_TRUE, UINT64_MAX);
+		}
+		DynamicVK::vkDestroyFence(device(), fence, nullptr);
+	}
+	DynamicVK::vkFreeCommandBuffers(device(), oneshotCommandPool(), 1, &commandBuffer);
+	if (result != VK_SUCCESS) {
+		throw std::runtime_error("Failed to clear new memory");
+	}
+};
+
 size_t Indium::PrivateDevice::findMemoryType(uint32_t memoryTypeBits, StorageMode storageMode, CPUCacheMode cacheMode) const {
 	return chooseMemoryType(memoryProperties(), memoryTypeBits, storageMode, cacheMode);
 };

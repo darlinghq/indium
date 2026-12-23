@@ -13,6 +13,12 @@
 
 Indium::Buffer::~Buffer() {};
 
+namespace {
+	size_t alignUp4(size_t length) {
+		return (length + 3) & ~static_cast<size_t>(3);
+	}
+}
+
 VkBufferCreateInfo Indium::bufferCreateInfo(VkDeviceSize size) {
 	VkBufferCreateInfo info {};
 	info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -36,14 +42,15 @@ VkBufferCreateInfo Indium::bufferCreateInfo(VkDeviceSize size) {
 	return info;
 };
 
-Indium::PrivateBuffer::PrivateBuffer(std::shared_ptr<PrivateDevice> device, size_t length, ResourceOptions options):
+Indium::PrivateBuffer::PrivateBuffer(std::shared_ptr<PrivateDevice> device, size_t length, ResourceOptions options, Contents contents):
 	_privateDevice(device),
 	_length(length)
 {
 	_storageMode = static_cast<StorageMode>((static_cast<size_t>(options) >> 4) & 0xf);
 	_hazardTrackingMode = resolveHazardTrackingMode(options, HazardTrackingMode::HazardTrackingModeDefault);
 
-	auto info = bufferCreateInfo(length);
+	// vkCmdFillBuffer clears whole 4-byte words only
+	auto info = bufferCreateInfo(alignUp4(length));
 
 	if (DynamicVK::vkCreateBuffer(_privateDevice->device(), &info, nullptr, &_buffer) != VK_SUCCESS) {
 		// TODO
@@ -72,6 +79,16 @@ Indium::PrivateBuffer::PrivateBuffer(std::shared_ptr<PrivateDevice> device, size
 	_memory = _allocation.memory;
 
 	_privateDevice->memoryPool().bindBuffer(_privateDevice->device(), _buffer, _allocation);
+
+	if (contents == Contents::Zeroed) {
+		try {
+			_privateDevice->clearMemory(_allocation, _memoryTypeIndex, _buffer);
+		} catch (...) {
+			DynamicVK::vkDestroyBuffer(_privateDevice->device(), _buffer, nullptr);
+			_privateDevice->memoryPool().free(_privateDevice->device(), _allocation);
+			throw;
+		}
+	}
 };
 
 Indium::PrivateBuffer::PrivateBuffer(std::shared_ptr<PrivateDevice> device, size_t length, ResourceOptions options, const HeapPlacement& placement):
