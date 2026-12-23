@@ -4593,8 +4593,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				if (writeName.substr(0, 18) != "air.write_texture_") {
 					continue;
 				}
-				// write(texture, coordinates, [layer,] color, level, ...)
-				unsigned levelIndex = writeName.find("_array") != writeName.npos ? 4 : 3;
+				// write(texture, coordinates, [face,] [layer,] color, level, ...): a cube has a face operand, an array a layer
+				unsigned layerOperands = (writeName.find("_cube") != writeName.npos ? 1 : 0) + (writeName.find("_array") != writeName.npos ? 1 : 0);
+				unsigned levelIndex = 3 + layerOperands;
 				if (levelIndex >= static_cast<unsigned>(DynamicLLVM::LLVMGetNumOperands(inst)) - 1) {
 					continue;
 				}
