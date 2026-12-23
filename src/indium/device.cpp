@@ -2057,10 +2057,21 @@ std::shared_ptr<Indium::ArgumentEncoder> Indium::PrivateDevice::newArgumentEncod
 	size_t nextID = 0;
 	for (const auto& [id, member]: byID) {
 		// an array owns the ids up to its end, and the next member may not start inside it
-		if (id < nextID || member.arrayLength > (std::numeric_limits<uint32_t>::max() - info.encodedLength) / sizeof(uint64_t)) {
+		if (id < nextID) {
 			return nullptr;
 		}
 		nextID = id + member.arrayLength;
+	}
+
+	// QUIRK: the layout follows the order the members are given in, not their index order: for descriptors listed as
+	// ids 2, 0, 1 the slot of id 2 comes first. Not documented. Evidence: black-box observation of
+	// newArgumentEncoderWithArguments: on an Apple M2, macOS 27.3. Test: argument-encoder's dispatch.cpp, "a
+	// descriptor encoder lays its members out in the order they are listed".
+	for (const auto& member: members) {
+		const size_t id = member.id;
+		if (member.arrayLength > (std::numeric_limits<uint32_t>::max() - info.encodedLength) / sizeof(uint64_t)) {
+			return nullptr;
+		}
 
 		ArgumentBufferMember out;
 		out.name = "id " + std::to_string(id);

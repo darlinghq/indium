@@ -271,7 +271,7 @@ int main() {
 
 				// an encoder made from members alone, in the order and layout of the struct in args.metal
 				using Kind = Indium::ArgumentBufferMemberKind;
-				auto described = device->newArgumentEncoder({ { 3, 1, Kind::Pointer }, { 0, 1, Kind::Texture }, { 1, 1, Kind::Sampler }, { 2, 1, Kind::Pointer } });
+				auto described = device->newArgumentEncoder({ { 0, 1, Kind::Texture }, { 1, 1, Kind::Sampler }, { 2, 1, Kind::Pointer }, { 3, 1, Kind::Pointer } });
 				report(described && described->encodedLength() == 32 && described->alignment() == 8,
 					"an encoder for argument descriptors takes 8 bytes per element");
 				if (described) {
@@ -282,6 +282,20 @@ int main() {
 					described->setBuffer(outA, 0, 2);
 					described->setBuffer(scaleB, 0, 3);
 					report(matches(run(target), texelsB, 0.5f, 10.0f), "what a descriptor encoder encodes binds to a function's argument buffer");
+				}
+				// ids out of order: the layout follows the list
+				auto shuffled = device->newArgumentEncoder({ { 2, 1, Kind::Pointer }, { 0, 1, Kind::Pointer }, { 1, 1, Kind::Texture } });
+				if (shuffled) {
+					auto target = device->newBuffer(24, Indium::ResourceOptions::StorageModeShared);
+					std::memset(target->contents(), 0, 24);
+					shuffled->setArgumentBuffer(target, 0);
+					shuffled->setBuffer(outA, 0, 0);
+					shuffled->setTexture(textureB, 1);
+					const auto slots = static_cast<const uint64_t*>(target->contents());
+					report(slots[0] == 0 && slots[1] == outA->gpuAddress() && slots[2] == Indium::textureResourceID(textureB),
+						"a descriptor encoder lays its members out in the order they are listed");
+				} else {
+					report(false, "a descriptor encoder takes ids out of order");
 				}
 				report(!device->newArgumentEncoder({}) && !device->newArgumentEncoder({ { 0, 0, Kind::Texture } })
 					&& !device->newArgumentEncoder({ { 0, 2, Kind::Texture }, { 1, 1, Kind::Sampler } })
