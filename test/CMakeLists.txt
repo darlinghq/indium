@@ -149,6 +149,9 @@ endfunction()
 add_iridium_check(indium-test-physical-gep physical-gep/physical-gep.cpp)
 add_test(NAME physical-gep
 	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/physical-gep/check.sh" $<TARGET_FILE:indium-test-physical-gep> "${CMAKE_CURRENT_BINARY_DIR}/physical-gep-out")
+add_iridium_check(indium-test-pointer-select pointer-select/pointer-select.cpp)
+add_test(NAME pointer-select
+	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/pointer-select/check.sh" $<TARGET_FILE:indium-test-pointer-select> "${CMAKE_CURRENT_BINARY_DIR}/pointer-select-out")
 add_test(NAME physical-pointer
 	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/physical-pointer/check.sh" $<TARGET_FILE:mtl2spv> "${CMAKE_CURRENT_BINARY_DIR}/physical-pointer-out")
 add_test(NAME narrow-texel-indices

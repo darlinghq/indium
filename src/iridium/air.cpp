@@ -5924,12 +5924,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				} break;
 
 				case LLVMSelect: {
-					auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(inst));
-					auto resID = builder.encodeOp(SPIRV::Opcode::Select, type, {
-						llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 0)),
-						llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 1)),
-						llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 2)),
-					});
+					// A select between two device or constant addresses yields one, with the physical pointer type
+					// every such address has, as a pointer PHI does. Pointers to anything else (variables, textures,
+					// samplers) are refused: SPIR-V can't select between them without variable pointers.
+					auto lltype = DynamicLLVM::LLVMTypeOf(inst);
+					bool pointer = DynamicLLVM::LLVMGetTypeKind(lltype) == LLVMPointerTypeKind;
+					auto type = llvmTypeToSPIRVType(builder, lltype, pointer);
+					auto condition = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 0));
+					auto ifTrue = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 1));
+					auto ifFalse = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 2));
+					if (pointer && (builder.lookupResultType(ifTrue) != type || builder.lookupResultType(ifFalse) != type)) {
+						throw ImpossibleResultID("select operand is not a physical buffer address");
+					}
+					auto resID = builder.encodeOp(SPIRV::Opcode::Select, type, { condition, ifTrue, ifFalse });
 
 					builder.associateExistingResultID(resID, reinterpret_cast<uintptr_t>(inst));
 					builder.setResultType(resID, type);
