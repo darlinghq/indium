@@ -65,6 +65,7 @@ namespace Indium {
 		virtual void setVertexBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) override;
 		virtual void setVertexBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) override;
 		virtual void setVertexBufferOffset(size_t offset, size_t index) override;
+		virtual void setVertexBufferStride(size_t stride, size_t index) override;
 		virtual void setVertexSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) override;
 		virtual void setVertexSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) override;
 		virtual void setVertexSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) override;

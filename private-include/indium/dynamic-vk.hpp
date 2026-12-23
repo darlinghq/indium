@@ -95,6 +95,7 @@ namespace Indium {
 			_macro(vkCmdBindIndexBuffer) \
 			_macro(vkCmdBindPipeline) \
 			_macro(vkCmdBindVertexBuffers) \
+			_macro(vkCmdBindVertexBuffers2) \
 			_macro(vkCmdBlitImage) \
 			_macro(vkCmdCopyBuffer) \
 			_macro(vkCmdCopyBufferToImage) \

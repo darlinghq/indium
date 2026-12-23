@@ -3,11 +3,15 @@
 #include <indium/base.hpp>
 #include <indium/types.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 #include <unordered_map>
 
 namespace Indium {
+	/// The layout stride that says each draw's stride is set on the encoder (MTLBufferLayoutStrideDynamic).
+	static constexpr size_t vertexStrideDynamic = SIZE_MAX;
+
 	struct VertexBufferLayoutDescriptor {
 		size_t stride = 0;
 		VertexStepFunction stepFunction = VertexStepFunction::PerVertex;

@@ -248,6 +248,12 @@ void Indium::RecordingRenderCommandEncoder::setVertexBufferOffset(size_t offset,
 	});
 };
 
+void Indium::RecordingRenderCommandEncoder::setVertexBufferStride(size_t stride, size_t index) {
+	record([stride = stride, index = index](RenderCommandEncoder& encoder) mutable {
+		encoder.setVertexBufferStride(stride, index);
+	});
+};
+
 void Indium::RecordingRenderCommandEncoder::setVertexSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) {
 	record([state = state, index = index](RenderCommandEncoder& encoder) mutable {
 		encoder.setVertexSamplerState(state, index);

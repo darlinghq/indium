@@ -99,6 +99,9 @@ namespace Indium {
 			// one for each topology class
 			INDIUM_PROPERTY(VkPipelineLayout, p, P,ipelineLayout) = VK_NULL_HANDLE;
 
+			// whether any binding's stride is set per draw
+			INDIUM_PROPERTY_READONLY(bool, u,U,sesDynamicVertexStride) = false;
+
 			INDIUM_PROPERTY_REF(DescriptorSetLayouts<2>, d, D,escriptorSetLayouts);
 
 			// the Metal buffer index of each vertex buffer binding, in binding order
@@ -107,5 +110,12 @@ namespace Indium {
 			// for each binding: whether the device's zero-filled buffer can stand in for it when the
 			// application binds nothing (see VertexInputPlan::Binding::fallbackSafe)
 			INDIUM_PROPERTY_READONLY_REF(std::vector<bool>, v,V,ertexInputFallbackSafe);
+
+			// for each binding: its static stride, or vertexStrideDynamic
+			INDIUM_PROPERTY_READONLY_REF(std::vector<size_t>, v,V,ertexInputStrides);
+
+			// for each binding: the bytes its attributes reach, which a dynamic stride must cover (Vulkan allows
+			// no smaller one but zero)
+			INDIUM_PROPERTY_READONLY_REF(std::vector<size_t>, v,V,ertexInputExtents);
 	};
 };
