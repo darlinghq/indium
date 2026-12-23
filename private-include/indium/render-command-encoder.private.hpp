@@ -61,6 +61,20 @@ namespace Indium {
 		// color attachments whose multisample resolve is part of the pass itself; the others are resolved,
 		// if their store action says so by the time the pass ends, after it (see endEncoding())
 		std::vector<bool> _resolvedInPass;
+
+	public:
+		// A color attachment that the pass renders to an optimally tiled copy of (see
+		// PrivateDevice::rendersLinearAttachmentsThroughCopies()): the copy is written back to the texture after the
+		// pass unless the final store action discards it.
+		struct LinearAttachmentCopy {
+			size_t index;
+			std::shared_ptr<Texture> texture;
+			std::shared_ptr<Texture> copy;
+		};
+		void setLinearAttachmentCopies(std::vector<LinearAttachmentCopy> copies) { _linearAttachmentCopies = std::move(copies); }
+
+	private:
+		std::vector<LinearAttachmentCopy> _linearAttachmentCopies;
 		void resolveLateColorAttachments(VkCommandBuffer commandBuffer);
 		void roundExtendedRangeAttachments(VkCommandBuffer commandBuffer);
 
@@ -207,6 +221,7 @@ namespace Indium {
 		virtual void waitForFence(const std::shared_ptr<Fence>& fence, RenderStages before) override;
 
 		virtual void endEncoding() override;
+		void writeBackLinearAttachments(const std::shared_ptr<PrivateCommandBuffer>& buf);
 
 		INDIUM_PROPERTY_OBJECT_VECTOR(Texture, r, R,eadOnlyTextures);
 		INDIUM_PROPERTY_OBJECT_VECTOR(Texture, r, R,eadWriteTextures);

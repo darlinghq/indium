@@ -246,6 +246,11 @@ namespace Indium {
 		std::shared_ptr<PrivateTexture> _original;
 
 	public:
+		const std::shared_ptr<PrivateTexture>& original() const { return _original; }
+
+	private:
+
+	public:
 		virtual std::shared_ptr<PrivateBuffer> hostBackingBuffer() override { return _original->hostBackingBuffer(); }
 
 	private:
@@ -413,6 +418,8 @@ namespace Indium {
 		bool _shadow = false;
 		// The memory of the image is an imported DMA-BUF, which other users of the buffer read and write directly.
 		bool _imported = false;
+		// The image is laid out linearly: its memory is shared with a buffer or a DMA-BUF.
+		bool _linearImage = false;
 		std::unique_ptr<PeerTextureAdmission> _peerAdmission;
 		std::unique_ptr<DMABufImage> _peerExport;
 		HazardTrackingMode _hazardTrackingMode = HazardTrackingMode::HazardTrackingModeTracked;
@@ -431,6 +438,7 @@ namespace Indium {
 		};
 
 		bool isVulkanPeerImage() const { return !!_peerAdmission; }
+		bool hasLinearImage() const { return _linearImage; }
 		PeerTextureAdmission& peerAdmission() const { return *_peerAdmission; }
 		// The backing and its borrowed fd live as long as this root texture. A
 		// transport must obtain its own descriptor before releasing the texture.

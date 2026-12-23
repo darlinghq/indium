@@ -101,6 +101,7 @@ namespace Indium {
 		bool _depthBounds = false;
 		bool _occlusionQueryPrecise = false;
 		bool _hostQueryReset = false;
+		bool _rendersLinearAttachmentsThroughCopies = false;
 		uint32_t _timestampValidBits = 0;
 		bool _calibratedTimestamps = false;
 		std::atomic<bool> _pipelineTiming { false };
@@ -179,6 +180,15 @@ namespace Indium {
 		PipelineTimingTable& pipelineTimingTable() { return _pipelineTimingTable; }
 		/** Nanoseconds per timestamp tick, and the bits of a timestamp the graphics queue keeps. */
 		double timestampPeriod() const { return _properties.limits.timestampPeriod; }
+
+		/**
+		 * Whether a render pass that has a linear color attachment (a texture whose image shares the memory of a
+		 * buffer or a DMA-BUF) besides other attachments renders to an optimally tiled copy of it instead. NVIDIA's
+		 * proprietary driver faults the GPU channel (Xid 69) at the first draw of such a pass.
+		 */
+		bool rendersLinearAttachmentsThroughCopies() const { return _rendersLinearAttachmentsThroughCopies; }
+		// for the tests, which check both ways on any device
+		void setRendersLinearAttachmentsThroughCopies(bool copies) { _rendersLinearAttachmentsThroughCopies = copies; }
 		uint32_t timestampValidBits() const { return _timestampValidBits; }
 
 		/** Heaps are counted here (see DeviceStatistics); called by PrivateHeap. */

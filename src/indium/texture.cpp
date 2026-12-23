@@ -1006,6 +1006,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		info.pNext = &formatList;
 	}
 
+	_linearImage = info.tiling != VK_IMAGE_TILING_OPTIMAL;
 	if (DynamicVK::vkCreateImage(_device->device(), &info, nullptr, &_image) != VK_SUCCESS) {
 		if (import) {
 			throw std::runtime_error("The DMA-BUF image could not be created");

@@ -12,6 +12,7 @@
 #include <indium/sampler.private.hpp>
 #include <indium/depth-stencil.private.hpp>
 #include <indium/command-encoder.private.hpp>
+#include <indium/blit-command-encoder.hpp>
 #include <indium/visibility-results.private.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <indium/pipeline-timing.private.hpp>
@@ -1148,7 +1149,26 @@ void Indium::PrivateRenderCommandEncoder::endEncoding() {
 	used.insert(used.end(), _readOnlyTextures.begin(), _readOnlyTextures.end());
 	used.insert(used.end(), _scratch.arguments.textures().begin(), _scratch.arguments.textures().end());
 	buf->endEncoderSegment(used, _readWriteTextures, barriers);
+
+	writeBackLinearAttachments(buf);
 };
+
+void Indium::PrivateRenderCommandEncoder::writeBackLinearAttachments(const std::shared_ptr<PrivateCommandBuffer>& buf) {
+	std::shared_ptr<BlitCommandEncoder> blit;
+	for (const auto& copy: _linearAttachmentCopies) {
+		if (_descriptor.colorAttachments[copy.index].storeAction == StoreAction::DontCare) {
+			continue;
+		}
+		if (!blit) {
+			blit = buf->blitCommandEncoder();
+		}
+		blit->copy(copy.copy, 0, 0, Origin { 0, 0, 0 }, Size { copy.texture->width(), copy.texture->height(), 1 }, copy.texture, 0, 0, Origin { 0, 0, 0 });
+	}
+	if (blit) {
+		blit->endEncoding();
+	}
+	_linearAttachmentCopies.clear();
+}
 
 void Indium::PrivateRenderCommandEncoder::setVertexBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) {
 	_functionResources[0].setBuffer(buffer, offset, index);
