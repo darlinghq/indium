@@ -518,7 +518,9 @@ namespace Indium {
 
 			size_t blockSize = addressBlockSize(funcInfo);
 
-			if (functionResources.buffers.size() > 0 && blockSize > 0) {
+			// The block is written even when no buffer at all is bound for the stage: a uniform buffer descriptor that
+			// is never written is undefined, and drivers read the addresses through a null pointer (lavapipe faults).
+			if (blockSize > 0) {
 				// a member the function has no buffer for would dereference address 0
 				auto fallback = std::dynamic_pointer_cast<PrivateBuffer>(privateDevice->fallbackBuffer());
 				std::vector<uint64_t> addresses(blockSize, fallback->gpuAddress());
