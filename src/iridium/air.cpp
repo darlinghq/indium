@@ -2921,6 +2921,27 @@ static bool translateOverflowIntrinsic(Iridium::SPIRV::Builder& builder, LLVMVal
 	return true;
 }
 
+// The 32-bit float scalar or vector type with as many components as `type` when that is a 16-bit float scalar or
+// vector, else ResultIDInvalid. 16-bit float stage interface variables (a vertex function's varyings, a fragment
+// function's inputs and color outputs) are declared with this type, and their values are converted where they are
+// stored or loaded. Both sides of a varying are widened, so they still match; a color output only has to have the
+// attachment's numeric type, so a 32-bit one writes a 16-bit float attachment just as well; and lavapipe fails to
+// compile some fragment shaders that have 16-bit interface variables.
+static Iridium::SPIRV::ResultID widenedInterfaceType(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID type) {
+	using namespace Iridium::SPIRV;
+	auto info = builder.reverseLookupType(type);
+	if (!info) {
+		return ResultIDInvalid;
+	}
+	bool vector = info->backingType == Type::BackingType::Vector;
+	auto component = vector ? builder.reverseLookupType(info->targetType) : info;
+	if (!component || component->backingType != Type::BackingType::FloatingPoint || component->scalarWidth != 16) {
+		return ResultIDInvalid;
+	}
+	auto float32 = builder.declareType(Type(Type::FloatTag {}, 32));
+	return vector ? builder.declareType(Type(Type::VectorTag {}, info->entryCount, float32)) : float32;
+}
+
 // Converts a texel from the type an image is accessed with to the type the shader uses: half textures
 // are accessed as float ones (see the texture argument declarations), and the sign of integer texels can
 // differ.
@@ -4051,10 +4072,15 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			if (isSpecial) {
 				_positionOutputIndex = i;
 				_outputValueIDs.push_back(SPIRV::ResultIDInvalid);
+				_outputStoreTypes.push_back(SPIRV::ResultIDInvalid);
 			}
 
 			if (!isSpecial) {
 				auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMStructGetTypeAtIndex(funcRetType, i));
+				auto storeType = widenedInterfaceType(builder, type);
+				if (storeType != SPIRV::ResultIDInvalid) {
+					type = storeType;
+				}
 				auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
 				auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
 				builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(returnValueOperand, location) } });
@@ -4063,6 +4089,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				}
 				++location;
 				_outputValueIDs.push_back(var);
+				_outputStoreTypes.push_back(storeType);
 				builder.referenceGlobalVariable(var);
 			}
 		}
@@ -4074,7 +4101,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			}
 			_positionOutputIndex = 0;
 			_outputValueIDs.push_back(SPIRV::ResultIDInvalid);
+			_outputStoreTypes.push_back(SPIRV::ResultIDInvalid);
 		} else {
+			auto storeType = widenedInterfaceType(builder, type);
+			if (storeType != SPIRV::ResultIDInvalid) {
+				type = storeType;
+			}
 			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
 			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { returnValueOperands.empty() ? 0 : airInterfaceLocation(returnValueOperands[0], 0) } });
@@ -4082,6 +4114,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				recordVarying(returnValueOperands[0], airInterfaceLocation(returnValueOperands[0], 0));
 			}
 			_outputValueIDs.push_back(var);
+			_outputStoreTypes.push_back(storeType);
 			builder.referenceGlobalVariable(var);
 		}
 	}
@@ -4364,9 +4397,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.setResultType(load, vec4Type);
 		} else if (kind == "air.fragment_input") {
 			auto type = airArgumentType(parameterOperand);
-			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, type, 8));
+			auto wideType = widenedInterfaceType(builder, type);
+			auto variableType = wideType != SPIRV::ResultIDInvalid ? wideType : type;
+			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, variableType, 8));
 			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Input);
-			auto load = builder.encodeLoad(type, var);
+			auto load = builder.encodeLoad(variableType, var);
+			if (wideType != SPIRV::ResultIDInvalid) {
+				load = builder.encodeFConvert(type, load);
+			}
 
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(parameterOperand, paramLocation) } });
 			recordVarying(parameterOperand, airInterfaceLocation(parameterOperand, paramLocation));
@@ -6058,6 +6096,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 									auto ptr = builder.encodeAccessChain(ptrType, perVertexVar, { builder.declareConstantScalar<int32_t>(0) });
 									builder.encodeStore(ptr, elm);
 								} else {
+									if (_outputStoreTypes[i] != SPIRV::ResultIDInvalid) {
+										elm = builder.encodeFConvert(_outputStoreTypes[i], elm);
+									}
 									builder.encodeStore(_outputValueIDs[i], elm);
 								}
 							}
@@ -6066,6 +6107,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 							auto ptr = builder.encodeAccessChain(ptrType, perVertexVar, { builder.declareConstantScalar<int32_t>(0) });
 							builder.encodeStore(ptr, val);
 						} else {
+							if (_outputStoreTypes[0] != SPIRV::ResultIDInvalid) {
+								val = builder.encodeFConvert(_outputStoreTypes[0], val);
+							}
 							builder.encodeStore(_outputValueIDs[0], val);
 						}
 					}
