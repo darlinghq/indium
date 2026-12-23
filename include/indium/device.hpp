@@ -163,6 +163,13 @@ namespace Indium {
 		virtual bool supportsPixelFormatSampling(PixelFormat format, bool filtered) const = 0;
 
 		/**
+		 * What the device can do with textures of `format`. `PixelFormatCapability::None` for a format the
+		 * device cannot create textures of. A stencil view format reports what can be done with the stencil
+		 * of its combined depth/stencil texture.
+		 */
+		virtual PixelFormatCapability pixelFormatCapabilities(PixelFormat format) const = 0;
+
+		/**
 		 * The row pitch alignment, in bytes, of a texture of `format` that is backed by a buffer
 		 * (Buffer::newTexture()): the `bytesPerRow` of such a texture is a multiple of it. 0 for a format
 		 * that cannot be backed by a buffer (compressed and depth/stencil formats).

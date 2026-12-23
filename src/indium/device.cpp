@@ -1001,6 +1001,64 @@ bool Indium::PrivateDevice::supportsPixelFormatMSAA(PixelFormat format, uint32_t
 	return (properties.sampleCounts & sampleCount) != 0;
 };
 
+Indium::PixelFormatCapability Indium::PrivateDevice::pixelFormatCapabilities(PixelFormat format) const {
+	// a stencil view has no Vulkan format of its own: it is the stencil aspect of its combined texture
+	bool stencilView = pixelFormatIsStencilView(format);
+	PixelFormat textureFormat = stencilView ? stencilViewParentFormat(format) : format;
+	VkFormat vkFormat = VK_FORMAT_UNDEFINED;
+	try {
+		vkFormat = textureVkFormat(textureFormat);
+	} catch (const BadEnumValue&) {
+		return PixelFormatCapability::None;
+	}
+	VkImageAspectFlags aspect = stencilView ? VK_IMAGE_ASPECT_STENCIL_BIT : pixelFormatToVkImageAspectFlags(textureFormat);
+	if (vkFormat == VK_FORMAT_UNDEFINED || aspect == VK_IMAGE_ASPECT_NONE_KHR) {
+		return PixelFormatCapability::None;
+	}
+
+	VkFormatProperties properties {};
+	DynamicVK::vkGetPhysicalDeviceFormatProperties(_physicalDevice, vkFormat, &properties);
+	VkFormatFeatureFlags features = properties.optimalTilingFeatures;
+	if ((features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0) {
+		return PixelFormatCapability::None;
+	}
+
+	PixelFormatCapability capabilities = PixelFormatCapability::Sample;
+	// filtering applies to color and depth values; stencil values are never filtered
+	if ((features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0 && (aspect & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT)) != 0) {
+		capabilities |= PixelFormatCapability::Filter;
+	}
+	if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+		if ((features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0) {
+			capabilities |= PixelFormatCapability::Write;
+		}
+		if ((features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0) {
+			capabilities |= PixelFormatCapability::Color;
+		}
+		if ((features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0) {
+			capabilities |= PixelFormatCapability::Blend;
+		}
+	} else if ((features & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0) {
+		if ((aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+			capabilities |= PixelFormatCapability::Depth;
+		}
+		if ((aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) {
+			capabilities |= PixelFormatCapability::Stencil;
+		}
+	}
+
+	// every Metal device that multisamples a format supports 4 samples of it
+	if (!!(capabilities & (PixelFormatCapability::Color | PixelFormatCapability::Depth | PixelFormatCapability::Stencil)) && supportsPixelFormatMSAA(format, 4)) {
+		capabilities |= PixelFormatCapability::MSAA;
+		// a resolve averages the samples, which Vulkan defines for exactly the color formats that can be
+		// blended (never the integer ones); depth and stencil resolves are not implemented
+		if (!!(capabilities & PixelFormatCapability::Blend)) {
+			capabilities |= PixelFormatCapability::Resolve;
+		}
+	}
+	return capabilities;
+};
+
 uint32_t Indium::PrivateDevice::maxPerStageDescriptorSamplers() const {
 	return _properties.limits.maxPerStageDescriptorSamplers;
 };
