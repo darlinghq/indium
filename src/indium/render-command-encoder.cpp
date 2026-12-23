@@ -1296,6 +1296,15 @@ void Indium::PrivateRenderCommandEncoder::setDepthStencilState(const std::shared
 	if (!_renderPass) return;
 	auto buf = _privateCommandBuffer.lock();
 	auto privateState = std::dynamic_pointer_cast<PrivateDepthStencilState>(state);
+	if (!privateState) {
+		// No state is the default descriptor: the depth test always passes, nothing is written and there is no
+		// stencil test.
+		DynamicVK::vkCmdSetDepthWriteEnable(buf->commandBuffer(), VK_FALSE);
+		DynamicVK::vkCmdSetDepthCompareOp(buf->commandBuffer(), VK_COMPARE_OP_ALWAYS);
+		DynamicVK::vkCmdSetDepthTestEnable(buf->commandBuffer(), VK_FALSE);
+		DynamicVK::vkCmdSetStencilTestEnable(buf->commandBuffer(), VK_FALSE);
+		return;
+	}
 	auto& desc = privateState->descriptor();
 
 	DynamicVK::vkCmdSetDepthWriteEnable(buf->commandBuffer(), desc.depthWriteEnabled ? VK_TRUE : VK_FALSE);
