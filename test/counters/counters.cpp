@@ -12,6 +12,8 @@
 // Prints SKIP and exits 0 without a Vulkan device or without timestamp support.
 
 #include <indium/indium.hpp>
+#include <indium/blit-command-encoder.private.hpp>
+#include <indium/buffer.private.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -166,6 +168,77 @@ int main() {
 
 				auto values = resolve(fresh2, 0, 4);
 				report(values.size() == 4 && values[0] != 0 && values[1] != 0 && values[2] >= values[0] && values[3] >= values[1], "a render pass stores its stage samples in order");
+			}
+
+			// resolving into a buffer in the command buffer that took the samples, and in a later one
+			{
+				auto fresh3 = device->newCounterSampleBuffer(descriptor);
+				auto first = device->newBuffer(8 * sizeof(uint64_t), Indium::ResourceOptions::StorageModeShared);
+				auto later = device->newBuffer(8 * sizeof(uint64_t), Indium::ResourceOptions::StorageModeShared);
+				std::memset(first->contents(), 0xab, first->length());
+				std::memset(later->contents(), 0xab, later->length());
+				first->didModifyRange({ 0, first->length() });
+				later->didModifyRange({ 0, later->length() });
+
+				auto commands = queue->commandBuffer();
+				auto blit = commands->blitCommandEncoder();
+				blit->sampleCounters(fresh3, 0, true);
+				blit->fillBuffer(data, { 0, 1 << 20 }, 3);
+				blit->sampleCounters(fresh3, 1, true);
+				blit->resolveCounters(fresh3, { 0, 3 }, first, sizeof(uint64_t));
+				// ranges and destinations that do not fit write nothing
+				blit->resolveCounters(fresh3, { 5, 2 }, first, 0);
+				blit->resolveCounters(fresh3, { 0, 2 }, first, 7 * sizeof(uint64_t));
+				blit->resolveCounters(fresh3, { 0, 1 }, first, 2);
+				blit->endEncoding();
+				commands->commit();
+				auto commands2 = queue->commandBuffer();
+				auto blit2 = commands2->blitCommandEncoder();
+				blit2->resolveCounters(fresh3, { 0, 2 }, later, 0);
+				blit2->endEncoding();
+				commands2->commit();
+				commands2->waitUntilCompleted();
+
+				auto cpu = resolve(fresh3, 0, 2);
+				auto a = static_cast<const uint64_t*>(first->contents());
+				auto b = static_cast<const uint64_t*>(later->contents());
+				auto near = [](uint64_t x, uint64_t y) { return (x > y ? x - y : y - x) <= 2; };
+				report(cpu[0] != 0 && near(a[1], cpu[0]) && near(a[2], cpu[1]), "a resolve after the samples in one command buffer writes what the CPU resolve gives");
+				report(a[3] == 0, "an unwritten sample resolves to zero");
+				report(a[0] == 0xababababababababull && a[4] == 0xababababababababull && a[7] == 0xababababababababull, "the rest of the destination is untouched");
+				report(near(b[0], cpu[0]) && near(b[1], cpu[1]), "a resolve in a later command buffer writes the same");
+			}
+
+			// a tick that is not a nanosecond is converted by the compute pass
+			{
+				const double period = 52.083333;
+				const uint32_t validBits = 36;
+				const uint64_t mask = (1ull << validBits) - 1;
+				const std::vector<uint64_t> ticks = { 0, 1, 19200000, mask, mask + 5, 0x123456789abcdefull, ~0ull };
+				auto source = device->newBuffer(ticks.size() * sizeof(uint64_t), Indium::ResourceOptions::StorageModeShared);
+				std::memcpy(source->contents(), ticks.data(), source->length());
+				source->didModifyRange({ 0, source->length() });
+				auto converted = device->newBuffer(ticks.size() * sizeof(uint64_t), Indium::ResourceOptions::StorageModeShared);
+
+				auto commands = queue->commandBuffer();
+				auto blit = commands->blitCommandEncoder();
+				auto privateBlit = std::dynamic_pointer_cast<Indium::PrivateBlitCommandEncoder>(blit);
+				privateBlit->writeNanoseconds(std::dynamic_pointer_cast<Indium::PrivateBuffer>(source), 0, std::dynamic_pointer_cast<Indium::PrivateBuffer>(converted), 0, ticks.size(), period, validBits);
+				blit->endEncoding();
+				commands->commit();
+				commands->waitUntilCompleted();
+
+				auto results = static_cast<const uint64_t*>(converted->contents());
+				bool matches = true;
+				for (size_t i = 0; i < ticks.size(); ++i) {
+					const uint64_t masked = ticks[i] & mask;
+					const auto expected = static_cast<uint64_t>(static_cast<long double>(masked) * static_cast<long double>(period));
+					if (results[i] + 64 < expected || results[i] > expected + 64) {
+						std::printf("tick %llu gave %llu, expected %llu\n", (unsigned long long)ticks[i], (unsigned long long)results[i], (unsigned long long)expected);
+						matches = false;
+					}
+				}
+				report(matches, "the conversion multiplies the valid bits by the tick period");
 			}
 		}
 

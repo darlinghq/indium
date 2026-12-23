@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Lubos Dolezel
 #include <indium/counter.private.hpp>
 #include <indium/device.private.hpp>
+#include <indium/buffer.private.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <indium/blit-command-encoder.hpp>
 
@@ -8,10 +9,11 @@
 
 Indium::CounterSampleBuffer::~CounterSampleBuffer() {};
 
-Indium::PrivateCounterSampleBuffer::PrivateCounterSampleBuffer(std::shared_ptr<PrivateDevice> device, VkQueryPool pool, size_t sampleCount):
+Indium::PrivateCounterSampleBuffer::PrivateCounterSampleBuffer(std::shared_ptr<PrivateDevice> device, VkQueryPool pool, size_t sampleCount, std::shared_ptr<Buffer> ticks):
 	_device(std::move(device)),
 	_pool(pool),
-	_sampleCount(sampleCount)
+	_sampleCount(sampleCount),
+	_ticks(std::move(ticks))
 	{};
 
 Indium::PrivateCounterSampleBuffer::~PrivateCounterSampleBuffer() {
@@ -58,6 +60,17 @@ void Indium::PrivateCounterSampleBuffer::record(VkCommandBuffer commandBuffer, s
 	// a query has to be reset before it is written again, which Metal does not ask of its callers
 	DynamicVK::vkCmdResetQueryPool(commandBuffer, _pool, static_cast<uint32_t>(index), 1);
 	DynamicVK::vkCmdWriteTimestamp(commandBuffer, stage, _pool, static_cast<uint32_t>(index));
+
+	// keep a copy of the ticks for resolving into a buffer, after the earlier reads of the sample
+	auto ticks = std::dynamic_pointer_cast<PrivateBuffer>(_ticks);
+	VkMemoryBarrier barrier {};
+	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	DynamicVK::vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+	DynamicVK::vkCmdCopyQueryPoolResults(commandBuffer, _pool, static_cast<uint32_t>(index), 1, ticks->buffer(), ticks->bufferOffset() + index * sizeof(uint64_t), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+	barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+	DynamicVK::vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 };
 
 void Indium::PrivateCounterSampleBuffer::record(const std::shared_ptr<CounterSampleBuffer>& buffer, VkCommandBuffer commandBuffer, size_t index, VkPipelineStageFlagBits stage) {

@@ -8,6 +8,7 @@
 #include <indium/device.hpp>
 #include <indium/types.private.hpp>
 #include <indium/extended-range-kernel.private.hpp>
+#include <indium/timestamp-convert-kernel.private.hpp>
 #include <indium/render-pass-key.private.hpp>
 #include <indium/memory-pool.private.hpp>
 
@@ -382,6 +383,9 @@ namespace Indium {
 		/** The compute pass over the images of extended-range textures, made when first asked for. */
 		ExtendedRangeKernel& extendedRangeKernel();
 
+		/** Made on first use. */
+		TimestampConvertKernel& timestampConvertKernel();
+
 		/** What a shader sees of the stored channels of `pixelFormat` on this device. */
 		bool needsImplicitSwizzle(PixelFormat pixelFormat) const {
 			return pixelFormatNeedsImplicitSwizzle(pixelFormat) && !_nativeA8Unorm;
@@ -480,5 +484,7 @@ namespace Indium {
 		TextureUploader _textureUploader { *this };
 		std::unique_ptr<PipelineCache> _pipelineCache;
 		ShaderCapabilityFeatures _shaderCapabilityFeatures {};
+		std::once_flag _timestampConvertKernelOnce;
+		std::unique_ptr<TimestampConvertKernel> _timestampConvertKernel;
 	};
 };

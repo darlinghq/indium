@@ -859,6 +859,13 @@ void Indium::PrivateDevice::createLogicalDevice() {
 	_logicalDeviceCondition.notify_all();
 };
 
+Indium::TimestampConvertKernel& Indium::PrivateDevice::timestampConvertKernel() {
+	std::call_once(_timestampConvertKernelOnce, [this]() {
+		_timestampConvertKernel = std::make_unique<TimestampConvertKernel>(*this);
+	});
+	return *_timestampConvertKernel;
+};
+
 Indium::PrivateDevice::~PrivateDevice() {
 	if (!_logicalDeviceCreated.load(std::memory_order_acquire)) {
 		// nothing was created: render passes and memory blocks only exist once the device does
@@ -866,6 +873,7 @@ Indium::PrivateDevice::~PrivateDevice() {
 	}
 	_textureUploader.releaseAll();
 	_extendedRangeKernel.reset();
+	_timestampConvertKernel.reset();
 	// every buffer and texture holds a reference to the device, so none is left
 	_memoryPool.releaseAll(_device);
 	// saves the cache; every pipeline made with it is gone with the pipeline states, which hold the device
@@ -2162,7 +2170,11 @@ std::shared_ptr<Indium::CounterSampleBuffer> Indium::PrivateDevice::newCounterSa
 	// the samples read as zero until they are written
 	DynamicVK::vkResetQueryPool(device(), pool, 0, info.queryCount);
 
-	return std::make_shared<PrivateCounterSampleBuffer>(shared_from_this(), pool, descriptor.sampleCount);
+	auto ticks = newBuffer(descriptor.sampleCount * sizeof(uint64_t), ResourceOptions::StorageModeShared);
+	std::memset(ticks->contents(), 0, ticks->length());
+	ticks->didModifyRange({ 0, ticks->length() });
+
+	return std::make_shared<PrivateCounterSampleBuffer>(shared_from_this(), pool, descriptor.sampleCount, std::move(ticks));
 };
 
 void Indium::PrivateDevice::sampleTimestamps(uint64_t* cpuTimestamp, uint64_t* gpuTimestamp) {

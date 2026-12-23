@@ -11,6 +11,7 @@
 namespace Indium {
 	class PrivateCommandBuffer;
 	class PrivateDevice;
+	class PrivateBuffer;
 
 	class PrivateBlitCommandEncoder: public BlitCommandEncoder {
 	private:
@@ -37,6 +38,13 @@ namespace Indium {
 		virtual void synchronize(const std::shared_ptr<Buffer>& buffer) override;
 		virtual void synchronize(const std::shared_ptr<Texture>& texture) override;
 		virtual void sampleCounters(const std::shared_ptr<CounterSampleBuffer>& sampleBuffer, size_t sampleIndex, bool barrier) override;
+		virtual void resolveCounters(const std::shared_ptr<CounterSampleBuffer>& sampleBuffer, Range<size_t> range, const std::shared_ptr<Buffer>& destination, size_t destinationOffset) override;
+
+		/**
+		 * Writes `count` timestamps of `source` from byte `sourceOffset` to `destination` at `destinationOffset`,
+		 * as nanoseconds: the low `validBits` bits of each, times `period`.
+		 */
+		void writeNanoseconds(const std::shared_ptr<PrivateBuffer>& source, size_t sourceOffset, const std::shared_ptr<PrivateBuffer>& destination, size_t destinationOffset, size_t count, double period, uint32_t validBits);
 
 		virtual void updateFence(const std::shared_ptr<Fence>& fence) override;
 		virtual void waitForFence(const std::shared_ptr<Fence>& fence) override;
