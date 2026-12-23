@@ -46,6 +46,8 @@ namespace Iridium {
 			size_t _positionOutputIndex = SIZE_MAX;
 			size_t _vertexIDInputIndex = SIZE_MAX;
 			std::vector<SPIRV::ResultID> _outputValueIDs;
+			// for each output, the type its value is converted to before it is stored, or ResultIDInvalid to store it as is
+			std::vector<SPIRV::ResultID> _outputStoreTypes;
 			std::vector<SPIRV::ResultID> _parameterIDs;
 
 		public:
