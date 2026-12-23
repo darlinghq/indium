@@ -163,6 +163,9 @@ add_test(NAME point-coord
 add_iridium_check(indium-test-float-min-max3 float-min-max3/float-min-max3.cpp)
 add_test(NAME float-min-max3
 	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/float-min-max3/check.sh" $<TARGET_FILE:indium-test-float-min-max3> "${CMAKE_CURRENT_BINARY_DIR}/float-min-max3-out")
+add_iridium_check(indium-test-fused-multiply-add fused-multiply-add/fused-multiply-add.cpp)
+add_test(NAME fused-multiply-add
+	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/fused-multiply-add/check.sh" $<TARGET_FILE:indium-test-fused-multiply-add> "${CMAKE_CURRENT_BINARY_DIR}/fused-multiply-add-out")
 add_iridium_check(indium-test-vector-types vector-layout/vector-types.cpp)
 add_test(NAME vector-types COMMAND indium-test-vector-types)
 # built so a Type constructor change cannot silently break it; its spirv-val step is manual
