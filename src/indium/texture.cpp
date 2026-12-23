@@ -659,8 +659,14 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		canBeLinear = false;
 	}
 
-	info.tiling = !exportPeerImage && (descriptor.allowGPUOptimizedContents || !canBeLinear) ?
-		VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR;
+	// A texture with an image of its own is optimally tiled whatever allowGPUOptimizedContents says. The CPU never
+	// reaches its memory: replaceRegion, getBytes and the copies of IOSurface-backed textures are transfer commands
+	// through a temporary buffer, so the layout of the image cannot be observed and the hint has nothing to choose.
+	// A linear image would only restrict it: drivers support fewer formats and usages with linear tiling, it cannot
+	// be read as an input attachment, and the NVIDIA driver faults the GPU channel at a draw into a linear color
+	// attachment beside a second color attachment. Only an image whose memory another party lays out (the rows of
+	// a buffer, an exported or imported DMA-BUF) is linear.
+	info.tiling = exportPeerImage ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
 
 	// A shadow texture is an optimal image of its own that is copied to and from the buffer around the encoders
 	// that use it (see BufferBacking); only a texture that shares the buffer's memory is a linear image.
@@ -1097,14 +1103,13 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		_hazardRange = HazardRange::memory(_memory, 0, reqs.size);
 	} else {
 		auto cacheMode = static_cast<CPUCacheMode>(static_cast<size_t>(_descriptor.resourceOptions) & 0xf);
-		size_t targetIndex = _device->findMemoryType(reqs.memoryTypeBits, _storageMode, cacheMode);
-
 		// The memory of an optimally tiled image is never mapped: replaceRegion and getBytes go through a
-		// temporary buffer. Some drivers (NVIDIA) allow host-visible memory for linear images only, so a
-		// shared or managed image falls back to device-local memory instead of failing.
-		if (targetIndex == SIZE_MAX && info.tiling == VK_IMAGE_TILING_OPTIMAL && _storageMode != StorageMode::Private) {
-			targetIndex = _device->findMemoryType(reqs.memoryTypeBits, StorageMode::Private, cacheMode);
-		}
+		// temporary buffer. So it is placed like private storage, in device-local memory, whatever the storage
+		// mode: host-visible memory would only put the image in system memory the GPU reads over the bus, or in
+		// the small host-visible window of a discrete GPU's memory. (Some drivers, NVIDIA among them, allow
+		// host-visible memory for linear images only.)
+		size_t targetIndex = _device->findMemoryType(reqs.memoryTypeBits,
+			info.tiling == VK_IMAGE_TILING_OPTIMAL ? StorageMode::Private : _storageMode, cacheMode);
 
 		if (targetIndex == SIZE_MAX) {
 			throw std::runtime_error("No suitable memory region found for image with requested storage mode");
