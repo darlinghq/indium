@@ -134,11 +134,40 @@ Indium::PrivateHeap::PrivateHeap(std::shared_ptr<PrivateDevice> device, const He
 
 	// buffers need the device address flag, so the memory is allocated as buffer memory
 	_allocation = _device->memoryPool().allocateDedicated(_device->device(), _memoryTypeIndex, _size, MemoryPool::Kind::Buffer);
+	// The heap's memory starts out zeroed, so a resource placed in it for the first time reads zeroes. It is
+	// not cleared again for later resources: those that alias each other share their contents.
+	try {
+		clearHeapMemory();
+	} catch (...) {
+		_device->memoryPool().free(_device->device(), _allocation);
+		throw;
+	}
 	_device->noteHeapCreated(_size);
 
 	if (_type == HeapType::Automatic) {
 		_ranges = RangeAllocator(_size);
 	}
+};
+
+void Indium::PrivateHeap::clearHeapMemory() {
+	// a buffer over the whole heap, for the GPU to fill if the memory cannot be mapped
+	auto info = bufferCreateInfo(_size);
+	VkBuffer buffer = VK_NULL_HANDLE;
+	if (DynamicVK::vkCreateBuffer(_device->device(), &info, nullptr, &buffer) != VK_SUCCESS) {
+		throw std::runtime_error("Failed to clear a heap");
+	}
+	VkMemoryRequirements requirements {};
+	DynamicVK::vkGetBufferMemoryRequirements(_device->device(), buffer, &requirements);
+	try {
+		if (requirements.size > _size || DynamicVK::vkBindBufferMemory(_device->device(), buffer, _allocation.memory, 0) != VK_SUCCESS) {
+			throw std::runtime_error("Failed to clear a heap");
+		}
+		_device->clearMemory(_allocation, _memoryTypeIndex, buffer);
+	} catch (...) {
+		DynamicVK::vkDestroyBuffer(_device->device(), buffer, nullptr);
+		throw;
+	}
+	DynamicVK::vkDestroyBuffer(_device->device(), buffer, nullptr);
 };
 
 Indium::PrivateHeap::~PrivateHeap() {

@@ -93,6 +93,8 @@ namespace Indium {
 		void give(uint64_t offset, uint64_t size);
 
 	private:
+		void clearHeapMemory();
+
 		std::shared_ptr<PrivateDevice> _device;
 		HeapType _type;
 		StorageMode _storageMode;
