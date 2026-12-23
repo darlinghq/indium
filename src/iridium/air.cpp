@@ -98,6 +98,119 @@ struct CallGraphWalk {
 	}
 };
 
+// Whether a type is or contains a pointer. Outside device and constant memory a pointer names a texture, a sampler or
+// a buffer argument, none of which has a SPIR-V composite form.
+static bool typeHoldsPointer(LLVMTypeRef type) {
+	switch (Iridium::DynamicLLVM::LLVMGetTypeKind(type)) {
+		case LLVMPointerTypeKind:
+			return true;
+		case LLVMStructTypeKind: {
+			auto count = Iridium::DynamicLLVM::LLVMCountStructElementTypes(type);
+			for (unsigned i = 0; i < count; ++i) {
+				if (typeHoldsPointer(Iridium::DynamicLLVM::LLVMStructGetTypeAtIndex(type, i))) {
+					return true;
+				}
+			}
+			return false;
+		}
+		case LLVMArrayTypeKind:
+			return typeHoldsPointer(Iridium::DynamicLLVM::LLVMGetElementType(type));
+		default:
+			return false;
+	}
+}
+
+static std::vector<uint32_t> aggregateIndices(LLVMValueRef inst) {
+	auto indices = Iridium::DynamicLLVM::LLVMGetIndices(inst);
+	return std::vector<uint32_t>(indices, indices + Iridium::DynamicLLVM::LLVMGetNumIndices(inst));
+}
+
+// The value an extractvalue at `path` of `aggregate` reads, following the insertvalue and extractvalue instructions
+// the aggregate was put together with, down to a constant or undefined aggregate. nullptr when it can't be followed to one value (the aggregate is loaded,
+// merged in a phi, or only part of the member was inserted).
+static LLVMValueRef aggregateMember(LLVMValueRef aggregate, std::vector<uint32_t> path, LLVMTypeRef memberType) {
+	using namespace Iridium;
+	for (;;) {
+		auto kind = DynamicLLVM::LLVMGetValueKind(aggregate);
+		if (kind == LLVMUndefValueValueKind || kind == LLVMPoisonValueValueKind) {
+			return DynamicLLVM::LLVMGetUndef(memberType);
+		}
+		if (kind == LLVMConstantAggregateZeroValueKind) {
+			return DynamicLLVM::LLVMConstNull(memberType);
+		}
+		// what the inserts started from, when a constant value was inserted first (insertvalue of constants is folded)
+		if (kind == LLVMConstantStructValueKind || kind == LLVMConstantArrayValueKind) {
+			aggregate = DynamicLLVM::LLVMGetOperand(aggregate, path.front());
+			path.erase(path.begin());
+			if (path.empty()) {
+				return aggregate;
+			}
+			continue;
+		}
+		if (kind != LLVMInstructionValueKind) {
+			return nullptr;
+		}
+		auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(aggregate);
+		if (opcode == LLVMExtractValue) {
+			auto indices = aggregateIndices(aggregate);
+			indices.insert(indices.end(), path.begin(), path.end());
+			path = std::move(indices);
+			aggregate = DynamicLLVM::LLVMGetOperand(aggregate, 0);
+		} else if (opcode == LLVMInsertValue) {
+			auto indices = aggregateIndices(aggregate);
+			auto common = std::min(indices.size(), path.size());
+			if (!std::equal(indices.begin(), indices.begin() + common, path.begin())) {
+				// another member
+				aggregate = DynamicLLVM::LLVMGetOperand(aggregate, 0);
+			} else if (indices.size() <= path.size()) {
+				// the inserted value or a member of it
+				path.erase(path.begin(), path.begin() + indices.size());
+				aggregate = DynamicLLVM::LLVMGetOperand(aggregate, 1);
+				if (path.empty()) {
+					return aggregate;
+				}
+			} else {
+				return nullptr;
+			}
+		} else {
+			return nullptr;
+		}
+	}
+}
+
+// Aggregates that hold a texture, sampler or buffer pointer, such as a structure pairing a texture with its sampler that
+// a helper builds and the caller takes apart, can't be translated as values. Where each member that is read can be
+// traced to the value inserted there, the read is replaced by that value, and instructions left without users are
+// removed.
+static void forwardAggregateMembers(LLVMValueRef function) {
+	using namespace Iridium;
+	std::vector<LLVMValueRef> aggregateInstructions;
+	for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+		for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+			auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(inst);
+			if (opcode != LLVMExtractValue && opcode != LLVMInsertValue) {
+				continue;
+			}
+			if (!typeHoldsPointer(DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(inst, 0)))) {
+				continue;
+			}
+			aggregateInstructions.push_back(inst);
+			if (opcode == LLVMExtractValue) {
+				auto member = aggregateMember(DynamicLLVM::LLVMGetOperand(inst, 0), aggregateIndices(inst), DynamicLLVM::LLVMTypeOf(inst));
+				if (member && member != inst) {
+					DynamicLLVM::LLVMReplaceAllUsesWith(inst, member);
+				}
+			}
+		}
+	}
+	// users come after their operands, so removing in reverse order frees each chain in one pass
+	for (auto it = aggregateInstructions.rbegin(); it != aggregateInstructions.rend(); ++it) {
+		if (!DynamicLLVM::LLVMGetFirstUse(*it)) {
+			DynamicLLVM::LLVMInstructionEraseFromParent(*it);
+		}
+	}
+}
+
 // Checks the calls reachable from the kernel and marks the called functions so that the always-inline pass
 // expands them (including the ones the compiler marked noinline).
 void prepareCallsForInlining(LLVMModuleRef module, LLVMValueRef kernel) {
@@ -180,6 +293,8 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 	if (!_function) {
 		throw std::runtime_error("Function not found in LLVM module: " + _name);
 	}
+
+	forwardAggregateMembers(_function);
 };
 
 // TEST
