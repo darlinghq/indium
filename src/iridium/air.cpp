@@ -17,6 +17,164 @@
 
 namespace DynamicLLVM = Iridium::DynamicLLVM;
 
+// Whether `function` is a function the module declares as an undefined weak symbol (extern_weak), such as one that AIR
+// places in its air.externally_defined section for a runtime to provide.
+static bool isUndefinedWeakFunction(LLVMValueRef function) {
+	using namespace Iridium;
+	return function && DynamicLLVM::LLVMGetValueKind(function) == LLVMFunctionValueKind && DynamicLLVM::LLVMIsDeclaration(function)
+		&& DynamicLLVM::LLVMGetLinkage(function) == LLVMExternalWeakLinkage;
+}
+
+// The name AIR gives a type in an intrinsic's name: i32, f16, v4f32 and so on. Empty for a type it has no such name for.
+static std::string airTypeToken(LLVMTypeRef type) {
+	using namespace Iridium;
+	switch (DynamicLLVM::LLVMGetTypeKind(type)) {
+		case LLVMIntegerTypeKind:
+			return "i" + std::to_string(DynamicLLVM::LLVMGetIntTypeWidth(type));
+		case LLVMHalfTypeKind:
+			return "f16";
+		case LLVMFloatTypeKind:
+			return "f32";
+		case LLVMDoubleTypeKind:
+			return "f64";
+		case LLVMVectorTypeKind: {
+			auto element = airTypeToken(DynamicLLVM::LLVMGetElementType(type));
+			return element.empty() || element[0] == 'v' ? std::string() : "v" + std::to_string(DynamicLLVM::LLVMGetVectorSize(type)) + element;
+		}
+		default:
+			return {};
+	}
+}
+
+// QUIRK: a module may call `mtl.force_not_checked.load.<type>.p<N>`, declared extern_weak in its
+// air.externally_defined section, without testing that it is defined (the iOS Simulator runtime's own Metal
+// libraries do). No library defines it, and its meaning is not documented. Each call is translated as a plain load
+// of <type> (the function's return type) from its one argument, a pointer in address space N: the behaviour the
+// name says ("load", "not checked"). Evidence: inference from the symbol name only (tier 5), approved by the
+// maintainer on 2026-12-24; no OS version is known. Only a declaration whose name, return type and parameter all
+// agree is treated so; any other undefined function stays refused. Its tests against null become "defined".
+// Test: test/force-not-checked-load (force-not-checked-load and force-not-checked-load-refused).
+static void lowerForceNotCheckedLoads(LLVMModuleRef module) {
+	using namespace Iridium;
+	static const std::string prefix = "mtl.force_not_checked.load.";
+	auto context = DynamicLLVM::LLVMGetModuleContext(module);
+	std::vector<LLVMValueRef> functions;
+	for (auto function = DynamicLLVM::LLVMGetFirstFunction(module); function; function = DynamicLLVM::LLVMGetNextFunction(function)) {
+		size_t length = 0;
+		const char* name = DynamicLLVM::LLVMGetValueName2(function, &length);
+		if (DynamicLLVM::LLVMIsDeclaration(function) && std::string(name, length).compare(0, prefix.size(), prefix) == 0) {
+			functions.push_back(function);
+		}
+	}
+	for (auto function: functions) {
+		size_t length = 0;
+		const char* rawName = DynamicLLVM::LLVMGetValueName2(function, &length);
+		const std::string rest = std::string(rawName, length).substr(prefix.size());
+		auto type = DynamicLLVM::LLVMGlobalGetValueType(function);
+		if (DynamicLLVM::LLVMIsFunctionVarArg(type) || DynamicLLVM::LLVMCountParamTypes(type) != 1) {
+			continue;
+		}
+		LLVMTypeRef parameter;
+		DynamicLLVM::LLVMGetParamTypes(type, &parameter);
+		auto result = DynamicLLVM::LLVMGetReturnType(type);
+		if (DynamicLLVM::LLVMGetTypeKind(parameter) != LLVMPointerTypeKind) {
+			continue;
+		}
+		auto token = airTypeToken(result);
+		if (token.empty() || rest != token + ".p" + std::to_string(DynamicLLVM::LLVMGetPointerAddressSpace(parameter))) {
+			continue;
+		}
+
+		std::vector<LLVMValueRef> calls;
+		std::vector<LLVMValueRef> comparisons;
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(function); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			if (DynamicLLVM::LLVMGetValueKind(user) != LLVMInstructionValueKind) {
+				continue;
+			}
+			auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(user);
+			if (opcode == LLVMCall && DynamicLLVM::LLVMGetCalledValue(user) == function && DynamicLLVM::LLVMGetCalledFunctionType(user) == type) {
+				if (std::find(calls.begin(), calls.end(), user) == calls.end()) {
+					calls.push_back(user);
+				}
+			} else if (opcode == LLVMICmp) {
+				auto other = DynamicLLVM::LLVMGetOperand(user, DynamicLLVM::LLVMGetOperand(user, 0) == function ? 1 : 0);
+				auto predicate = DynamicLLVM::LLVMGetICmpPredicate(user);
+				if (DynamicLLVM::LLVMIsConstant(other) && DynamicLLVM::LLVMIsNull(other) && (predicate == LLVMIntEQ || predicate == LLVMIntNE)
+					&& DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(user)) == LLVMIntegerTypeKind
+					&& std::find(comparisons.begin(), comparisons.end(), user) == comparisons.end()) {
+					comparisons.push_back(user);
+				}
+			}
+		}
+		// the natural alignment of the type, as MSL lays it out (a 3-component vector as a 4-component one)
+		auto scalarType = DynamicLLVM::LLVMGetTypeKind(result) == LLVMVectorTypeKind ? DynamicLLVM::LLVMGetElementType(result) : result;
+		unsigned scalarBytes = DynamicLLVM::LLVMGetTypeKind(scalarType) == LLVMIntegerTypeKind ? (DynamicLLVM::LLVMGetIntTypeWidth(scalarType) + 7) / 8
+			: DynamicLLVM::LLVMGetTypeKind(scalarType) == LLVMHalfTypeKind ? 2 : DynamicLLVM::LLVMGetTypeKind(scalarType) == LLVMFloatTypeKind ? 4 : 8;
+		unsigned components = DynamicLLVM::LLVMGetTypeKind(result) == LLVMVectorTypeKind ? DynamicLLVM::LLVMGetVectorSize(result) : 1;
+		unsigned alignment = scalarBytes * (components == 3 ? 4 : components);
+		if (alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > 16) {
+			continue;
+		}
+
+		auto builder = DynamicLLVM::LLVMCreateBuilderInContext(context);
+		for (auto call: calls) {
+			DynamicLLVM::LLVMPositionBuilderBefore(builder, call);
+			auto load = DynamicLLVM::LLVMBuildLoad2(builder, result, DynamicLLVM::LLVMGetOperand(call, 0), "");
+			DynamicLLVM::LLVMSetAlignment(load, alignment);
+			DynamicLLVM::LLVMReplaceAllUsesWith(call, load);
+			DynamicLLVM::LLVMInstructionEraseFromParent(call);
+		}
+		DynamicLLVM::LLVMDisposeBuilder(builder);
+		// the function is there: its address is not null
+		for (auto comparison: comparisons) {
+			bool equal = DynamicLLVM::LLVMGetICmpPredicate(comparison) == LLVMIntEQ;
+			DynamicLLVM::LLVMReplaceAllUsesWith(comparison, DynamicLLVM::LLVMConstInt(DynamicLLVM::LLVMTypeOf(comparison), equal ? 0 : 1, false));
+			DynamicLLVM::LLVMInstructionEraseFromParent(comparison);
+		}
+		if (!DynamicLLVM::LLVMGetFirstUse(function)) {
+			DynamicLLVM::LLVMDeleteFunction(function);
+		}
+	}
+}
+
+// No library defines the module's undefined weak functions, so their addresses are null, as an undefined weak symbol's
+// is. Code that calls such a function tests its address first: each comparison of the address with null is replaced
+// with its result here, so that the passes that simplify the control flow drop the calls it guards. A call that is not
+// guarded stays, and is refused when it is translated.
+static void resolveUndefinedWeakFunctions(LLVMModuleRef module) {
+	using namespace Iridium;
+	for (auto function = DynamicLLVM::LLVMGetFirstFunction(module); function; function = DynamicLLVM::LLVMGetNextFunction(function)) {
+		if (!isUndefinedWeakFunction(function)) {
+			continue;
+		}
+		std::vector<LLVMValueRef> comparisons;
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(function); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			if (DynamicLLVM::LLVMGetValueKind(user) != LLVMInstructionValueKind || DynamicLLVM::LLVMGetInstructionOpcode(user) != LLVMICmp) {
+				continue;
+			}
+			auto other = DynamicLLVM::LLVMGetOperand(user, DynamicLLVM::LLVMGetOperand(user, 0) == function ? 1 : 0);
+			auto predicate = DynamicLLVM::LLVMGetICmpPredicate(user);
+			if (DynamicLLVM::LLVMIsConstant(other) && DynamicLLVM::LLVMIsNull(other) && (predicate == LLVMIntEQ || predicate == LLVMIntNE)
+				&& std::find(comparisons.begin(), comparisons.end(), user) == comparisons.end()) {
+				comparisons.push_back(user);
+			}
+		}
+		for (auto comparison: comparisons) {
+			bool equal = DynamicLLVM::LLVMGetICmpPredicate(comparison) == LLVMIntEQ;
+			auto boolType = DynamicLLVM::LLVMTypeOf(comparison);
+			if (DynamicLLVM::LLVMGetTypeKind(boolType) != LLVMIntegerTypeKind) {
+				// a comparison of vectors of addresses
+				continue;
+			}
+			DynamicLLVM::LLVMReplaceAllUsesWith(comparison, DynamicLLVM::LLVMConstInt(boolType, equal ? 1 : 0, false));
+			DynamicLLVM::LLVMInstructionEraseFromParent(comparison);
+		}
+	}
+}
+
+
 // special thanks to https://github.com/YuAo/MetalLibraryArchive for information on the library format
 
 // we use LLVM's C API because it's much more stable than the C++ API and it's good enough for our needs
@@ -89,8 +247,9 @@ struct CallGraphWalk {
 				}
 				auto calleeName = nameOf(callee);
 				if (DynamicLLVM::LLVMIsDeclaration(callee)) {
-					// intrinsics are translated one by one later; anything else has nothing to inline
-					if (calleeName.compare(0, 4, "air.") != 0 && calleeName.compare(0, 5, "llvm.") != 0) {
+					// intrinsics are translated one by one later, and an undefined weak function is null (see
+					// resolveUndefinedWeakFunctions); anything else has nothing to inline
+					if (calleeName.compare(0, 4, "air.") != 0 && calleeName.compare(0, 5, "llvm.") != 0 && !isUndefinedWeakFunction(callee)) {
 						throw std::runtime_error("Call to function " + calleeName + ", which has no body");
 					}
 					continue;
@@ -1614,6 +1773,8 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 		_externalFunctions.assign(resolver.missing.begin(), resolver.missing.end());
 		_callsThroughAddresses = resolver.throughAddresses;
 	}
+	lowerForceNotCheckedLoads(moduleRef);
+	resolveUndefinedWeakFunctions(moduleRef);
 	{
 		auto kernel = DynamicLLVM::LLVMGetNamedFunction(moduleRef, _name.c_str());
 		if (kernel) {
@@ -5771,6 +5932,12 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	bool readsWithSampler = read && argumentCount > 1 && isReadSampler(DynamicLLVM::LLVMGetOperand(inst, 1));
 	// (a gather of a depth texture has a constant before the coordinates, as the comparing sample does)
 	unsigned coordinatesIndex = (compare || gatherDepth || gatherCompare || readDepthMultisample) ? 3 : ((sample || gather || readsWithSampler) ? 2 : 1);
+	// so does a sample of a depth texture that the compiler emits; a hand-written one may go without it
+	bool depthSampleConstant = sampleDepth && !compare && argumentCount > 3
+		&& DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(argument(2))) == LLVMIntegerTypeKind && !isLLVMBoolean(DynamicLLVM::LLVMTypeOf(argument(2)));
+	if (depthSampleConstant) {
+		coordinatesIndex = 3;
+	}
 
 	// an array texture (and a cube read/write) takes the layer/face as another coordinate (a float one when sampling)
 	auto coordinates = operand(coordinatesIndex);
@@ -5911,13 +6078,32 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		// (not for cube textures), a flag that selects an explicit LOD, and that LOD.
 		bool cube = imageType.imageDimensionality == Dim::eCube;
 		unsigned lodFlagIndex = compare ? (cube ? 5 : 7) : (cube ? 3 : 5) + layerOperands;
-		if (sampleDepth && lodFlagIndex > 3 && (lodFlagIndex >= argumentCount || !DynamicLLVM::LLVMIsAConstantInt(argument(lodFlagIndex)))) {
+		if (depthSampleConstant) {
+			++lodFlagIndex;
+		} else if (sampleDepth && lodFlagIndex > 3 && (lodFlagIndex >= argumentCount || !DynamicLLVM::LLVMIsAConstantInt(argument(lodFlagIndex)))) {
 			--lodFlagIndex;
 		}
-		auto offset = cube ? nullptr : argument(lodFlagIndex - 1);
-		auto lodFlag = lodFlagIndex < argumentCount ? argument(lodFlagIndex) : nullptr;
+		// The calls end with the flag, the LOD, the minimum LOD and an integer, whatever operands come before them (a
+		// depth texture's take one more before the coordinates); where they do, that places the flag.
+		if (argumentCount >= 4) {
+			auto isKind = [&](unsigned index, LLVMTypeKind kind) { return DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(argument(index))) == kind; };
+			unsigned flag = argumentCount - 4;
+			if (isLLVMBoolean(DynamicLLVM::LLVMTypeOf(argument(flag))) && isKind(flag + 1, LLVMFloatTypeKind) && isKind(flag + 2, LLVMFloatTypeKind)
+				&& isKind(flag + 3, LLVMIntegerTypeKind) && !isLLVMBoolean(DynamicLLVM::LLVMTypeOf(argument(flag + 3)))) {
+				lodFlagIndex = flag;
+			}
+		}
+		// A sample with gradients (air.sample_*_grad) has the two gradients after the coordinates (and the layer, and
+		// the reference value), then the minimum LOD, and (not for cube textures) a flag and the offset.
+		bool gradientSample = name.find("_grad.") != name.npos;
+		unsigned gradientIndex = coordinatesIndex + 1 + layerOperands + (compare ? 1 : 0);
+		if (gradientSample && gradientIndex + (cube ? 3 : 5) > argumentCount) {
+			throw ImpossibleResultID("a sample with gradients has too few operands");
+		}
+		auto offset = cube ? nullptr : argument(gradientSample ? gradientIndex + 4 : lodFlagIndex - 1);
+		auto lodFlag = !gradientSample && lodFlagIndex < argumentCount ? argument(lodFlagIndex) : nullptr;
 		bool givenLod = (lodFlag && DynamicLLVM::LLVMIsAConstantInt(lodFlag)) ? (DynamicLLVM::LLVMConstIntGetZExtValue(lodFlag) != 0) : false;
-		bool explicitLod = givenLod || stage != Iridium::FunctionType::Fragment;
+		bool explicitLod = !gradientSample && (givenLod || stage != Iridium::FunctionType::Fragment);
 		bool hasOffset = offset && !DynamicLLVM::LLVMIsNull(offset);
 		bool constantOffset = true;
 		auto offsetID = hasOffset ? airTexelOffset(builder, offset, constantOffset) : ResultIDInvalid;
@@ -5926,9 +6112,12 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 
 		// Vulkan has no sampling with an offset that is only known at run time, so such an offset moves the coordinates
 		// instead (see offsetSampleCoordinates), by the size of the level the LOD selects.
-		bool gradients = false;
-		ResultID gradientX = ResultIDInvalid;
-		ResultID gradientY = ResultIDInvalid;
+		bool gradients = gradientSample;
+		ResultID gradientX = gradientSample ? operand(gradientIndex) : ResultIDInvalid;
+		ResultID gradientY = gradientSample ? operand(gradientIndex + 1) : ResultIDInvalid;
+		if (gradientSample && hasOffset && !constantOffset) {
+			throw ImpossibleResultID("a sample with gradients and an offset only known at run time is unsupported");
+		}
 		if (hasOffset && !constantOffset) {
 			ResultID level;
 			if (explicitLod) {
@@ -5950,7 +6139,8 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 
 		std::vector<uint32_t> arguments { sampled, coordinates };
 		if (compare) {
-			arguments.push_back(operand(3 + layerOperands));
+			// the reference value follows the coordinates and the layer
+			arguments.push_back(operand(coordinatesIndex + 1 + layerOperands));
 		}
 		// image operands: Lod = 0x2, Grad = 0x4, ConstOffset = 0x8
 		uint32_t imageOperands = (gradients ? 0x4 : (explicitLod ? 0x2 : 0)) | (constOffsetOperand ? 0x8 : 0);
@@ -8681,6 +8871,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						// handled
 					} else if (translateOverflowIntrinsic(builder, inst, name, type, resID)) {
 						// handled
+					} else if (isUndefinedWeakFunction(DynamicLLVM::LLVMGetCalledValue(inst))) {
+						throw ImpossibleResultID("calls the externally defined function " + std::string(name) + ", which no library defines, without testing that it is defined");
 					} else {
 						 throw std::runtime_error(std::string("Unsupported function call (name = ") + std::string(name) + ")");
 					}
