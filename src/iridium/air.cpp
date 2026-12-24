@@ -416,15 +416,16 @@ struct MemcpyLeaf {
 	size_t byteOffset;
 };
 
-// Whether a leaf can be loaded and stored on its own. Device (physical) memory takes 32 and 64-bit leaves only, since
-// narrower ones would need the 8 and 16-bit storage features; a function's own memory takes any width.
-static bool isSupportedMemcpyLeafType(Iridium::SPIRV::Builder& builder, const Iridium::SPIRV::Type& info, bool allowNarrow) {
+// Whether a leaf can be loaded and stored on its own: 8, 16, 32 and 64-bit integers and floats, alone or in vectors.
+// A narrow leaf in device memory is accessed like any narrow load or store through a device pointer is translated:
+// as itself, which the device's 8 and 16-bit storage features (all of a device's features are enabled) allow.
+static bool isSupportedMemcpyLeafType(Iridium::SPIRV::Builder& builder, const Iridium::SPIRV::Type& info) {
 	using Iridium::SPIRV::Type;
 	auto scalarOk = [&](const Iridium::SPIRV::Type& scalar) {
 		if (scalar.backingType != Type::BackingType::Integer && scalar.backingType != Type::BackingType::FloatingPoint) {
 			return false;
 		}
-		return scalar.scalarWidth == 32 || scalar.scalarWidth == 64 || (allowNarrow && (scalar.scalarWidth == 8 || scalar.scalarWidth == 16));
+		return scalar.scalarWidth == 8 || scalar.scalarWidth == 16 || scalar.scalarWidth == 32 || scalar.scalarWidth == 64;
 	};
 	if (info.backingType == Type::BackingType::Vector) {
 		auto elem = builder.reverseLookupType(info.targetType);
@@ -440,8 +441,7 @@ static void collectMemcpyLeaves(
 	uint64_t bytes,
 	std::vector<uint32_t>& path,
 	std::vector<MemcpyLeaf>& leaves,
-	bool& boundaryMatch,
-	bool allowNarrow
+	bool& boundaryMatch
 ) {
 	using Iridium::SPIRV::Type;
 	auto infoOpt = builder.reverseLookupType(typeID);
@@ -462,7 +462,7 @@ static void collectMemcpyLeaves(
 				break;
 			}
 			path.push_back(i);
-			collectMemcpyLeaves(builder, info.structureMembers[i].id, memberOffset, bytes, path, leaves, boundaryMatch, allowNarrow);
+			collectMemcpyLeaves(builder, info.structureMembers[i].id, memberOffset, bytes, path, leaves, boundaryMatch);
 			path.pop_back();
 		}
 		return;
@@ -482,12 +482,12 @@ static void collectMemcpyLeaves(
 				break;
 			}
 			path.push_back(i);
-			collectMemcpyLeaves(builder, info.targetType, elemOffset, bytes, path, leaves, boundaryMatch, allowNarrow);
+			collectMemcpyLeaves(builder, info.targetType, elemOffset, bytes, path, leaves, boundaryMatch);
 			path.pop_back();
 		}
 		return;
 	}
-	if (!isSupportedMemcpyLeafType(builder, info, allowNarrow)) {
+	if (!isSupportedMemcpyLeafType(builder, info)) {
 		throw ImpossibleResultID("llvm.memcpy leaf type is unsupported in Vulkan SPIR-V");
 	}
 	if (baseOffset + info.size > bytes) {
@@ -520,8 +520,7 @@ static Iridium::SPIRV::ResultID accessLogicalLeaf(
 static std::vector<MemcpyLeaf> gatherValidatedMemcpyLeaves(
 	Iridium::SPIRV::Builder& builder,
 	Iridium::SPIRV::ResultID targetTypeID,
-	uint64_t bytes,
-	bool allowNarrow
+	uint64_t bytes
 ) {
 	auto targetInfo = builder.reverseLookupType(targetTypeID);
 	if (!targetInfo || bytes > allocationSize(*targetInfo)) {
@@ -530,7 +529,7 @@ static std::vector<MemcpyLeaf> gatherValidatedMemcpyLeaves(
 	std::vector<uint32_t> path;
 	std::vector<MemcpyLeaf> leaves;
 	bool boundaryMatch = false;
-	collectMemcpyLeaves(builder, targetTypeID, 0, bytes, path, leaves, boundaryMatch, allowNarrow);
+	collectMemcpyLeaves(builder, targetTypeID, 0, bytes, path, leaves, boundaryMatch);
 	if (leaves.empty() || !boundaryMatch) {
 		throw ImpossibleResultID("Unsupported llvm.memcpy storage class or size");
 	}
@@ -593,7 +592,7 @@ static void emitMemcpy(
 		StorageClass logSC = psbToLogical ? dstSC : srcSC;
 		ResultID logTargetTypeID = psbToLogical ? dstTypeOpt->targetType : srcTypeOpt->targetType;
 		const uint64_t psbAlignAttr = psbToLogical ? srcAlign : dstAlign;
-		auto leaves = gatherValidatedMemcpyLeaves(builder, logTargetTypeID, bytes, false);
+		auto leaves = gatherValidatedMemcpyLeaves(builder, logTargetTypeID, bytes);
 		for (const auto& leaf: leaves) {
 			size_t elemAlign = (leaf.typeInfo.backingType == Type::BackingType::Vector)
 				? builder.reverseLookupType(leaf.typeInfo.targetType)->alignment
@@ -627,8 +626,8 @@ static void emitMemcpy(
 			builder.encodeStore(dstID, val, 0);
 			return;
 		}
-		auto dstLeaves = gatherValidatedMemcpyLeaves(builder, dstTypeOpt->targetType, bytes, true);
-		auto srcLeaves = gatherValidatedMemcpyLeaves(builder, srcTypeOpt->targetType, bytes, true);
+		auto dstLeaves = gatherValidatedMemcpyLeaves(builder, dstTypeOpt->targetType, bytes);
+		auto srcLeaves = gatherValidatedMemcpyLeaves(builder, srcTypeOpt->targetType, bytes);
 		if (dstLeaves.size() != srcLeaves.size()) {
 			throw ImpossibleResultID("Unsupported llvm.memcpy storage class or size");
 		}
