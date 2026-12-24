@@ -179,6 +179,7 @@ namespace {
 
 			functionInfo.externalFunctions = info.externalFunctions;
 			functionInfo.callsThroughAddresses = info.callsThroughAddresses;
+			functionInfo.usesResourceHeap = info.usesResourceHeap;
 
 			for (const auto& binding: info.bindings) {
 				static_assert(static_cast<uint8_t>(Iridium::TextureAccessType::Sample) == static_cast<uint8_t>(Indium::TextureAccessType::Sample));
@@ -883,6 +884,7 @@ Indium::PrivateDevice::~PrivateDevice() {
 		return;
 	}
 	_textureUploader.releaseAll();
+	_resourceHeap.reset();
 	_extendedRangeKernel.reset();
 	_timestampConvertKernel.reset();
 	// every buffer and texture holds a reference to the device, so none is left
@@ -897,6 +899,13 @@ Indium::PrivateDevice::~PrivateDevice() {
 	}
 	DynamicVK::vkDestroySemaphore(_device, _eventLoopSemaphores[0], nullptr);
 	DynamicVK::vkDestroyDevice(_device, nullptr);
+};
+
+Indium::ResourceHeap& Indium::PrivateDevice::resourceHeap() {
+	std::call_once(_resourceHeapOnce, [&]() {
+		_resourceHeap = std::make_unique<ResourceHeap>(*this);
+	});
+	return *_resourceHeap;
 };
 
 std::string Indium::PrivateDevice::name() const {
