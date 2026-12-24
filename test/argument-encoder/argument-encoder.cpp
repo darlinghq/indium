@@ -211,6 +211,20 @@ int main() {
 				}
 			}
 
+			// an argument buffer whose memory the function reads shares its index with the buffer that is that memory
+			{
+				auto withMemory = reflection;
+				auto& function = withMemory.functions.at("sampleThrough");
+				function.argumentBuffers[0].index = 1;
+				function.argumentBuffers[0].readsMemory = true;
+				std::string message;
+				auto withMemoryLibrary = device->newLibrary(args_spv, args_spv_len, withMemory, &message);
+				report(withMemoryLibrary != nullptr, "an argument buffer that reads its memory is accepted at the index of its buffer");
+				if (!withMemoryLibrary) {
+					std::printf("  message: '%s'\n", message.c_str());
+				}
+			}
+
 			// reflections that cannot describe the function are refused, each with a reason that names the problem
 			auto refuses = [&](const char* what, const char* reason, const std::function<void(Indium::FunctionReflection&)>& change) {
 				auto broken = reflection;
@@ -224,6 +238,9 @@ int main() {
 			};
 			refuses("an argument buffer at the index of a buffer is refused", "buffer index 1", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].index = 1;
+			});
+			refuses("an argument buffer that reads its memory without a buffer at its index is refused", "reads its memory, but the function has no buffer at its index", [](Indium::FunctionReflection& function) {
+				function.argumentBuffers[0].readsMemory = true;
 			});
 			refuses("two members with the same id are refused", "ids that another member has", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].members[1].id = 0;
