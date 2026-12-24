@@ -4,6 +4,7 @@
 #include <string>
 #include <unordered_map>
 #include <memory>
+#include <set>
 #include <vector>
 
 #include <llvm-c/Core.h>
@@ -19,6 +20,24 @@ namespace Iridium {
 
 	namespace AIR {
 		class Library;
+
+		/**
+		 * A function of a library that is not an entry point (a [[visible]] function, among others): its bitcode,
+		 * which is linked into the module of an entry function that calls it, directly or through a function table.
+		 */
+		struct LinkableFunction {
+			uint8_t type = 0;
+			const void* bitcode = nullptr;
+			size_t bitcodeSize = 0;
+		};
+		using LinkableFunctions = std::unordered_map<std::string, LinkableFunction>;
+
+		/** The visible functions an entry function's calls can reach. */
+		struct LinkContext {
+			LinkableFunctions linkable;
+			// the functions a call through an address can call, or nullptr for every visible function in `linkable`
+			const std::set<std::string>* candidates = nullptr;
+		};
 
 		class Function {
 		public:
@@ -49,9 +68,21 @@ namespace Iridium {
 			// for each output, the type its value is converted to before it is stored, or ResultIDInvalid to store it as is
 			std::vector<SPIRV::ResultID> _outputStoreTypes;
 			std::vector<SPIRV::ResultID> _parameterIDs;
+			// the descriptions of the resources bound at program scope that the function uses, which became its
+			// parameters after the declared ones (see bindProgramScopeResources)
+			std::vector<LLVMValueRef> _programScopeBindings;
+			// see FunctionInfo::externalFunctions and callsThroughAddresses
+			std::vector<std::string> _externalFunctions;
+			bool _callsThroughAddresses = false;
+
+			void bindProgramScopeResources();
 
 		public:
-			Function(Type type, const std::string& name, const void* bitcode, size_t bitcodeSize);
+			/**
+			 * @param link The visible functions that calls of this function may reach. They must outlive the
+			 * constructor only.
+			 */
+			Function(Type type, const std::string& name, const void* bitcode, size_t bitcodeSize, const LinkContext* link = nullptr);
 
 			void analyze(SPIRV::Builder& builder, OutputInfo& outputInfo);
 		};
@@ -61,10 +92,18 @@ namespace Iridium {
 
 		private:
 			std::unordered_map<std::string, Function> _functions;
+			LinkContext _link;
+			std::set<std::string> _candidates;
 			OutputInfo _outputInfo;
 
 		public:
 			Library(const void* data, size_t size);
+
+			/**
+			 * The library with only its entry function `entry`, which calls the visible functions `linked` (of this
+			 * library or others): see Iridium::translateLinked.
+			 */
+			Library(const void* data, size_t size, const std::string& entry, const std::vector<LinkedFunction>& linked);
 
 			const Function* getFunction(const std::string& name) const;
 

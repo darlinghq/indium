@@ -3,6 +3,7 @@
 #include <llvm-c/BitReader.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/Error.h>
+#include <llvm-c/Linker.h>
 #include <llvm-c/Transforms/PassBuilder.h>
 
 #include <dlfcn.h>
@@ -76,6 +77,8 @@ namespace Iridium {
 			_macro(LLVMCountIncoming) \
 			_macro(LLVMCountParamTypes) \
 			_macro(LLVMCountStructElementTypes) \
+			_macro(LLVMGetStructElementTypes) \
+			_macro(LLVMStructTypeInContext) \
 			_macro(LLVMCreatePassBuilderOptions) \
 			_macro(LLVMCreateMemoryBufferWithMemoryRange) \
 			_macro(LLVMDisposeMemoryBuffer) \
@@ -83,8 +86,27 @@ namespace Iridium {
 			_macro(LLVMDisposeErrorMessage) \
 			_macro(LLVMDisposeModule) \
 			_macro(LLVMDisposePassBuilderOptions) \
+			_macro(LLVMCreateBuilderInContext) \
+			_macro(LLVMPositionBuilderBefore) \
+			_macro(LLVMBuildRet) \
+			_macro(LLVMBuildRetVoid) \
+			_macro(LLVMDisposeBuilder) \
+			_macro(LLVMInstructionClone) \
+			_macro(LLVMInsertIntoBuilder) \
+			_macro(LLVMSetOperand) \
+			_macro(LLVMBuildSelect) \
+			_macro(LLVMConstInt) \
+			_macro(LLVMBuildPhi) \
+			_macro(LLVMBuildCall2) \
+			_macro(LLVMAddIncoming) \
+			_macro(LLVMBuildGEP2) \
+			_macro(LLVMBuildICmp) \
+			_macro(LLVMInt32TypeInContext) \
+			_macro(LLVMBuildLoad2) \
+			_macro(LLVMSetAlignment) \
 			_macro(LLVMGetAlignment) \
 			_macro(LLVMGetArrayLength) \
+			_macro(LLVMArrayType) \
 			_macro(LLVMGetCalledValue) \
 			_macro(LLVMGetCondition) \
 			_macro(LLVMGetConstOpcode) \
@@ -165,7 +187,37 @@ namespace Iridium {
 			_macro(LLVMIsFunctionVarArg) \
 			_macro(LLVMRemoveCallSiteEnumAttribute) \
 			_macro(LLVMRemoveEnumAttributeAtIndex) \
-			_macro(LLVMTypeOf)
+			_macro(LLVMGetUndef) \
+			_macro(LLVMConstNull) \
+			_macro(LLVMReplaceAllUsesWith) \
+			_macro(LLVMInstructionEraseFromParent) \
+			_macro(LLVMIsALoadInst) \
+			_macro(LLVMIsAMDNode) \
+			_macro(LLVMGetInstructionParent) \
+			_macro(LLVMGetBasicBlockParent) \
+			_macro(LLVMRemoveBasicBlockFromParent) \
+			_macro(LLVMAppendExistingBasicBlock) \
+			_macro(LLVMFunctionType) \
+			_macro(LLVMAddFunction) \
+			_macro(LLVMDeleteFunction) \
+			_macro(LLVMSetValueName2) \
+			_macro(LLVMTypeOf) \
+			_macro(LLVMLinkModules2) \
+			_macro(LLVMAppendBasicBlockInContext) \
+			_macro(LLVMPositionBuilderAtEnd) \
+			_macro(LLVMBuildSwitch) \
+			_macro(LLVMAddCase) \
+			_macro(LLVMBuildPtrToInt) \
+			_macro(LLVMBuildIntToPtr) \
+			_macro(LLVMBuildAlloca) \
+			_macro(LLVMConstIntToPtr) \
+			_macro(LLVMInt64TypeInContext) \
+			_macro(LLVMSetLinkage) \
+			_macro(LLVMCountParams) \
+			_macro(LLVMGetNumArgOperands) \
+			_macro(LLVMGetFunctionCallConv) \
+			_macro(LLVMSetInstructionCallConv) \
+			_macro(LLVMGetUsedValue)
 
 		#define IRIDIUM_DYNAMICLLVM_FUNCTION_DECL(_name) \
 			extern DynamicFunction<decltype(_name)> _name;

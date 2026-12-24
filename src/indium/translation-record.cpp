@@ -26,6 +26,7 @@ bool known(Iridium::FunctionType value) {
 		case Iridium::FunctionType::Vertex:
 		case Iridium::FunctionType::Fragment:
 		case Iridium::FunctionType::Kernel:
+		case Iridium::FunctionType::Visible:
 			return true;
 	}
 	return false;
@@ -37,6 +38,7 @@ bool known(Iridium::BindingType value) {
 		case Iridium::BindingType::Texture:
 		case Iridium::BindingType::Sampler:
 		case Iridium::BindingType::VertexInput:
+		case Iridium::BindingType::InputAttachment:
 			return true;
 	}
 	return false;
@@ -62,6 +64,7 @@ bool known(Iridium::FunctionConstantInfo::Type value) {
 		case Iridium::FunctionConstantInfo::Type::Float:
 		case Iridium::FunctionConstantInfo::Type::Short:
 		case Iridium::FunctionConstantInfo::Type::UShort:
+		case Iridium::FunctionConstantInfo::Type::Half:
 			return true;
 	}
 	return false;
@@ -211,12 +214,16 @@ private:
 // structured binding must name every member), instead of leaving the field out of the record.
 
 void write(Writer& out, const Iridium::FunctionConstantInfo& value) {
-	const auto& [name, type, index, specializationID, definedSpecializationID] = value;
+	const auto& [name, type, index, specializationID, definedSpecializationID, componentSpecializationIDs] = value;
 	out.string(name);
 	out.enumerator(type);
 	out.u64(index);
 	out.u32(specializationID);
 	out.u32(definedSpecializationID);
+	out.u32(static_cast<uint32_t>(componentSpecializationIDs.size()));
+	for (auto id: componentSpecializationIDs) {
+		out.u32(id);
+	}
 }
 
 void write(Writer& out, const Iridium::BindingInfo& value) {
@@ -276,7 +283,7 @@ void write(Writer& out, const Iridium::FunctionInfo::StageInterfaceField& value)
 }
 
 void write(Writer& out, const Iridium::FunctionInfo& value) {
-	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs] = value;
+	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions, callsThroughAddresses] = value;
 	out.enumerator(type);
 	out.u32(static_cast<uint32_t>(functionConstants.size()));
 	for (const auto& item: functionConstants) {
@@ -311,6 +318,11 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 			out.u32(id);
 		}
 	}
+	out.u32(static_cast<uint32_t>(externalFunctions.size()));
+	for (const auto& name: externalFunctions) {
+		out.string(name);
+	}
+	out.boolean(callsThroughAddresses);
 }
 
 void write(Writer& out, const Iridium::OutputInfo& value) {
@@ -329,13 +341,13 @@ void write(Writer& out, const Iridium::OutputInfo& value) {
 }
 
 // The smallest a serialized element can be, for Reader::count
-constexpr size_t minFunctionConstantBytes = 4 + 1 + 8 + 4 + 4;
+constexpr size_t minFunctionConstantBytes = 4 + 1 + 8 + 4 + 4 + 4;
 constexpr size_t minBindingBytes = 1 + 8 + 8 + 1 + 8 + 1;
 constexpr size_t minEmbeddedSamplerBytes = 3 + 2 + 1 + 1 + 1 + 1 + 1 + 4 + 4;
 constexpr size_t minMemberBytes = 8 + 4 + 4;
 constexpr size_t minStageInterfaceFieldBytes = 4 + 4 + 4;
 constexpr size_t minArgumentBytes = 1 + 8 + 4 + 4 + 8 + 8 + 4;
-constexpr size_t minFunctionBytes = 1 + 5 * 4 + 8 + 1;
+constexpr size_t minFunctionBytes = 1 + 5 * 4 + 8 + 1 + 1 + 4 + 1;
 
 void read(Reader& in, Iridium::FunctionConstantInfo& value) {
 	value.name = in.string();
@@ -343,6 +355,10 @@ void read(Reader& in, Iridium::FunctionConstantInfo& value) {
 	value.index = in.size();
 	value.specializationID = in.u32();
 	value.definedSpecializationID = in.u32();
+	value.componentSpecializationIDs.resize(in.count(4));
+	for (auto& id: value.componentSpecializationIDs) {
+		id = in.u32();
+	}
 }
 
 void read(Reader& in, Iridium::BindingInfo& value) {
@@ -426,6 +442,11 @@ void read(Reader& in, Iridium::FunctionInfo& value) {
 		}
 		value.gridSizeSpecializationIDs = ids;
 	}
+	value.externalFunctions.resize(in.count(4));
+	for (auto& name: value.externalFunctions) {
+		name = in.string();
+	}
+	value.callsThroughAddresses = in.boolean();
 }
 
 void read(Reader& in, Iridium::OutputInfo& value) {

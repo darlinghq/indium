@@ -15,6 +15,7 @@
 #include <indium/device.hpp>
 #include <indium/drawable.hpp>
 #include <indium/event.hpp>
+#include <indium/function-table.hpp>
 #include <indium/heap.hpp>
 #include <indium/init.hpp>
 #include <indium/library.hpp>

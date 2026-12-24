@@ -172,7 +172,13 @@ namespace {
 				case Iridium::FunctionType::Kernel:
 					functionInfo.functionType = Indium::FunctionType::Kernel;
 					break;
+				case Iridium::FunctionType::Visible:
+					functionInfo.functionType = Indium::FunctionType::Visible;
+					break;
 			}
+
+			functionInfo.externalFunctions = info.externalFunctions;
+			functionInfo.callsThroughAddresses = info.callsThroughAddresses;
 
 			for (const auto& binding: info.bindings) {
 				static_assert(static_cast<uint8_t>(Iridium::TextureAccessType::Sample) == static_cast<uint8_t>(Indium::TextureAccessType::Sample));
@@ -237,6 +243,7 @@ namespace {
 				converted.index = constant.index;
 				converted.specializationID = constant.specializationID;
 				converted.definedSpecializationID = constant.definedSpecializationID;
+				converted.componentSpecializationIDs = constant.componentSpecializationIDs;
 				functionInfo.functionConstants.push_back(std::move(converted));
 			}
 
@@ -1520,6 +1527,10 @@ std::shared_ptr<Indium::SamplerState> Indium::PrivateDevice::fallbackSampler() {
 	return _fallbackSampler;
 };
 
+Indium::PrivateLibrary::FunctionInfoMap Indium::functionInfosFromTranslation(const Iridium::OutputInfo& outputInfo) {
+	return functionInfosFromIridium(outputInfo);
+};
+
 std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* data, size_t length) {
 	ensureLogicalDevice();
 
@@ -1532,7 +1543,24 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
 		return nullptr;
 	}
 
-	return std::make_shared<PrivateLibrary>(shared_from_this(), reinterpret_cast<const char*>(entry->spirv.data()), entry->spirv.size(), functionInfosFromIridium(entry->outputInfo));
+	auto functionInfos = functionInfosFromIridium(entry->outputInfo);
+	// a library of visible functions only has no entry point, and Vulkan has no module without one, so it comes with
+	// no module (its functions are linked into the entry functions of their library that call them)
+	bool hasEntryPoint = std::any_of(functionInfos.begin(), functionInfos.end(), [](const auto& function) {
+		return function.second.functionType != FunctionType::Visible;
+	});
+	// a pipeline may translate a function again with the functions it links, from this library's bytes
+	bool linking = std::any_of(functionInfos.begin(), functionInfos.end(), [](const auto& function) {
+		return function.second.functionType == FunctionType::Visible || function.second.callsThroughAddresses || !function.second.externalFunctions.empty();
+	});
+	auto library = hasEntryPoint
+		? std::make_shared<PrivateLibrary>(shared_from_this(), reinterpret_cast<const char*>(entry->spirv.data()), entry->spirv.size(), std::move(functionInfos))
+		: std::make_shared<PrivateLibrary>(shared_from_this(), nullptr, 0, std::move(functionInfos));
+	if (linking) {
+		auto bytes = static_cast<const uint8_t*>(data);
+		library->setAir(std::make_shared<const std::vector<uint8_t>>(bytes, bytes + length));
+	}
+	return library;
 };
 
 std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* spirv, size_t length, const LibraryReflection& reflection, std::string* errorMessage) {
@@ -1887,7 +1915,12 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				if (!indices.insert(constant.index).second || !names.insert(constant.name).second) {
 					return fail("function '" + name + "' has two function constants with index " + std::to_string(constant.index) + " or name '" + constant.name + "'");
 				}
-				for (auto id: { constant.specializationID, constant.definedSpecializationID }) {
+				if (constant.componentSpecializationIDs.size() > 3) {
+					return fail("function '" + name + "' has a function constant with more than 4 components");
+				}
+				std::vector<uint32_t> ids { constant.specializationID, constant.definedSpecializationID };
+				ids.insert(ids.end(), constant.componentSpecializationIDs.begin(), constant.componentSpecializationIDs.end());
+				for (auto id: ids) {
 					if (!specializationIDs.insert(id).second) {
 						return fail("function '" + name + "' uses specialization ID " + std::to_string(id) + " for two function constants");
 					}

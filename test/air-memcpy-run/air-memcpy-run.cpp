@@ -1,7 +1,7 @@
 // Runs kernels that call llvm.memcpy on a device and checks the values they copy. The kernels are built in memory,
 // as in test/air-memcpy, which checks the translation: here what the copy does is checked, for copies between device
-// memory and the kernel's own memory, from a pointer that is not aligned to what the copied value needs, and between
-// structures with 8 and 16-bit members.
+// memory and the kernel's own memory, from a pointer that is not aligned to what the copied value needs, and of
+// structures with 8 and 16-bit members, between the kernel's own variables and from and to device memory.
 
 #include "module-builder.hpp"
 
@@ -169,6 +169,22 @@ int main() {
 			std::vector<std::vector<uint8_t>> buffers { std::vector<uint8_t>(20, 0xee) , std::vector<uint8_t>(4, 0) };
 			bool ran = run(*device, mb.finishKernelContainer(2), buffers, "narrow members");
 			report(ran && buffers[0] == bytesOf<uint32_t>({ 0x1234, 0x5678, 0x9a, 0xbc, 0 }), "8 and 16-bit members are copied, and the ones past the length are not");
+		}
+
+		{
+			// structures with 8 and 16-bit members, from device memory into the kernel's own variable and back
+			ModuleBuilder mb;
+			auto k = mb.beginKernel(3);
+			LLVMTypeRef fields[] = { mb.i16, mb.i16, mb.i8, mb.i8, mb.i16 };
+			auto type = LLVMStructTypeInContext(mb.c, fields, 5, 0);
+			auto local = mb.dynamicSlot(LLVMArrayType(type, 2), 2);
+			mb.emitMemcpyCall(mb.declareMemcpy("llvm.memcpy.p0.p1.i64", 0, 1), local, LLVMGetParam(k, 0), 8, 2, 2);
+			mb.emitMemcpyCall(mb.declareMemcpy("llvm.memcpy.p1.p0.i64", 1, 0), LLVMGetParam(k, 1), local, 8, 2, 2);
+			std::vector<std::vector<uint8_t>> buffers {
+				bytesOf<uint16_t>({ 0x1234, 0x5678, 0xbc9a, 0xdef0 }), std::vector<uint8_t>(8, 0xee), std::vector<uint8_t>(4, 0)
+			};
+			bool ran = run(*device, mb.finishKernelContainer(3), buffers, "narrow members in device memory");
+			report(ran && buffers[1] == buffers[0], "8 and 16-bit members are copied from and to device memory");
 		}
 
 		keepPolling = false;

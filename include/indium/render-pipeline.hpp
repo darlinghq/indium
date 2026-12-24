@@ -7,6 +7,7 @@
 #include <indium/pipeline.hpp>
 #include <indium/binary-archive.hpp>
 #include <indium/linked-functions.hpp>
+#include <indium/function-table.hpp>
 
 #include <memory>
 #include <optional>
@@ -66,6 +67,15 @@ namespace Indium {
 		virtual ~RenderPipelineState() = 0;
 
 		virtual std::shared_ptr<Device> device() = 0;
+
+		/**
+		 * The handle of `function` for the stage `stage` (Vertex or Fragment), or nullptr when it is not one of that
+		 * stage's linked functions (not private ones).
+		 */
+		virtual std::shared_ptr<FunctionHandle> functionHandle(std::shared_ptr<Function> function, RenderStages stage) = 0;
+		/** A table of `descriptor.functionCount` entries that name no function yet, for the stage `stage`. */
+		virtual std::shared_ptr<VisibleFunctionTable> newVisibleFunctionTable(const VisibleFunctionTableDescriptor& descriptor, RenderStages stage) = 0;
+
 		INDIUM_PROPERTY_READONLY(size_t, m, M,axTotalThreadsPerThreadgroup);
 		INDIUM_PROPERTY_READONLY(bool, t, T,hreadgroupSizeMatchesTileSize);
 		INDIUM_PROPERTY_READONLY(size_t, i, I,mageblockSampleLength);
