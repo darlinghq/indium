@@ -24,6 +24,9 @@ namespace Iridium {
 		Texture,
 		Sampler,
 		VertexInput,
+		// a fragment function's framebuffer fetch input ([[color(n)]]): `index` is the color attachment n, `internalIndex`
+		// the descriptor binding of its subpass input
+		InputAttachment,
 	};
 
 	enum class TextureAccessType {

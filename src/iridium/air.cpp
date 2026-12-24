@@ -61,7 +61,18 @@ struct CallGraphWalk {
 				}
 				auto callee = DynamicLLVM::LLVMGetCalledValue(inst);
 				if (!callee || DynamicLLVM::LLVMGetValueKind(callee) != LLVMFunctionValueKind) {
-					throw std::runtime_error("Indirect calls are not supported (in function " + nameOf(function) + ")");
+					// what the called address is, which tells a function table (an address loaded from memory) from
+					// other forms
+					std::string through = "an address";
+					if (callee && DynamicLLVM::LLVMGetValueKind(callee) == LLVMArgumentValueKind) {
+						through = "an address passed as an argument";
+					} else if (callee && DynamicLLVM::LLVMGetValueKind(callee) == LLVMInstructionValueKind) {
+						auto calleeOpcode = DynamicLLVM::LLVMGetInstructionOpcode(callee);
+						through = calleeOpcode == LLVMLoad ? "an address loaded from memory"
+							: calleeOpcode == LLVMSelect || calleeOpcode == LLVMPHI ? "a choice between addresses"
+							: "a computed address";
+					}
+					throw std::runtime_error("Indirect calls are not supported (through " + through + ", in function " + nameOf(function) + ")");
 				}
 				auto calleeName = nameOf(callee);
 				if (DynamicLLVM::LLVMIsDeclaration(callee)) {
@@ -211,6 +222,534 @@ static void forwardAggregateMembers(LLVMValueRef function) {
 	}
 }
 
+// Whether `call` calls an AIR texture or sampler intrinsic that only reads: sampling, gathers, reads, size queries
+// and is_null_texture. Translating such a call twice does nothing but compute its value twice.
+static bool isReadOnlyTextureCall(LLVMValueRef call) {
+	using namespace Iridium;
+	if (DynamicLLVM::LLVMGetValueKind(call) != LLVMInstructionValueKind || DynamicLLVM::LLVMGetInstructionOpcode(call) != LLVMCall) {
+		return false;
+	}
+	auto callee = DynamicLLVM::LLVMGetCalledValue(call);
+	if (!callee || DynamicLLVM::LLVMGetValueKind(callee) != LLVMFunctionValueKind || !DynamicLLVM::LLVMIsDeclaration(callee)) {
+		return false;
+	}
+	if (DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(call)) == LLVMVoidTypeKind) {
+		return false;
+	}
+	size_t length = 0;
+	auto rawName = DynamicLLVM::LLVMGetValueName2(callee, &length);
+	std::string_view name(rawName ? rawName : "", rawName ? length : 0);
+	for (std::string_view prefix: { "air.sample_", "air.gather_", "air.read_texture_", "air.read_depth_", "air.get_width_",
+		"air.get_height_", "air.get_depth_", "air.get_array_size_", "air.get_num_samples_", "air.get_num_mip_levels_",
+		"air.is_null_", "air.calculate_" }) {
+		if (name.substr(0, prefix.size()) == prefix) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The object a pointer into a local variable or a global (such as a program-scope constant array) points into,
+// looking through getelementptr and pointer casts; nullptr for any other pointer (device or constant memory, a
+// texture or sampler argument, or one that is chosen by a select or phi).
+static LLVMValueRef logicalRoot(LLVMValueRef pointer) {
+	using namespace Iridium;
+	for (;;) {
+		auto kind = DynamicLLVM::LLVMGetValueKind(pointer);
+		if (kind == LLVMGlobalVariableValueKind) {
+			return pointer;
+		}
+		unsigned opcode;
+		if (kind == LLVMInstructionValueKind) {
+			opcode = DynamicLLVM::LLVMGetInstructionOpcode(pointer);
+			if (opcode == LLVMAlloca) {
+				return pointer;
+			}
+		} else if (kind == LLVMConstantExprValueKind) {
+			opcode = DynamicLLVM::LLVMGetConstOpcode(pointer);
+		} else {
+			return nullptr;
+		}
+		if (opcode != LLVMGetElementPtr && opcode != LLVMBitCast && opcode != LLVMAddrSpaceCast) {
+			return nullptr;
+		}
+		pointer = DynamicLLVM::LLVMGetOperand(pointer, 0);
+	}
+}
+
+static bool isAlloca(LLVMValueRef value) {
+	using namespace Iridium;
+	return value && DynamicLLVM::LLVMGetValueKind(value) == LLVMInstructionValueKind && DynamicLLVM::LLVMGetInstructionOpcode(value) == LLVMAlloca;
+}
+
+// The callee of an air.get_null_texture_* call (see foldNullTextures), or nullptr.
+static LLVMValueRef nullTextureCallee(LLVMValueRef value) {
+	using namespace Iridium;
+	if (DynamicLLVM::LLVMGetValueKind(value) != LLVMInstructionValueKind || DynamicLLVM::LLVMGetInstructionOpcode(value) != LLVMCall) {
+		return nullptr;
+	}
+	auto callee = DynamicLLVM::LLVMGetCalledValue(value);
+	if (!callee || DynamicLLVM::LLVMGetValueKind(callee) != LLVMFunctionValueKind || DynamicLLVM::LLVMGetNumOperands(value) != 1) {
+		return nullptr;
+	}
+	size_t length = 0;
+	auto rawName = DynamicLLVM::LLVMGetValueName2(callee, &length);
+	std::string_view name(rawName ? rawName : "", rawName ? length : 0);
+	return name.substr(0, 21) == "air.get_null_texture_" || name.substr(0, 19) == "air.get_null_depth_" ? callee : nullptr;
+}
+
+// The handles a texture or sampler pointer may be: an argument, a null texture (named by the callee that makes one), or
+// either of the two a select picks between. False for anything else.
+static bool collectHandles(LLVMValueRef value, std::vector<LLVMValueRef>& objects, unsigned depth = 0) {
+	using namespace Iridium;
+	LLVMValueRef object = nullptr;
+	if (DynamicLLVM::LLVMGetValueKind(value) == LLVMArgumentValueKind) {
+		object = value;
+	} else if (auto callee = nullTextureCallee(value)) {
+		object = callee;
+	} else if (depth < 16 && DynamicLLVM::LLVMGetValueKind(value) == LLVMInstructionValueKind && DynamicLLVM::LLVMGetInstructionOpcode(value) == LLVMSelect) {
+		return collectHandles(DynamicLLVM::LLVMGetOperand(value, 1), objects, depth + 1) && collectHandles(DynamicLLVM::LLVMGetOperand(value, 2), objects, depth + 1);
+	} else {
+		return false;
+	}
+	if (std::find(objects.begin(), objects.end(), object) == objects.end()) {
+		objects.push_back(object);
+	}
+	return true;
+}
+
+// The position in `objects` of the handle `value` is (see collectHandles), made with `builder`.
+static LLVMValueRef handleChoice(LLVMBuilderRef builder, LLVMTypeRef int32Type, LLVMValueRef value, const std::vector<LLVMValueRef>& objects) {
+	using namespace Iridium;
+	if (DynamicLLVM::LLVMGetValueKind(value) == LLVMInstructionValueKind && DynamicLLVM::LLVMGetInstructionOpcode(value) == LLVMSelect) {
+		auto ifTrue = handleChoice(builder, int32Type, DynamicLLVM::LLVMGetOperand(value, 1), objects);
+		auto ifFalse = handleChoice(builder, int32Type, DynamicLLVM::LLVMGetOperand(value, 2), objects);
+		return DynamicLLVM::LLVMBuildSelect(builder, DynamicLLVM::LLVMGetOperand(value, 0), ifTrue, ifFalse, "");
+	}
+	auto callee = nullTextureCallee(value);
+	auto object = callee ? callee : value;
+	return DynamicLLVM::LLVMConstInt(int32Type, std::find(objects.begin(), objects.end(), object) - objects.begin(), 0);
+}
+
+// A phi of pointers that SPIR-V cannot choose between (see selectAtUses) becomes a phi of which one is chosen, and a
+// select of them where the phi was, which selectAtUses then moves into the uses. That needs every pointer that can
+// come in to be available there: a texture or sampler argument, or a local variable or global constant itself or a
+// getelementptr of one, all with the same source element type and number of indices, whose indices then get phis of
+// their own. An incoming pointer may also be another such phi (the structurizer chains them), the phi itself (around a
+// loop) or undefined. Phis with anything else coming in are left alone, as are the phis that one of them comes into.
+static void choosePointerPhis(LLVMModuleRef module, LLVMValueRef function) {
+	using namespace Iridium;
+	auto context = DynamicLLVM::LLVMGetModuleContext(module);
+	struct Shape {
+		bool usable = true;
+		bool handles = false;
+		bool logical = false;
+		// how a local or constant object comes in: not yet seen (0), as a pointer to the whole object (1), or through
+		// a getelementptr (2) of sourceType with indices of indexTypes
+		int form = 0;
+		LLVMTypeRef sourceType = nullptr;
+		std::vector<LLVMTypeRef> indexTypes;
+		// an index that is the same constant in every getelementptr (a struct member, the leading 0) stays that constant;
+		// nullptr for the others, which get phis
+		std::vector<LLVMValueRef> fixedIndices;
+		std::vector<LLVMValueRef> objects;
+		LLVMValueRef choice = nullptr;
+		std::vector<LLVMValueRef> indexPhis;
+	};
+	std::vector<LLVMValueRef> phis;
+	std::unordered_map<LLVMValueRef, Shape> shapes;
+	for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+		for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst && DynamicLLVM::LLVMGetInstructionOpcode(inst) == LLVMPHI; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+			if (DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(inst)) == LLVMPointerTypeKind) {
+				phis.push_back(inst);
+				shapes[inst];
+			}
+		}
+	}
+	auto isStep = [](LLVMValueRef value) {
+		auto kind = DynamicLLVM::LLVMGetValueKind(value);
+		return (kind == LLVMInstructionValueKind && DynamicLLVM::LLVMGetInstructionOpcode(value) == LLVMGetElementPtr) ||
+			(kind == LLVMConstantExprValueKind && DynamicLLVM::LLVMGetConstOpcode(value) == LLVMGetElementPtr);
+	};
+	auto isUndefined = [](LLVMValueRef value) {
+		auto kind = DynamicLLVM::LLVMGetValueKind(value);
+		return kind == LLVMUndefValueValueKind || kind == LLVMPoisonValueValueKind;
+	};
+	// merges what comes into each phi until nothing changes; a phi that another one comes into has its shape
+	auto merge = [](Shape& into, const Shape& from) {
+		if (!from.usable) {
+			into.usable = false;
+			return;
+		}
+		into.handles = into.handles || from.handles;
+		into.logical = into.logical || from.logical;
+		if (from.form) {
+			if (into.form && (into.form != from.form || into.sourceType != from.sourceType || into.indexTypes != from.indexTypes)) {
+				into.usable = false;
+			}
+			if (into.form && into.usable) {
+				for (size_t j = 0; j < into.fixedIndices.size(); ++j) {
+					if (into.fixedIndices[j] != from.fixedIndices[j]) {
+						into.fixedIndices[j] = nullptr;
+					}
+				}
+			} else {
+				into.fixedIndices = from.fixedIndices;
+			}
+			into.form = from.form;
+			into.sourceType = from.sourceType;
+			into.indexTypes = from.indexTypes;
+		}
+		for (auto object: from.objects) {
+			if (std::find(into.objects.begin(), into.objects.end(), object) == into.objects.end()) {
+				into.objects.push_back(object);
+			}
+		}
+		if (into.handles && into.logical) {
+			into.usable = false;
+		}
+	};
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (auto phi: phis) {
+			auto& shape = shapes[phi];
+			if (!shape.usable) {
+				continue;
+			}
+			Shape next = shape;
+			for (unsigned k = 0, count = DynamicLLVM::LLVMCountIncoming(phi); k < count && next.usable; ++k) {
+				auto value = DynamicLLVM::LLVMGetIncomingValue(phi, k);
+				if (value == phi || isUndefined(value)) {
+					continue;
+				}
+				auto other = shapes.find(value);
+				if (other != shapes.end()) {
+					merge(next, other->second);
+					continue;
+				}
+				Shape incoming;
+				if (collectHandles(value, incoming.objects)) {
+					incoming.handles = true;
+				} else if (auto root = logicalRoot(value)) {
+					incoming.logical = true;
+					incoming.objects.push_back(root);
+					incoming.form = value == root ? 1 : 2;
+					if (value != root) {
+						if (!isStep(value) || DynamicLLVM::LLVMGetOperand(value, 0) != root) {
+							incoming.usable = false;
+						} else {
+							incoming.sourceType = DynamicLLVM::LLVMGetGEPSourceElementType(value);
+							for (int i = 1; i < DynamicLLVM::LLVMGetNumOperands(value); ++i) {
+								auto index = DynamicLLVM::LLVMGetOperand(value, i);
+								incoming.indexTypes.push_back(DynamicLLVM::LLVMTypeOf(index));
+								incoming.fixedIndices.push_back(DynamicLLVM::LLVMIsAConstantInt(index) ? index : nullptr);
+							}
+						}
+					}
+				} else {
+					incoming.usable = false;
+				}
+				merge(next, incoming);
+			}
+			if (next.usable != shape.usable || next.objects.size() != shape.objects.size() || next.handles != shape.handles || next.logical != shape.logical
+				|| next.form != shape.form || next.fixedIndices != shape.fixedIndices) {
+				shape = next;
+				changed = true;
+			}
+		}
+		// a phi that comes into one that cannot be chosen cannot be either, and the other way round
+		for (auto phi: phis) {
+			for (unsigned k = 0, count = DynamicLLVM::LLVMCountIncoming(phi); k < count; ++k) {
+				auto other = shapes.find(DynamicLLVM::LLVMGetIncomingValue(phi, k));
+				if (other != shapes.end() && other->first != phi && other->second.usable != shapes[phi].usable) {
+					other->second.usable = false;
+					shapes[phi].usable = false;
+					changed = true;
+				}
+			}
+		}
+	}
+
+	std::vector<LLVMValueRef> chosenPhis;
+	for (auto phi: phis) {
+		auto& shape = shapes[phi];
+		if (shape.usable && !shape.objects.empty() && (shape.handles || shape.logical)) {
+			chosenPhis.push_back(phi);
+		}
+	}
+	if (chosenPhis.empty()) {
+		return;
+	}
+	auto builder = DynamicLLVM::LLVMCreateBuilderInContext(context);
+	auto int32Type = DynamicLLVM::LLVMInt32TypeInContext(context);
+	// the choice is the position of the object in the list of the phi's objects, which connected phis share
+	for (auto phi: chosenPhis) {
+		auto& shape = shapes[phi];
+		DynamicLLVM::LLVMPositionBuilderBefore(builder, phi);
+		shape.choice = DynamicLLVM::LLVMBuildPhi(builder, int32Type, "");
+		for (size_t j = 0; j < shape.indexTypes.size(); ++j) {
+			shape.indexPhis.push_back(shape.fixedIndices[j] ? shape.fixedIndices[j] : DynamicLLVM::LLVMBuildPhi(builder, shape.indexTypes[j], ""));
+		}
+	}
+	for (auto phi: chosenPhis) {
+		auto& shape = shapes[phi];
+		for (unsigned k = 0, count = DynamicLLVM::LLVMCountIncoming(phi); k < count; ++k) {
+			auto value = DynamicLLVM::LLVMGetIncomingValue(phi, k);
+			auto block = DynamicLLVM::LLVMGetIncomingBlock(phi, k);
+			LLVMValueRef choice;
+			std::vector<LLVMValueRef> indices;
+			auto other = shapes.find(value);
+			if (other != shapes.end()) {
+				// another phi (or this one): its choice counts in its own objects, which are all among this phi's (they
+				// were merged into them), so it is renumbered where the two lists differ
+				auto& from = other->second;
+				choice = from.choice;
+				if (from.objects != shape.objects) {
+					DynamicLLVM::LLVMPositionBuilderBefore(builder, DynamicLLVM::LLVMGetLastInstruction(block));
+					LLVMValueRef renumbered = DynamicLLVM::LLVMConstInt(int32Type, 0, 0);
+					for (size_t r = 0; r < from.objects.size(); ++r) {
+						auto target = std::find(shape.objects.begin(), shape.objects.end(), from.objects[r]) - shape.objects.begin();
+						auto isThis = DynamicLLVM::LLVMBuildICmp(builder, LLVMIntEQ, from.choice, DynamicLLVM::LLVMConstInt(int32Type, r, 0), "");
+						renumbered = DynamicLLVM::LLVMBuildSelect(builder, isThis, DynamicLLVM::LLVMConstInt(int32Type, target, 0), renumbered, "");
+					}
+					choice = renumbered;
+				}
+				indices = from.indexPhis;
+			} else if (isUndefined(value)) {
+				choice = DynamicLLVM::LLVMGetUndef(int32Type);
+				for (auto type: shape.indexTypes) {
+					indices.push_back(DynamicLLVM::LLVMGetUndef(type));
+				}
+			} else if (shape.handles) {
+				DynamicLLVM::LLVMPositionBuilderBefore(builder, DynamicLLVM::LLVMGetLastInstruction(block));
+				choice = handleChoice(builder, int32Type, value, shape.objects);
+			} else {
+				auto object = logicalRoot(value);
+				choice = DynamicLLVM::LLVMConstInt(int32Type, std::find(shape.objects.begin(), shape.objects.end(), object) - shape.objects.begin(), 0);
+				for (size_t j = 0; j < shape.indexTypes.size(); ++j) {
+					indices.push_back(DynamicLLVM::LLVMGetOperand(value, j + 1));
+				}
+			}
+			DynamicLLVM::LLVMAddIncoming(shape.choice, &choice, &block, 1);
+			for (size_t j = 0; j < shape.indexPhis.size(); ++j) {
+				// indexPhis holds the fixed index itself where there is no phi
+				if (!shape.fixedIndices[j]) {
+					DynamicLLVM::LLVMAddIncoming(shape.indexPhis[j], &indices[j], &block, 1);
+				}
+			}
+		}
+	}
+	for (auto phi: chosenPhis) {
+		auto& shape = shapes[phi];
+		auto insertion = phi;
+		while (DynamicLLVM::LLVMGetInstructionOpcode(insertion) == LLVMPHI) {
+			insertion = DynamicLLVM::LLVMGetNextInstruction(insertion);
+		}
+		DynamicLLVM::LLVMPositionBuilderBefore(builder, insertion);
+		LLVMValueRef chosen = nullptr;
+		for (size_t r = 0; r < shape.objects.size(); ++r) {
+			auto pointer = shape.objects[r];
+			if (DynamicLLVM::LLVMGetValueKind(pointer) == LLVMFunctionValueKind) {
+				// a null texture, made again where it is chosen
+				pointer = DynamicLLVM::LLVMBuildCall2(builder, DynamicLLVM::LLVMGlobalGetValueType(pointer), pointer, nullptr, 0, "");
+			}
+			if (shape.form == 2) {
+				pointer = DynamicLLVM::LLVMBuildGEP2(builder, shape.sourceType, pointer, shape.indexPhis.data(), static_cast<unsigned>(shape.indexPhis.size()), "");
+			}
+			if (!chosen) {
+				chosen = pointer;
+			} else {
+				auto isThis = DynamicLLVM::LLVMBuildICmp(builder, LLVMIntEQ, shape.choice, DynamicLLVM::LLVMConstInt(int32Type, r, 0), "");
+				chosen = DynamicLLVM::LLVMBuildSelect(builder, isThis, pointer, chosen, "");
+			}
+		}
+		DynamicLLVM::LLVMReplaceAllUsesWith(phi, chosen);
+	}
+	for (auto phi: chosenPhis) {
+		DynamicLLVM::LLVMInstructionEraseFromParent(phi);
+	}
+	DynamicLLVM::LLVMDisposeBuilder(builder);
+}
+
+// SPIR-V cannot choose between some pointers at all. A texture or sampler is a handle, not an address, and Vulkan
+// allows neither a select of pointers to them nor one of the images themselves; a local variable or global constant
+// has no address either, and a pointer to one can only be selected with variable pointers. Metal code picks between
+// textures (`cond ? a : b`) and between local arrays or constant tables as freely as between buffers, which compiles to
+// a select of the pointers, or to a phi that the passes turn into one. Such a select is moved into its uses instead:
+//   - a texture or sampler intrinsic that only reads is made once with each handle, and the results are selected;
+//   - a getelementptr is made from each pointer, and the two results selected (and then moved further in turn);
+//   - a load reads through each pointer, and the values are selected;
+//   - a store through a select of two local variables, which only the thread can see, stores into each one either the
+//     value or what it already holds.
+// Selects of selects are taken apart one level at a time. A select of device or constant addresses is left alone,
+// since those are values (see the select translation), and so is a select that has any other use, such as a texture
+// write. Both pointers are accessed, so an access through the one that is not chosen must be valid: reads through it
+// are discarded, and a store through it writes back what was there.
+static void selectAtUses(LLVMModuleRef module, LLVMValueRef function) {
+	using namespace Iridium;
+	LLVMBuilderRef builder = nullptr;
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+			for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst;) {
+				auto select = inst;
+				inst = DynamicLLVM::LLVMGetNextInstruction(inst);
+				if (DynamicLLVM::LLVMGetInstructionOpcode(select) != LLVMSelect
+					|| DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(select)) != LLVMPointerTypeKind) {
+					continue;
+				}
+				if (!DynamicLLVM::LLVMGetFirstUse(select)) {
+					// one that a phi made into a choice (see choosePointerPhis) came into; it would be translated, and
+					// it may be a select that has no translation
+					DynamicLLVM::LLVMInstructionEraseFromParent(select);
+					changed = true;
+					continue;
+				}
+				auto rootTrue = logicalRoot(DynamicLLVM::LLVMGetOperand(select, 1));
+				auto rootFalse = logicalRoot(DynamicLLVM::LLVMGetOperand(select, 2));
+				bool logical = rootTrue || rootFalse;
+				std::vector<LLVMValueRef> users;
+				bool movable = true;
+				for (auto use = DynamicLLVM::LLVMGetFirstUse(select); use && movable; use = DynamicLLVM::LLVMGetNextUse(use)) {
+					auto user = DynamicLLVM::LLVMGetUser(use);
+					if (isReadOnlyTextureCall(user)) {
+						// fine for handles; a logical pointer is never an operand of one
+					} else if (!logical || DynamicLLVM::LLVMGetValueKind(user) != LLVMInstructionValueKind) {
+						movable = false;
+					} else {
+						auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(user);
+						if (opcode == LLVMGetElementPtr || opcode == LLVMLoad) {
+							// the select is the pointer operand, not an index
+							movable = DynamicLLVM::LLVMGetOperand(user, 0) == select;
+						} else if (opcode == LLVMStore) {
+							movable = DynamicLLVM::LLVMGetOperand(user, 0) != select && isAlloca(rootTrue) && isAlloca(rootFalse);
+						} else {
+							movable = false;
+						}
+					}
+					if (movable && std::find(users.begin(), users.end(), user) == users.end()) {
+						users.push_back(user);
+					}
+				}
+				if (!movable) {
+					continue;
+				}
+				if (!builder) {
+					builder = DynamicLLVM::LLVMCreateBuilderInContext(DynamicLLVM::LLVMGetModuleContext(module));
+				}
+				auto condition = DynamicLLVM::LLVMGetOperand(select, 0);
+				for (auto user: users) {
+					LLVMValueRef pointers[2] = { DynamicLLVM::LLVMGetOperand(select, 1), DynamicLLVM::LLVMGetOperand(select, 2) };
+					LLVMValueRef choices[2];
+					bool store = DynamicLLVM::LLVMGetInstructionOpcode(user) == LLVMStore;
+					for (unsigned side = 0; side < 2; ++side) {
+						DynamicLLVM::LLVMPositionBuilderBefore(builder, user);
+						choices[side] = DynamicLLVM::LLVMInstructionClone(user);
+						if (store) {
+							// store into this side the value if it is chosen, else what it holds
+							auto value = DynamicLLVM::LLVMGetOperand(user, 0);
+							auto held = DynamicLLVM::LLVMBuildLoad2(builder, DynamicLLVM::LLVMTypeOf(value), pointers[side], "");
+							DynamicLLVM::LLVMSetAlignment(held, DynamicLLVM::LLVMGetAlignment(user));
+							auto kept = side == 0
+								? DynamicLLVM::LLVMBuildSelect(builder, condition, value, held, "")
+								: DynamicLLVM::LLVMBuildSelect(builder, condition, held, value, "");
+							DynamicLLVM::LLVMSetOperand(choices[side], 0, kept);
+							DynamicLLVM::LLVMSetOperand(choices[side], 1, pointers[side]);
+						} else {
+							// the callee of a call is its last operand, which is never the select
+							for (int i = 0; i < DynamicLLVM::LLVMGetNumOperands(user); ++i) {
+								if (DynamicLLVM::LLVMGetOperand(user, i) == select) {
+									DynamicLLVM::LLVMSetOperand(choices[side], i, pointers[side]);
+								}
+							}
+						}
+						DynamicLLVM::LLVMInsertIntoBuilder(builder, choices[side]);
+					}
+					if (!store) {
+						DynamicLLVM::LLVMPositionBuilderBefore(builder, user);
+						auto chosen = DynamicLLVM::LLVMBuildSelect(builder, condition, choices[0], choices[1], "");
+						DynamicLLVM::LLVMReplaceAllUsesWith(user, chosen);
+					}
+					if (inst == user) {
+						inst = DynamicLLVM::LLVMGetNextInstruction(user);
+					}
+					DynamicLLVM::LLVMInstructionEraseFromParent(user);
+				}
+				DynamicLLVM::LLVMInstructionEraseFromParent(select);
+				changed = true;
+			}
+		}
+	}
+	if (builder) {
+		DynamicLLVM::LLVMDisposeBuilder(builder);
+	}
+}
+
+// A default-constructed texture (`texture2d<float>()` in Metal) is a null texture, which the module gets from an
+// air.get_null_texture_* call; nothing is bound to it, so it has no translation of its own. What a use of it gives is
+// known at translation time, as for a texture argument nothing is bound to (see is_null_texture in the texture
+// intrinsics): is_null_texture is true, a size, level or sample count is zero, and a sample, gather or read gives zero.
+// A write to it is dropped, as Vulkan drops a write through a null descriptor. Its uses are replaced by those values
+// here, after a select between it and a bound texture has been moved into the uses (see selectAtUses); any other use is
+// left, and is refused by the translation.
+static void foldNullTextures(LLVMValueRef function) {
+	using namespace Iridium;
+	std::vector<LLVMValueRef> nullTextures;
+	for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+		for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+			if (DynamicLLVM::LLVMGetInstructionOpcode(inst) != LLVMCall) {
+				continue;
+			}
+			auto callee = DynamicLLVM::LLVMGetCalledValue(inst);
+			if (!callee || DynamicLLVM::LLVMGetValueKind(callee) != LLVMFunctionValueKind) {
+				continue;
+			}
+			size_t length = 0;
+			auto rawName = DynamicLLVM::LLVMGetValueName2(callee, &length);
+			std::string_view name(rawName ? rawName : "", rawName ? length : 0);
+			if (name.substr(0, 21) == "air.get_null_texture_" || name.substr(0, 19) == "air.get_null_depth_") {
+				nullTextures.push_back(inst);
+			}
+		}
+	}
+	for (auto nullTexture: nullTextures) {
+		std::vector<LLVMValueRef> users;
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(nullTexture); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			if (std::find(users.begin(), users.end(), user) == users.end()) {
+				users.push_back(user);
+			}
+		}
+		for (auto user: users) {
+			// the texture is the first operand of every texture intrinsic
+			if (DynamicLLVM::LLVMGetValueKind(user) != LLVMInstructionValueKind || DynamicLLVM::LLVMGetInstructionOpcode(user) != LLVMCall
+				|| DynamicLLVM::LLVMGetNumOperands(user) < 2 || DynamicLLVM::LLVMGetOperand(user, 0) != nullTexture) {
+				continue;
+			}
+			auto callee = DynamicLLVM::LLVMGetCalledValue(user);
+			size_t length = 0;
+			auto rawName = callee ? DynamicLLVM::LLVMGetValueName2(callee, &length) : nullptr;
+			std::string_view name(rawName ? rawName : "", rawName ? length : 0);
+			if (name.substr(0, 18) == "air.write_texture_") {
+				DynamicLLVM::LLVMInstructionEraseFromParent(user);
+				continue;
+			}
+			if (!isReadOnlyTextureCall(user)) {
+				continue;
+			}
+			auto type = DynamicLLVM::LLVMTypeOf(user);
+			auto value = name.substr(0, 12) == "air.is_null_"
+				? DynamicLLVM::LLVMConstInt(type, 1, 0)
+				: DynamicLLVM::LLVMConstNull(type);
+			DynamicLLVM::LLVMReplaceAllUsesWith(user, value);
+			DynamicLLVM::LLVMInstructionEraseFromParent(user);
+		}
+		if (!DynamicLLVM::LLVMGetFirstUse(nullTexture)) {
+			DynamicLLVM::LLVMInstructionEraseFromParent(nullTexture);
+		}
+	}
+}
+
 // Checks the calls reachable from the kernel and marks the called functions so that the always-inline pass
 // expands them (including the ones the compiler marked noinline).
 void prepareCallsForInlining(LLVMModuleRef module, LLVMValueRef kernel) {
@@ -335,6 +874,9 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 
 	bindProgramScopeResources();
 	forwardAggregateMembers(_function);
+	choosePointerPhis(_module.get(), _function);
+	selectAtUses(_module.get(), _function);
+	foldNullTextures(_function);
 };
 
 
@@ -416,15 +958,16 @@ struct MemcpyLeaf {
 	size_t byteOffset;
 };
 
-// Whether a leaf can be loaded and stored on its own. Device (physical) memory takes 32 and 64-bit leaves only, since
-// narrower ones would need the 8 and 16-bit storage features; a function's own memory takes any width.
-static bool isSupportedMemcpyLeafType(Iridium::SPIRV::Builder& builder, const Iridium::SPIRV::Type& info, bool allowNarrow) {
+// Whether a leaf can be loaded and stored on its own: 8, 16, 32 and 64-bit integers and floats, alone or in vectors.
+// A narrow leaf in device memory is accessed like any narrow load or store through a device pointer is translated:
+// as itself, which the device's 8 and 16-bit storage features (all of a device's features are enabled) allow.
+static bool isSupportedMemcpyLeafType(Iridium::SPIRV::Builder& builder, const Iridium::SPIRV::Type& info) {
 	using Iridium::SPIRV::Type;
 	auto scalarOk = [&](const Iridium::SPIRV::Type& scalar) {
 		if (scalar.backingType != Type::BackingType::Integer && scalar.backingType != Type::BackingType::FloatingPoint) {
 			return false;
 		}
-		return scalar.scalarWidth == 32 || scalar.scalarWidth == 64 || (allowNarrow && (scalar.scalarWidth == 8 || scalar.scalarWidth == 16));
+		return scalar.scalarWidth == 8 || scalar.scalarWidth == 16 || scalar.scalarWidth == 32 || scalar.scalarWidth == 64;
 	};
 	if (info.backingType == Type::BackingType::Vector) {
 		auto elem = builder.reverseLookupType(info.targetType);
@@ -440,8 +983,7 @@ static void collectMemcpyLeaves(
 	uint64_t bytes,
 	std::vector<uint32_t>& path,
 	std::vector<MemcpyLeaf>& leaves,
-	bool& boundaryMatch,
-	bool allowNarrow
+	bool& boundaryMatch
 ) {
 	using Iridium::SPIRV::Type;
 	auto infoOpt = builder.reverseLookupType(typeID);
@@ -462,7 +1004,7 @@ static void collectMemcpyLeaves(
 				break;
 			}
 			path.push_back(i);
-			collectMemcpyLeaves(builder, info.structureMembers[i].id, memberOffset, bytes, path, leaves, boundaryMatch, allowNarrow);
+			collectMemcpyLeaves(builder, info.structureMembers[i].id, memberOffset, bytes, path, leaves, boundaryMatch);
 			path.pop_back();
 		}
 		return;
@@ -482,12 +1024,12 @@ static void collectMemcpyLeaves(
 				break;
 			}
 			path.push_back(i);
-			collectMemcpyLeaves(builder, info.targetType, elemOffset, bytes, path, leaves, boundaryMatch, allowNarrow);
+			collectMemcpyLeaves(builder, info.targetType, elemOffset, bytes, path, leaves, boundaryMatch);
 			path.pop_back();
 		}
 		return;
 	}
-	if (!isSupportedMemcpyLeafType(builder, info, allowNarrow)) {
+	if (!isSupportedMemcpyLeafType(builder, info)) {
 		throw ImpossibleResultID("llvm.memcpy leaf type is unsupported in Vulkan SPIR-V");
 	}
 	if (baseOffset + info.size > bytes) {
@@ -520,8 +1062,7 @@ static Iridium::SPIRV::ResultID accessLogicalLeaf(
 static std::vector<MemcpyLeaf> gatherValidatedMemcpyLeaves(
 	Iridium::SPIRV::Builder& builder,
 	Iridium::SPIRV::ResultID targetTypeID,
-	uint64_t bytes,
-	bool allowNarrow
+	uint64_t bytes
 ) {
 	auto targetInfo = builder.reverseLookupType(targetTypeID);
 	if (!targetInfo || bytes > allocationSize(*targetInfo)) {
@@ -530,7 +1071,7 @@ static std::vector<MemcpyLeaf> gatherValidatedMemcpyLeaves(
 	std::vector<uint32_t> path;
 	std::vector<MemcpyLeaf> leaves;
 	bool boundaryMatch = false;
-	collectMemcpyLeaves(builder, targetTypeID, 0, bytes, path, leaves, boundaryMatch, allowNarrow);
+	collectMemcpyLeaves(builder, targetTypeID, 0, bytes, path, leaves, boundaryMatch);
 	if (leaves.empty() || !boundaryMatch) {
 		throw ImpossibleResultID("Unsupported llvm.memcpy storage class or size");
 	}
@@ -593,7 +1134,7 @@ static void emitMemcpy(
 		StorageClass logSC = psbToLogical ? dstSC : srcSC;
 		ResultID logTargetTypeID = psbToLogical ? dstTypeOpt->targetType : srcTypeOpt->targetType;
 		const uint64_t psbAlignAttr = psbToLogical ? srcAlign : dstAlign;
-		auto leaves = gatherValidatedMemcpyLeaves(builder, logTargetTypeID, bytes, false);
+		auto leaves = gatherValidatedMemcpyLeaves(builder, logTargetTypeID, bytes);
 		for (const auto& leaf: leaves) {
 			size_t elemAlign = (leaf.typeInfo.backingType == Type::BackingType::Vector)
 				? builder.reverseLookupType(leaf.typeInfo.targetType)->alignment
@@ -627,8 +1168,8 @@ static void emitMemcpy(
 			builder.encodeStore(dstID, val, 0);
 			return;
 		}
-		auto dstLeaves = gatherValidatedMemcpyLeaves(builder, dstTypeOpt->targetType, bytes, true);
-		auto srcLeaves = gatherValidatedMemcpyLeaves(builder, srcTypeOpt->targetType, bytes, true);
+		auto dstLeaves = gatherValidatedMemcpyLeaves(builder, dstTypeOpt->targetType, bytes);
+		auto srcLeaves = gatherValidatedMemcpyLeaves(builder, srcTypeOpt->targetType, bytes);
 		if (dstLeaves.size() != srcLeaves.size()) {
 			throw ImpossibleResultID("Unsupported llvm.memcpy storage class or size");
 		}
@@ -1299,6 +1840,304 @@ static LLVMTypeRef threeLaneVectorIn(LLVMTypeRef type) {
 	}
 }
 
+// The access chain from a local variable or global constant to what a getelementptr (or a chain of them) points at.
+// LLVM addresses memory as bytes: a getelementptr may step its pointer by whole objects of its source element type
+// (the first index), and a pointer into an array may be stepped to another element of that array. A local or constant
+// object has no address, so such a step is expressed in the object's own access chain: the pointer is first moved to
+// the first element of what it points at until that is the source element type, and the first index is then added to
+// the index of the array (or vector) that element is in. A step that leaves the object (a nonzero first index on a
+// pointer to the whole object) has no access chain.
+struct LogicalPath {
+	Iridium::SPIRV::ResultID root = Iridium::SPIRV::ResultIDInvalid;
+	Iridium::SPIRV::StorageClass storageClass {};
+	std::vector<Iridium::SPIRV::ResultID> indices;
+	// the type each index steps out of; one more than the indices: the last is what the path points at
+	std::vector<Iridium::SPIRV::ResultID> types;
+	// whether an index steps into an array or vector, which may be moved by a first index
+	std::vector<bool> elementSteps;
+	// for an index that steps into a struct, the member (always a constant); 0 for the others
+	std::vector<uint32_t> members;
+};
+
+static bool isGetElementPtr(LLVMValueRef value) {
+	auto kind = DynamicLLVM::LLVMGetValueKind(value);
+	return (kind == LLVMInstructionValueKind && DynamicLLVM::LLVMGetInstructionOpcode(value) == LLVMGetElementPtr) ||
+		(kind == LLVMConstantExprValueKind && DynamicLLVM::LLVMGetConstOpcode(value) == LLVMGetElementPtr);
+}
+
+// An index as a 64-bit signed integer, which every index can be added in.
+static Iridium::SPIRV::ResultID wideIndex(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID index) {
+	using namespace Iridium::SPIRV;
+	auto signed64Type = builder.declareType(Type(Type::IntegerTag {}, 64, true));
+	auto type = builder.reverseLookupType(builder.lookupResultType(index));
+	if (!type || type->backingType != Type::BackingType::Integer) {
+		throw ImpossibleResultID("getelementptr index of an unknown type");
+	}
+	if (type->scalarWidth == 64) {
+		return index;
+	}
+	auto wide = builder.encodeArithUnop(Opcode::SConvert, signed64Type, index);
+	builder.setResultType(wide, signed64Type);
+	return wide;
+}
+
+static LogicalPath logicalGEPPath(Iridium::SPIRV::Builder& builder, LLVMValueRef pointer) {
+	using namespace Iridium::SPIRV;
+	if (!isGetElementPtr(pointer)) {
+		LogicalPath path;
+		path.root = llvmValueToResultID(builder, pointer);
+		auto type = builder.reverseLookupType(builder.lookupResultType(path.root));
+		if (!type || type->backingType != Type::BackingType::Pointer || !isLogicalStorageClass(type->pointerStorageClass)) {
+			throw ImpossibleResultID("getelementptr base has no recorded pointer type");
+		}
+		path.storageClass = type->pointerStorageClass;
+		path.types.push_back(type->targetType);
+		return path;
+	}
+	auto path = logicalGEPPath(builder, DynamicLLVM::LLVMGetOperand(pointer, 0));
+	LayoutFreeScope layoutFree(true);
+	auto int32Type = builder.declareType(Type(Type::IntegerTag {}, 32, true));
+	auto sourceType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGetGEPSourceElementType(pointer), true);
+	// what an index into `type` steps to, and whether that is an element of an array or vector
+	auto step = [&](ResultID type, LLVMValueRef llvmIndex, bool& element) {
+		auto info = *builder.reverseLookupType(type);
+		element = info.backingType == Type::BackingType::Array || info.backingType == Type::BackingType::Vector;
+		if (element) {
+			return info.targetType;
+		}
+		if (info.backingType != Type::BackingType::Structure) {
+			throw ImpossibleResultID("getelementptr descends into a non-aggregate type");
+		}
+		uint64_t member = 0;
+		if (llvmIndex) {
+			if (!DynamicLLVM::LLVMIsAConstantInt(llvmIndex)) {
+				throw ImpossibleResultID("getelementptr into a struct with a non-constant index");
+			}
+			member = DynamicLLVM::LLVMConstIntGetZExtValue(llvmIndex);
+		}
+		if (member >= info.structureMembers.size()) {
+			throw ImpossibleResultID("getelementptr selects a member a struct does not have");
+		}
+		return info.structureMembers[member].id;
+	};
+	auto llvmSourceType = DynamicLLVM::LLVMGetGEPSourceElementType(pointer);
+	auto first = DynamicLLVM::LLVMGetOperand(pointer, 1);
+	bool byteStep = DynamicLLVM::LLVMGetTypeKind(llvmSourceType) == LLVMIntegerTypeKind && DynamicLLVM::LLVMGetIntTypeWidth(llvmSourceType) == 8
+		&& DynamicLLVM::LLVMGetNumOperands(pointer) == 2 && path.types.back() != sourceType;
+	if (byteStep) {
+		// a step by a constant number of bytes, as LLVM writes a constant offset: it is followed through the members
+		// and elements of the object to the outermost one that starts at that byte
+		if (!DynamicLLVM::LLVMIsAConstantInt(first)) {
+			throw ImpossibleResultID("getelementptr steps a local or constant object by a variable number of bytes");
+		}
+		int64_t offset = DynamicLLVM::LLVMConstIntGetSExtValue(first);
+		// A step past what the pointer points at is first made relative to what encloses it, up to an array (or
+		// vector): an element of it is then chosen by adding to its index.
+		auto signed64Type = builder.declareType(Type(Type::IntegerTag {}, 64, true));
+		while (offset < 0 || static_cast<uint64_t>(offset) >= allocationSize(*builder.reverseLookupType(path.types.back()))) {
+			if (path.indices.empty()) {
+				throw ImpossibleResultID("getelementptr steps past a local or constant object");
+			}
+			auto index = path.indices.back();
+			bool element = path.elementSteps.back();
+			auto member = path.members.back();
+			path.indices.pop_back();
+			path.elementSteps.pop_back();
+			path.members.pop_back();
+			path.types.pop_back();
+			auto parent = *builder.reverseLookupType(path.types.back());
+			if (!element) {
+				// from a member, the offset is its offset in the struct plus the step
+				offset += static_cast<int64_t>(parent.structureMembers.at(member).offset);
+				continue;
+			}
+			auto elementInfo = *builder.reverseLookupType(parent.targetType);
+			int64_t stride = static_cast<int64_t>(parent.backingType == Type::BackingType::Array ? allocationSize(elementInfo) : elementInfo.size);
+			int64_t elements = offset >= 0 ? offset / stride : -((-offset + stride - 1) / stride);
+			offset -= elements * stride;
+			auto sum = builder.encodeArithBinop(Opcode::IAdd, signed64Type, wideIndex(builder, index), builder.declareConstantScalar<int64_t>(elements));
+			builder.setResultType(sum, signed64Type);
+			path.indices.push_back(sum);
+			path.elementSteps.push_back(true);
+			path.members.push_back(0);
+			path.types.push_back(parent.targetType);
+		}
+		while (offset != 0) {
+			auto info = *builder.reverseLookupType(path.types.back());
+			uint32_t index = 0;
+			ResultID inner = ResultIDInvalid;
+			bool element = false;
+			if (info.backingType == Type::BackingType::Structure) {
+				for (uint32_t i = 0; i < info.structureMembers.size(); ++i) {
+					if (info.structureMembers[i].offset <= static_cast<uint64_t>(offset)) {
+						index = i;
+					}
+				}
+				if (info.structureMembers.empty()) {
+					throw ImpossibleResultID("getelementptr steps into an empty struct");
+				}
+				inner = info.structureMembers[index].id;
+				offset -= info.structureMembers[index].offset;
+			} else if (info.backingType == Type::BackingType::Array || info.backingType == Type::BackingType::Vector) {
+				auto elementInfo = *builder.reverseLookupType(info.targetType);
+				auto stride = info.backingType == Type::BackingType::Array ? allocationSize(elementInfo) : elementInfo.size;
+				index = static_cast<uint32_t>(offset / stride);
+				inner = info.targetType;
+				offset -= static_cast<int64_t>(index) * stride;
+				element = true;
+			} else {
+				throw ImpossibleResultID("getelementptr steps into the middle of a value of a local or constant object");
+			}
+			path.indices.push_back(builder.declareConstantScalar<int32_t>(static_cast<int32_t>(index)));
+			builder.setResultType(path.indices.back(), int32Type);
+			path.elementSteps.push_back(element);
+			path.members.push_back(element ? 0 : index);
+			path.types.push_back(inner);
+		}
+		return path;
+	}
+	while (path.types.back() != sourceType) {
+		bool element = false;
+		auto inner = step(path.types.back(), nullptr, element);
+		if (!element && builder.reverseLookupType(path.types.back())->backingType != Type::BackingType::Structure) {
+			throw ImpossibleResultID("getelementptr reinterprets a local or constant object");
+		}
+		path.indices.push_back(builder.declareConstantScalar<int32_t>(0));
+		builder.setResultType(path.indices.back(), int32Type);
+		path.elementSteps.push_back(element);
+		path.members.push_back(0);
+		path.types.push_back(inner);
+	}
+	if (!DynamicLLVM::LLVMIsAConstantInt(first) || DynamicLLVM::LLVMConstIntGetSExtValue(first) != 0) {
+		if (path.indices.empty() || !path.elementSteps.back()) {
+			throw ImpossibleResultID("getelementptr steps past a local or constant object");
+		}
+		auto firstID = llvmValueToResultID(builder, first);
+		if (builder.lookupResultType(firstID) == ResultIDInvalid) {
+			builder.setResultType(firstID, llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(first)));
+		}
+		auto signed64Type = builder.declareType(Type(Type::IntegerTag {}, 64, true));
+		auto sum = builder.encodeArithBinop(Opcode::IAdd, signed64Type, wideIndex(builder, path.indices.back()), wideIndex(builder, firstID));
+		builder.setResultType(sum, signed64Type);
+		path.indices.back() = sum;
+	}
+	auto operandCount = DynamicLLVM::LLVMGetNumOperands(pointer);
+	for (int i = 2; i < operandCount; ++i) {
+		auto llvmIndex = DynamicLLVM::LLVMGetOperand(pointer, i);
+		bool element = false;
+		auto inner = step(path.types.back(), llvmIndex, element);
+		auto index = llvmValueToResultID(builder, llvmIndex);
+		if (builder.lookupResultType(index) == ResultIDInvalid) {
+			builder.setResultType(index, llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(llvmIndex)));
+		}
+		path.indices.push_back(index);
+		path.elementSteps.push_back(element);
+		path.members.push_back(element ? 0 : static_cast<uint32_t>(DynamicLLVM::LLVMConstIntGetZExtValue(llvmIndex)));
+		path.types.push_back(inner);
+	}
+	return path;
+}
+
+// Lowers an llvm.memcpy that copies more than the local or constant object one of its pointers points at, when that
+// object is an element of an array: the copy goes on into the elements after it, as the bytes of an array follow each
+// other. It is split into a copy per element, the other pointer stepped by the elements' size (a device or constant
+// pointer by bytes, a pointer into another array of the same elements by elements), each lowered as any copy is.
+// False if neither pointer is such an element.
+static bool emitArraySpanMemcpy(
+	Iridium::SPIRV::Builder& builder,
+	LLVMValueRef llvmDst,
+	LLVMValueRef llvmSrc,
+	Iridium::SPIRV::ResultID dstID,
+	Iridium::SPIRV::ResultID srcID,
+	uint64_t bytes,
+	uint64_t dstAlign,
+	uint64_t srcAlign
+) {
+	using namespace Iridium::SPIRV;
+	struct Span {
+		bool spans = false;
+		ResultID array = ResultIDInvalid;
+		StorageClass storageClass {};
+		ResultID first = ResultIDInvalid;
+		ResultID elementType = ResultIDInvalid;
+		uint64_t stride = 0;
+		uint32_t entryCount = 0;
+	};
+	auto spanOf = [&](LLVMValueRef value, ResultID id) {
+		Span span;
+		auto pointerType = builder.reverseLookupType(builder.lookupResultType(id));
+		if (!pointerType || pointerType->backingType != Type::BackingType::Pointer || !isLogicalStorageClass(pointerType->pointerStorageClass)) {
+			return span;
+		}
+		auto target = builder.reverseLookupType(pointerType->targetType);
+		if (!target || bytes <= allocationSize(*target) || !isGetElementPtr(value)) {
+			return span;
+		}
+		auto path = logicalGEPPath(builder, value);
+		if (path.indices.empty() || !path.elementSteps.back()) {
+			return span;
+		}
+		auto parent = *builder.reverseLookupType(path.types[path.types.size() - 2]);
+		if (parent.backingType != Type::BackingType::Array) {
+			return span;
+		}
+		span.spans = true;
+		span.storageClass = path.storageClass;
+		span.array = path.root;
+		if (path.indices.size() > 1) {
+			auto arrayPointerType = builder.declareType(Type(Type::PointerTag {}, path.storageClass, path.types[path.types.size() - 2], 8));
+			span.array = builder.encodeAccessChain(arrayPointerType, path.root, std::vector<ResultID>(path.indices.begin(), path.indices.end() - 1));
+			builder.setResultType(span.array, arrayPointerType);
+		}
+		span.first = wideIndex(builder, path.indices.back());
+		span.elementType = path.types.back();
+		span.stride = allocationSize(*builder.reverseLookupType(span.elementType));
+		span.entryCount = parent.entryCount;
+		return span;
+	};
+	auto dstSpan = spanOf(llvmDst, dstID);
+	auto srcSpan = spanOf(llvmSrc, srcID);
+	if (!dstSpan.spans && !srcSpan.spans) {
+		return false;
+	}
+	auto storageClassOf = [&](ResultID id) {
+		return builder.reverseLookupType(builder.lookupResultType(id))->pointerStorageClass;
+	};
+	if (dstSpan.spans && srcSpan.spans ? dstSpan.elementType != srcSpan.elementType
+		: storageClassOf(dstSpan.spans ? srcID : dstID) != StorageClass::PhysicalStorageBuffer) {
+		throw ImpossibleResultID("llvm.memcpy past an element of a local or constant array, to or from other than device memory or the same elements");
+	}
+	auto& span = dstSpan.spans ? dstSpan : srcSpan;
+	if ((bytes + span.stride - 1) / span.stride > span.entryCount) {
+		throw ImpossibleResultID("llvm.memcpy copies more than a local or constant array holds");
+	}
+	auto signed64Type = builder.declareType(Type(Type::IntegerTag {}, 64, true));
+	auto element = [&](const Span& from, uint64_t k) {
+		auto index = builder.encodeArithBinop(Opcode::IAdd, signed64Type, from.first, builder.declareConstantScalar<int64_t>(static_cast<int64_t>(k)));
+		builder.setResultType(index, signed64Type);
+		auto elementPointerType = builder.declareType(Type(Type::PointerTag {}, from.storageClass, from.elementType, 8));
+		auto pointer = builder.encodeAccessChain(elementPointerType, from.array, { index });
+		builder.setResultType(pointer, elementPointerType);
+		return pointer;
+	};
+	auto stepped = [&](ResultID pointer, uint64_t offset) {
+		auto pointerType = builder.lookupResultType(pointer);
+		return offset ? offsetPhysicalPointer(builder, pointer, pointerType, offset) : pointer;
+	};
+	// what a pointer promised to be aligned to is, `offset` bytes on
+	auto alignmentAt = [](uint64_t alignment, uint64_t offset) -> uint64_t {
+		return alignment && offset ? std::gcd(alignment, offset) : alignment;
+	};
+	for (uint64_t k = 0; k * span.stride < bytes; ++k) {
+		uint64_t offset = k * span.stride;
+		uint64_t length = std::min(span.stride, bytes - offset);
+		auto dst = dstSpan.spans ? element(dstSpan, k) : stepped(dstID, offset);
+		auto src = srcSpan.spans ? element(srcSpan, k) : stepped(srcID, offset);
+		emitMemcpy(builder, dst, src, length, dstSpan.spans ? 0 : alignmentAt(dstAlign, offset), srcSpan.spans ? 0 : alignmentAt(srcAlign, offset));
+	}
+	return true;
+}
+
 static Iridium::SPIRV::ResultID llvmGEPToResultID(Iridium::SPIRV::Builder& builder, LLVMValueRef inst) {
 	using namespace Iridium;
 	auto base = DynamicLLVM::LLVMGetOperand(inst, 0);
@@ -1380,7 +2219,7 @@ static Iridium::SPIRV::ResultID llvmGEPToResultID(Iridium::SPIRV::Builder& build
 	// ensure the resulting pointer storage class is the same as the input pointer storage class
 	auto resultType = physical
 		? physicalPointerType(builder)
-		: builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, origType.pointerStorageClass, llvmTypeToSPIRVType(builder, currentType), 8));
+		: builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, origType.pointerStorageClass, llvmTypeToSPIRVType(builder, currentType, logical), 8));
 
 	auto uint64Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 64, false));
 
@@ -1440,18 +2279,20 @@ static Iridium::SPIRV::ResultID llvmGEPToResultID(Iridium::SPIRV::Builder& build
 		auto added = builder.encodeArithBinop(SPIRV::Opcode::IAdd, uint64Type, asInteger, offset);
 		resID = builder.encodeConvertUToPtr(resultType, added);
 	} else if (logical) {
-		// A local variable or global constant has no address to offset, but it is a single object of
-		// the source element type, so a getelementptr into it always starts with a zero index and
-		// becomes an access chain through the remaining ones.
+		// A local variable or global constant has no address to offset. A getelementptr that starts with a
+		// zero index into an object of its source element type becomes an access chain through the remaining
+		// indices; any other is expressed in the access chain of the object it points into (see logicalGEPPath).
 		auto first = DynamicLLVM::LLVMGetOperand(inst, 1);
-		if (!DynamicLLVM::LLVMIsAConstantInt(first) || DynamicLLVM::LLVMConstIntGetZExtValue(first) != 0) {
-			throw ImpossibleResultID("getelementptr steps past a local or constant object");
+		bool firstIsZero = DynamicLLVM::LLVMIsAConstantInt(first) && DynamicLLVM::LLVMConstIntGetZExtValue(first) == 0;
+		if (firstIsZero && llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGetGEPSourceElementType(inst), true) == origType.targetType) {
+			indices.erase(indices.begin());
+			resID = indices.empty() ? tmp2 : builder.encodeAccessChain(resultType, tmp2, indices);
+		} else {
+			// the pointer is stepped, or addressed as something it starts with: see logicalGEPPath
+			auto path = logicalGEPPath(builder, inst);
+			resultType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, path.storageClass, path.types.back(), 8));
+			resID = path.indices.empty() ? path.root : builder.encodeAccessChain(resultType, path.root, path.indices);
 		}
-		if (llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGetGEPSourceElementType(inst)) != origType.targetType) {
-			throw ImpossibleResultID("getelementptr reinterprets a local or constant object");
-		}
-		indices.erase(indices.begin());
-		resID = indices.empty() ? tmp2 : builder.encodeAccessChain(resultType, tmp2, indices);
 	} else {
 		// Every buffer argument is a physical pointer; the other storage classes
 		// (images, samplers, stage I/O) have no byte address to offset.
@@ -3432,7 +4273,9 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	bool arraySize = queryName("air.get_array_size_");
 	bool numSamples = queryName("air.get_num_samples_");
 	bool numLevels = queryName("air.get_num_mip_levels_");
-	bool query = width || height || depthQuery || arraySize || numSamples || numLevels;
+	// is_null_texture(): whether a texture is bound to the argument
+	bool isNull = queryName("air.is_null_");
+	bool query = width || height || depthQuery || arraySize || numSamples || numLevels || isNull;
 	// gather() of a color texture, gather() of a depth texture and gather_compare()
 	bool gatherColor = name.substr(0, 19) == "air.gather_texture_";
 	bool gatherDepth = name.substr(0, 17) == "air.gather_depth_";
@@ -3569,6 +4412,18 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		if (numSamples) {
 			// a texture that is not multisampled has one sample
 			resID = multisampled ? builder.encodeOp(Opcode::ImageQuerySamples, resultType, { image }) : builder.declareConstantScalar<int32_t>(1);
+			return true;
+		}
+		if (isNull) {
+			// Indium binds a null descriptor (VK_EXT_robustness2 nullDescriptor) for a texture the app did not set,
+			// which acts as if nothing were bound: it has no texels, so its size is zero. A bound texture is at
+			// least one texel wide at level 0.
+			auto widthType = sizeDims + (arrayed ? 1 : 0) == 1 ? int32Type : builder.declareType(Type(Type::VectorTag {}, sizeDims + (arrayed ? 1 : 0), int32Type));
+			auto sizes = (storage || multisampled || texelBuffer)
+				? builder.encodeOp(Opcode::ImageQuerySize, widthType, { image })
+				: builder.encodeOp(Opcode::ImageQuerySizeLod, widthType, { image, builder.declareConstantScalar<int32_t>(0) });
+			auto texels = widthType == int32Type ? sizes : builder.encodeCompositeExtract(int32Type, sizes, { 0 });
+			resID = builder.encodeOp(Opcode::IEqual, resultType, { texels, builder.declareConstantScalar<int32_t>(0) });
 			return true;
 		}
 		if (numLevels) {
@@ -5022,6 +5877,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			builder.associateExistingResultID(target, llparamVal);
 			builder.setResultType(target, resultType);
+		} else if (kind == "air.render_target") {
+			if (funcInfo.type != FunctionType::Fragment) {
+				throw ImpossibleResultID("argument " + std::to_string(i) + " reads a color attachment, and only a fragment function can");
+			}
+			// read below, once the textures and samplers have their bindings
+		} else if (kind != "air.texture" && kind != "air.sampler" && DynamicLLVM::LLVMGetFirstUse(llparam)) {
+			// textures and samplers are bound below; anything else that is used would be a value without a translation
+			throw ImpossibleResultID("argument " + std::to_string(i) + " of kind " + std::string(kind) + " is not supported");
 		}
 	}
 
@@ -5293,6 +6156,84 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			++internalBindingIndex;
 		}
+	}
+
+	// Framebuffer fetch: a fragment function argument [[color(n)]] is what the color attachment n holds at the fragment.
+	// It is read from a subpass input whose InputAttachmentIndex is n; Indium makes the attachments of the render pass
+	// its input attachments when a pipeline that reads one is set (BindingType::InputAttachment). Only an argument that
+	// is used is bound.
+	for (size_t i = 0; i < parameterOperands.size(); ++i) {
+		auto parameterInfo = airParameterOperands(parameterOperands[i]);
+		auto llparam = DynamicLLVM::LLVMGetParam(_function, i);
+		if (airParameterKind(parameterInfo) != "air.render_target" || !DynamicLLVM::LLVMGetFirstUse(llparam)) {
+			continue;
+		}
+		auto attachment = airParameterInteger(parameterInfo, 2);
+		if (attachment < 0 || attachment >= 8) {
+			throw ImpossibleResultID("argument " + std::to_string(i) + " reads color attachment " + std::to_string(attachment) + ", and there are eight");
+		}
+		auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
+		bool vector = DynamicLLVM::LLVMGetTypeKind(parameterType) == LLVMVectorTypeKind;
+		auto llvmComponent = vector ? DynamicLLVM::LLVMGetElementType(parameterType) : parameterType;
+		unsigned componentCount = vector ? DynamicLLVM::LLVMGetVectorSize(parameterType) : 1;
+		auto componentKind = DynamicLLVM::LLVMGetTypeKind(llvmComponent);
+		bool isFloat = componentKind == LLVMFloatTypeKind || componentKind == LLVMHalfTypeKind;
+		if ((!isFloat && componentKind != LLVMIntegerTypeKind) || componentCount > 4) {
+			throw ImpossibleResultID("argument " + std::to_string(i) + " reads a color attachment as a type it cannot have");
+		}
+		bool isUnsigned = false;
+		if (auto typeNameNode = findAIMDValue(parameterOperands[i], "air.arg_type_name")) {
+			isUnsigned = llvmMDStringToStringView(typeNameNode).substr(0, 1) == "u";
+		}
+		// the subpass input has the 32-bit component type of the attachment's numeric format
+		auto sampleType = isFloat ? builder.declareType(SPIRV::Type(SPIRV::Type::FloatTag {}, 32)) : builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, !isUnsigned));
+		auto imageType = builder.declareType(SPIRV::Type(SPIRV::Type::ImageTag {}, sampleType, sampleType, SPIRV::Dim::eSubpassData, 0, false, false, 2, SPIRV::ImageFormat::Unknown));
+		auto imagePtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::UniformConstant, imageType, 8));
+		auto var = builder.addGlobalVariable(imagePtrType, SPIRV::StorageClass::UniformConstant);
+		builder.requireCapability(SPIRV::Capability::InputAttachment);
+		builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::DescriptorSet, { 1u } });
+		builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Binding, { static_cast<uint32_t>(internalBindingIndex) } });
+		builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::InputAttachmentIndex, { static_cast<uint32_t>(attachment) } });
+		builder.referenceGlobalVariable(var);
+		funcInfo.bindings.push_back(BindingInfo { BindingType::InputAttachment, static_cast<size_t>(attachment), internalBindingIndex, /* ignored: */ TextureAccessType::Read, /* ignored: */ 0 });
+		++internalBindingIndex;
+
+		auto int32Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, true));
+		auto texelType = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 4, sampleType));
+		auto image = builder.encodeLoad(imageType, var);
+		auto origin = builder.declareNullValue(builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 2, int32Type)));
+		auto texel = builder.encodeOp(SPIRV::Opcode::ImageRead, texelType, { image, origin });
+		// as many components as the argument has, of its width
+		auto readType = componentCount == 1 ? sampleType : builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, componentCount, sampleType));
+		auto value = texel;
+		if (componentCount == 1) {
+			value = builder.encodeCompositeExtract(sampleType, texel, { 0 });
+		} else if (componentCount < 4) {
+			std::vector<uint32_t> components;
+			for (unsigned c = 0; c < componentCount; ++c) {
+				components.push_back(c);
+			}
+			value = builder.encodeVectorShuffle(readType, texel, texel, components);
+		}
+		auto type = llvmTypeToSPIRVType(builder, parameterType);
+		if (type != readType) {
+			if (isFloat) {
+				value = builder.encodeFConvert(type, value);
+			} else if (DynamicLLVM::LLVMGetIntTypeWidth(llvmComponent) > 32) {
+				throw ImpossibleResultID("argument " + std::to_string(i) + " reads a color attachment as a type it cannot have");
+			} else if (DynamicLLVM::LLVMGetIntTypeWidth(llvmComponent) == 32) {
+				// LLVM integers have no sign and translate to signed ones; the bits are the attachment's either way
+				value = builder.encodeBitcast(type, value);
+			} else {
+				auto sameSign = isUnsigned ? integerTypeWithSign(builder, type, false) : type;
+				value = builder.encodeOp(isUnsigned ? SPIRV::Opcode::UConvert : SPIRV::Opcode::SConvert, sameSign, { value });
+				if (sameSign != type) {
+					value = builder.encodeBitcast(type, value);
+				}
+			}
+		}
+		builder.associateExistingResultID(value, reinterpret_cast<uintptr_t>(llparam));
+		builder.setResultType(value, type);
 	}
 
 	// declares the Vulkan-side sampler for one embedded (constant) sampler state and returns its variable; when `key` is set, it is the
@@ -5956,7 +6897,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						throw ImpossibleResultID("alloca of a dynamic or multiple-element size");
 					}
 					LayoutFreeScope layoutFree(true);
-					auto valueType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGetAllocatedType(inst));
+					// a device or constant address kept in the variable is a physical pointer, see physicalPointerType
+					auto valueType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGetAllocatedType(inst), true);
 					auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Function, valueType, 8));
 					auto resID = builder.addFunctionVariable(pointerType);
 					builder.associateExistingResultID(resID, reinterpret_cast<uintptr_t>(inst));
@@ -6011,7 +6953,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					// an address in device or constant memory, see physicalPointerType
 					bool address = opType.pointerStorageClass == SPIRV::StorageClass::PhysicalStorageBuffer
 						&& DynamicLLVM::LLVMGetTypeKind(targetType) == LLVMPointerTypeKind;
-					auto type = llvmTypeToSPIRVType(builder, targetType, address);
+					// a local variable holds addresses as physical pointers too, see LLVMAlloca; the type is made again below
+					auto type = llvmTypeToSPIRVType(builder, targetType, address || logical);
 					if (address) {
 						alignment = addressAlignment(alignment);
 					}
@@ -6022,7 +6965,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						// A local variable or global constant cannot be re-typed: its pointer has no address
 						// to reinterpret, so the load has to read the type the object was declared with.
 						LayoutFreeScope layoutFree(true);
-						type = llvmTypeToSPIRVType(builder, targetType);
+						type = llvmTypeToSPIRVType(builder, targetType, true);
 						if (type != opType.targetType) {
 							auto stepped = descendToFirstElement(builder, op, type);
 							if (stepped == op) {
@@ -6074,8 +7017,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					bool logical = isLogicalStorageClass(opType.pointerStorageClass);
 					bool address = opType.pointerStorageClass == SPIRV::StorageClass::PhysicalStorageBuffer
 						&& DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(llval)) == LLVMPointerTypeKind;
+					// a local variable holds device and constant addresses as physical pointers too (see LLVMAlloca)
+					bool localAddress = logical && DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(llval)) == LLVMPointerTypeKind;
 					LayoutFreeScope layoutFree(logical);
-					auto valSpirvType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(llval), address);
+					auto valSpirvType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(llval), address || logical);
+					if (localAddress && builder.lookupResultType(val) != valSpirvType) {
+						// a variable, texture or sampler has no address to keep
+						throw ImpossibleResultID("store of a pointer that is not a device or constant address into a local variable");
+					}
 					auto storePtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, opType.pointerStorageClass, valSpirvType, 8));
 					bool stored = false;
 					if (address) {
@@ -6146,7 +7095,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 							auto attribute = DynamicLLVM::LLVMGetCallSiteEnumAttribute(inst, argument + 1, kind);
 							return attribute ? DynamicLLVM::LLVMGetEnumAttributeValue(attribute) : 0;
 						};
-						emitMemcpy(builder, dstID, srcID, bytes, alignOf(0), alignOf(1));
+						if (!emitArraySpanMemcpy(builder, llDst, llSrc, dstID, srcID, bytes, alignOf(0), alignOf(1))) {
+							emitMemcpy(builder, dstID, srcID, bytes, alignOf(0), alignOf(1));
+						}
 						break;
 					}
 
@@ -6156,7 +7107,13 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						break;
 					}
 
-					auto type = llvmTypeToSPIRVType(builder, targetType);
+					// a call that returns a texture, sampler or other pointer has no type to translate it to
+					SPIRV::ResultID type;
+					try {
+						type = llvmTypeToSPIRVType(builder, targetType);
+					} catch (const ImpossibleResultID& error) {
+						throw ImpossibleResultID("call of " + std::string(name) + ": " + error.what());
+					}
 
 					if (name == "air.is_function_constant_defined") {
 						// the argument is the constant's variable, possibly through a pointer cast
@@ -6424,6 +7381,29 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					auto ifTrue = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 1));
 					auto ifFalse = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 2));
 					if (pointer && (builder.lookupResultType(ifTrue) != type || builder.lookupResultType(ifFalse) != type)) {
+						// what selectAtUses could not move into the uses, when both operands are of that kind
+						auto kindOf = [&](SPIRV::ResultID operand) {
+							auto operandType = builder.reverseLookupType(builder.lookupResultType(operand));
+							if (!operandType || operandType->backingType != SPIRV::Type::BackingType::Pointer) {
+								return 0;
+							}
+							auto pointee = builder.reverseLookupType(operandType->targetType);
+							// a texture bound per level is an array of images
+							if (pointee && pointee->backingType == SPIRV::Type::BackingType::Array) {
+								pointee = builder.reverseLookupType(pointee->targetType);
+							}
+							if (pointee && (pointee->backingType == SPIRV::Type::BackingType::Image || pointee->backingType == SPIRV::Type::BackingType::Sampler)) {
+								return 1;
+							}
+							return isLogicalStorageClass(operandType->pointerStorageClass) ? 2 : 0;
+						};
+						auto kind = kindOf(ifTrue);
+						if (kind == 1 && kindOf(ifFalse) == 1) {
+							throw ImpossibleResultID("select between textures or samplers that is used other than by intrinsics that read them");
+						}
+						if (kind == 2 && kindOf(ifFalse) == 2) {
+							throw ImpossibleResultID("select between pointers to local or constant objects that is used other than by getelementptr, load and store");
+						}
 						throw ImpossibleResultID("select operand is not a physical buffer address");
 					}
 					auto resID = builder.encodeOp(SPIRV::Opcode::Select, type, { condition, ifTrue, ifFalse });

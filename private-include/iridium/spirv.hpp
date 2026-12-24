@@ -44,6 +44,7 @@ namespace Iridium {
 			Binding = 33,
 			DescriptorSet = 34,
 			Offset = 35,
+			InputAttachmentIndex = 43,
 		};
 
 		enum class BuiltinID: uint32_t {
@@ -91,6 +92,7 @@ namespace Iridium {
 			Int16 = 22,
 			ImageCubeArray = 34,
 			Int8 = 39,
+			InputAttachment = 40,
 			Sampled1D = 43,
 			Image1D = 44,
 			SampledCubeArray = 45,
