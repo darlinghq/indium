@@ -214,12 +214,16 @@ private:
 // structured binding must name every member), instead of leaving the field out of the record.
 
 void write(Writer& out, const Iridium::FunctionConstantInfo& value) {
-	const auto& [name, type, index, specializationID, definedSpecializationID] = value;
+	const auto& [name, type, index, specializationID, definedSpecializationID, componentSpecializationIDs] = value;
 	out.string(name);
 	out.enumerator(type);
 	out.u64(index);
 	out.u32(specializationID);
 	out.u32(definedSpecializationID);
+	out.u32(static_cast<uint32_t>(componentSpecializationIDs.size()));
+	for (auto id: componentSpecializationIDs) {
+		out.u32(id);
+	}
 }
 
 void write(Writer& out, const Iridium::BindingInfo& value) {
@@ -337,7 +341,7 @@ void write(Writer& out, const Iridium::OutputInfo& value) {
 }
 
 // The smallest a serialized element can be, for Reader::count
-constexpr size_t minFunctionConstantBytes = 4 + 1 + 8 + 4 + 4;
+constexpr size_t minFunctionConstantBytes = 4 + 1 + 8 + 4 + 4 + 4;
 constexpr size_t minBindingBytes = 1 + 8 + 8 + 1 + 8 + 1;
 constexpr size_t minEmbeddedSamplerBytes = 3 + 2 + 1 + 1 + 1 + 1 + 1 + 4 + 4;
 constexpr size_t minMemberBytes = 8 + 4 + 4;
@@ -351,6 +355,10 @@ void read(Reader& in, Iridium::FunctionConstantInfo& value) {
 	value.index = in.size();
 	value.specializationID = in.u32();
 	value.definedSpecializationID = in.u32();
+	value.componentSpecializationIDs.resize(in.count(4));
+	for (auto& id: value.componentSpecializationIDs) {
+		id = in.u32();
+	}
 }
 
 void read(Reader& in, Iridium::BindingInfo& value) {
