@@ -131,7 +131,7 @@ namespace Iridium {
 	 */
 	struct FunctionConstantInfo {
 		// Ordinals match Indium::FunctionConstantType in the reflection data.
-		enum class Type { Bool, Int, UInt, Float, Short = 6, UShort = 7 };
+		enum class Type { Bool, Int, UInt, Float, Short = 6, UShort = 7, Half = 8 };
 
 		std::string name;
 		Type type = Type::Int;

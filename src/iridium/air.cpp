@@ -6122,6 +6122,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			} else if (typeName == "float") {
 				info.type = FunctionConstantInfo::Type::Float;
 				value = builder.declareConstantScalar<float>(0, info.specializationID);
+			} else if (typeName == "half") {
+				// a 16-bit float specialization constant, which Vulkan sets from 2 bytes
+				info.type = FunctionConstantInfo::Type::Half;
+				Iridium::Float16 zero = 0.0;
+				value = builder.declareConstantScalar<const Iridium::Float16*>(&zero, info.specializationID);
 			} else {
 				throw ImpossibleResultID("unsupported function constant type " + std::string(typeName));
 			}

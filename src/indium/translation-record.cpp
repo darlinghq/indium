@@ -64,6 +64,7 @@ bool known(Iridium::FunctionConstantInfo::Type value) {
 		case Iridium::FunctionConstantInfo::Type::Float:
 		case Iridium::FunctionConstantInfo::Type::Short:
 		case Iridium::FunctionConstantInfo::Type::UShort:
+		case Iridium::FunctionConstantInfo::Type::Half:
 			return true;
 	}
 	return false;

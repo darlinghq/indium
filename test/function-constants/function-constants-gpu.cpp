@@ -2,9 +2,11 @@
 //
 // A function made with function constant values runs the shader with those values; the same library
 // gives different results for different values; a constant that was not given a value is undefined;
-// values that do not fit the function are refused. Needs a Vulkan device (prints SKIP without one).
+// values that do not fit the function are refused; 16-bit constants (short, ushort, half) take their 2-byte values.
+// Needs a Vulkan device (prints SKIP without one).
 
 #include "function-constants.h"
+#include "short-function-constants.h"
 
 #include <indium/indium.hpp>
 
@@ -147,6 +149,26 @@ int main() {
 			auto function = library->newFunction("fc_simple", shared, &message);
 			check(function != nullptr && all(run(device, function, nullptr), 8.0f), "values for constants the function does not have are ignored");
 			check(library->newFunction("no_such_function", Indium::FunctionConstantValues {}) == nullptr, "an unknown function is null");
+		}
+
+		{
+			// short_constants writes short, ushort and half widened to an int, an int and a float
+			auto shortLibrary = device->newLibrary(short_function_constants_metallib, short_function_constants_metallib_len);
+			Indium::FunctionConstantValues values;
+			values.setValue(0, Indium::FunctionConstantType::Short, static_cast<uint16_t>(-3));
+			values.setValue(1, Indium::FunctionConstantType::UShort, 65535);
+			values.setValue("half_value", Indium::FunctionConstantType::Half, 0x3e00); // 1.5
+			std::string message;
+			auto function = shortLibrary ? shortLibrary->newFunction("short_constants", values, &message) : nullptr;
+			check(function != nullptr, "a function with 16-bit constants is made");
+			if (function) {
+				auto out = run(device, function, nullptr);
+				int32_t first, second;
+				std::memcpy(&first, &out[0], sizeof(first));
+				std::memcpy(&second, &out[1], sizeof(second));
+				check(first == -3 && second == 65535, "short and ushort constants have their values");
+				check(out[2] == 1.5f, "a half constant has its value");
+			}
 		}
 
 		keepPollingDevice = false;
