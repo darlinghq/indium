@@ -232,6 +232,36 @@ void prepareCallsForInlining(LLVMModuleRef module, LLVMValueRef kernel) {
 	}
 }
 
+// Ends every block of `function` that ends in unreachable with a return instead. Such a block follows a call that
+// does not come back, like discard_fragment, whose translation ends the SPIR-V block, so the return is never reached
+// (and reaching unreachable would be undefined anyway). With unreachable, the block leaves the function at no exit,
+// and the control flow passes treat it as a dead end: a selection that branches to it is left without a merge block
+// where its other path rejoins, which SPIR-V does not allow. A return makes the passes merge it like any other path.
+void returnFromUnreachableBlocks(LLVMModuleRef module, LLVMValueRef function) {
+	auto returnType = DynamicLLVM::LLVMGetReturnType(DynamicLLVM::LLVMGlobalGetValueType(function));
+	bool returnsVoid = DynamicLLVM::LLVMGetTypeKind(returnType) == LLVMVoidTypeKind;
+	LLVMBuilderRef builder = nullptr;
+	for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+		auto terminator = DynamicLLVM::LLVMGetLastInstruction(block);
+		if (!terminator || DynamicLLVM::LLVMGetInstructionOpcode(terminator) != LLVMUnreachable) {
+			continue;
+		}
+		if (!builder) {
+			builder = DynamicLLVM::LLVMCreateBuilderInContext(DynamicLLVM::LLVMGetModuleContext(module));
+		}
+		DynamicLLVM::LLVMPositionBuilderBefore(builder, terminator);
+		if (returnsVoid) {
+			DynamicLLVM::LLVMBuildRetVoid(builder);
+		} else {
+			DynamicLLVM::LLVMBuildRet(builder, DynamicLLVM::LLVMGetUndef(returnType));
+		}
+		DynamicLLVM::LLVMInstructionEraseFromParent(terminator);
+	}
+	if (builder) {
+		DynamicLLVM::LLVMDisposeBuilder(builder);
+	}
+}
+
 }
 
 Iridium::AIR::Function::Function(Type type, const std::string& name, const void* bitcode, size_t bitcodeSize):
@@ -276,10 +306,17 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 	// terminator with a branch on an undefined condition), and simplifycfg may turn compare chains into
 	// switches, so switches are lowered to branches between the two. LLVM has no AIR target, so present the
 	// module as the SPIR-V it is being lowered to while the passes run, and restore its triple afterwards.
+	// Blocks that end in unreachable are given returns once the helpers are expanded (see returnFromUnreachableBlocks).
 	std::string triple = DynamicLLVM::LLVMGetTarget(moduleRef);
 	DynamicLLVM::LLVMSetTarget(moduleRef, "spirv64-unknown-unknown");
 	auto passOptions = DynamicLLVM::LLVMCreatePassBuilderOptions();
-	auto passError = DynamicLLVM::LLVMRunPasses(moduleRef, "always-inline,function(sroa,mem2reg,loop-unroll,sroa,mem2reg,simplifycfg,lower-switch,structurizecfg)", nullptr, passOptions);
+	auto passError = DynamicLLVM::LLVMRunPasses(moduleRef, "always-inline", nullptr, passOptions);
+	if (!passError) {
+		if (auto entry = DynamicLLVM::LLVMGetNamedFunction(moduleRef, _name.c_str())) {
+			returnFromUnreachableBlocks(moduleRef, entry);
+		}
+		passError = DynamicLLVM::LLVMRunPasses(moduleRef, "function(sroa,mem2reg,loop-unroll,sroa,mem2reg,simplifycfg,lower-switch,structurizecfg)", nullptr, passOptions);
+	}
 	DynamicLLVM::LLVMDisposePassBuilderOptions(passOptions);
 	DynamicLLVM::LLVMSetTarget(moduleRef, triple.c_str());
 
@@ -5376,6 +5413,23 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		return result;
 	};
 
+	// The blocks that call discard_fragment: their SPIR-V block ends there (OpKill), so it branches nowhere, and the
+	// phis of their successors have no operand for them.
+	std::unordered_set<LLVMBasicBlockRef> discardingBlocks;
+	for (auto bb: blocks) {
+		for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(bb); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+			if (DynamicLLVM::LLVMGetInstructionOpcode(inst) != LLVMCall) {
+				continue;
+			}
+			size_t length = 0;
+			auto callee = DynamicLLVM::LLVMGetValueName2(DynamicLLVM::LLVMGetCalledValue(inst), &length);
+			if (callee && std::string_view(callee, length) == "air.discard_fragment") {
+				discardingBlocks.insert(bb);
+				break;
+			}
+		}
+	}
+
 	std::unordered_map<LLVMBasicBlockRef, std::vector<LLVMBasicBlockRef>> predecessors;
 	for (auto bb: blocks) {
 		for (auto successor: successorsOf(bb)) {
@@ -6501,13 +6555,16 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 					auto opCount = DynamicLLVM::LLVMCountIncoming(inst);
 					for (size_t i = 0; i < opCount; ++i) {
+						auto incomingBlock = DynamicLLVM::LLVMGetIncomingBlock(inst, i);
+						if (discardingBlocks.count(incomingBlock)) {
+							continue;
+						}
 						auto variable = DynamicLLVM::LLVMGetIncomingValue(inst, i);
 						auto valueKind = DynamicLLVM::LLVMGetValueKind(variable);
 						bool undefinedPointer = pointer && (valueKind == LLVMUndefValueValueKind || valueKind == LLVMPoisonValueValueKind);
 						if (pointer && !undefinedPointer) {
 							pointerPhiOperands.emplace_back(variable, type);
 						}
-						auto incomingBlock = DynamicLLVM::LLVMGetIncomingBlock(inst, i);
 						auto label = llvmValueToResultID(builder, DynamicLLVM::LLVMBasicBlockAsValue(incomingBlock));
 
 						// the edge now leaves from the block the branch was moved to

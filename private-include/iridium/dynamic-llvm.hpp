@@ -83,6 +83,11 @@ namespace Iridium {
 			_macro(LLVMDisposeErrorMessage) \
 			_macro(LLVMDisposeModule) \
 			_macro(LLVMDisposePassBuilderOptions) \
+			_macro(LLVMCreateBuilderInContext) \
+			_macro(LLVMPositionBuilderBefore) \
+			_macro(LLVMBuildRet) \
+			_macro(LLVMBuildRetVoid) \
+			_macro(LLVMDisposeBuilder) \
 			_macro(LLVMGetAlignment) \
 			_macro(LLVMGetArrayLength) \
 			_macro(LLVMGetCalledValue) \
