@@ -49,8 +49,12 @@ void checkShortConstants(const char* path) {
 	auto unsignedConstant = std::find_if(constants.begin(), constants.end(), [](const auto& value) {
 		return value.name == "unsigned_value" && value.index == 1 && value.type == Type::UShort;
 	});
-	check(constants.size() == 2 && signedConstant != constants.end() && unsignedConstant != constants.end(),
+	auto halfConstant = std::find_if(constants.begin(), constants.end(), [](const auto& value) {
+		return value.name == "half_value" && value.index == 2 && value.type == Type::Half;
+	});
+	check(constants.size() == 3 && signedConstant != constants.end() && unsignedConstant != constants.end(),
 		"the 16-bit specialization constants preserve signed and unsigned reflection");
+	check(halfConstant != constants.end(), "a half function constant is reflected as one");
 }
 
 }
