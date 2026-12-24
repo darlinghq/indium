@@ -10,7 +10,7 @@
 
 namespace Indium::TranslationRecord {
 	/** A file of another layout version is not read; a change to what the record holds bumps it. */
-	constexpr uint32_t layoutVersion = 6;  // 2: FunctionInfo::stageInterface, 3: FunctionInfo::gridSizeSpecializationIDs, 4: BindingInfo::arraySize, 5: FunctionInfo::externalFunctions and callsThroughAddresses, 6: FunctionConstantInfo::componentSpecializationIDs
+	constexpr uint32_t layoutVersion = 7;  // 2: FunctionInfo::stageInterface, 3: FunctionInfo::gridSizeSpecializationIDs, 4: BindingInfo::arraySize, 5: FunctionInfo::externalFunctions and callsThroughAddresses, 6: FunctionConstantInfo::componentSpecializationIDs, 7: FunctionInfo::usesResourceHeap
 
 	/**
 	 * What a cache file holds: a header (magic, layout version, the key the record is for, the size and

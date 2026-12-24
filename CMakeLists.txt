@@ -78,6 +78,7 @@ set(indium_sources
 	src/indium/spirv-stencil-export.cpp
 	src/indium/spirv-float-controls.cpp
 	src/indium/resource.cpp
+	src/indium/resource-heap.cpp
 	src/indium/sampler.cpp
 	src/indium/spirv-scan.cpp
 	src/indium/extended-range-kernel.cpp

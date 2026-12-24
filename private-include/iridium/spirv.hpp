@@ -45,6 +45,7 @@ namespace Iridium {
 			DescriptorSet = 34,
 			Offset = 35,
 			InputAttachmentIndex = 43,
+			NonUniform = 5300,
 		};
 
 		enum class BuiltinID: uint32_t {
@@ -108,7 +109,11 @@ namespace Iridium {
 			ImageMSArray = 48,
 			StorageImageReadWithoutFormat = 55,
 			StorageImageWriteWithoutFormat = 56,
+			SampledImageArrayDynamicIndexing = 29,
 			StorageImageArrayDynamicIndexing = 31,
+			ShaderNonUniform = 5301,
+			SampledImageArrayNonUniformIndexing = 5307,
+			StorageImageArrayNonUniformIndexing = 5309,
 			PhysicalStorageBufferAddresses = 5347,
 			AtomicFloat32AddEXT = 6033,
 		};
