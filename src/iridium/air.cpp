@@ -17,6 +17,51 @@
 
 namespace DynamicLLVM = Iridium::DynamicLLVM;
 
+// Whether `function` is a function the module declares as an undefined weak symbol (extern_weak), such as one that AIR
+// places in its air.externally_defined section for a runtime to provide.
+static bool isUndefinedWeakFunction(LLVMValueRef function) {
+	using namespace Iridium;
+	return function && DynamicLLVM::LLVMGetValueKind(function) == LLVMFunctionValueKind && DynamicLLVM::LLVMIsDeclaration(function)
+		&& DynamicLLVM::LLVMGetLinkage(function) == LLVMExternalWeakLinkage;
+}
+
+// No library defines the module's undefined weak functions, so their addresses are null, as an undefined weak symbol's
+// is. Code that calls such a function tests its address first: each comparison of the address with null is replaced
+// with its result here, so that the passes that simplify the control flow drop the calls it guards. A call that is not
+// guarded stays, and is refused when it is translated.
+static void resolveUndefinedWeakFunctions(LLVMModuleRef module) {
+	using namespace Iridium;
+	for (auto function = DynamicLLVM::LLVMGetFirstFunction(module); function; function = DynamicLLVM::LLVMGetNextFunction(function)) {
+		if (!isUndefinedWeakFunction(function)) {
+			continue;
+		}
+		std::vector<LLVMValueRef> comparisons;
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(function); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			if (DynamicLLVM::LLVMGetValueKind(user) != LLVMInstructionValueKind || DynamicLLVM::LLVMGetInstructionOpcode(user) != LLVMICmp) {
+				continue;
+			}
+			auto other = DynamicLLVM::LLVMGetOperand(user, DynamicLLVM::LLVMGetOperand(user, 0) == function ? 1 : 0);
+			auto predicate = DynamicLLVM::LLVMGetICmpPredicate(user);
+			if (DynamicLLVM::LLVMIsConstant(other) && DynamicLLVM::LLVMIsNull(other) && (predicate == LLVMIntEQ || predicate == LLVMIntNE)
+				&& std::find(comparisons.begin(), comparisons.end(), user) == comparisons.end()) {
+				comparisons.push_back(user);
+			}
+		}
+		for (auto comparison: comparisons) {
+			bool equal = DynamicLLVM::LLVMGetICmpPredicate(comparison) == LLVMIntEQ;
+			auto boolType = DynamicLLVM::LLVMTypeOf(comparison);
+			if (DynamicLLVM::LLVMGetTypeKind(boolType) != LLVMIntegerTypeKind) {
+				// a comparison of vectors of addresses
+				continue;
+			}
+			DynamicLLVM::LLVMReplaceAllUsesWith(comparison, DynamicLLVM::LLVMConstInt(boolType, equal ? 1 : 0, false));
+			DynamicLLVM::LLVMInstructionEraseFromParent(comparison);
+		}
+	}
+}
+
+
 // special thanks to https://github.com/YuAo/MetalLibraryArchive for information on the library format
 
 // we use LLVM's C API because it's much more stable than the C++ API and it's good enough for our needs
@@ -89,8 +134,9 @@ struct CallGraphWalk {
 				}
 				auto calleeName = nameOf(callee);
 				if (DynamicLLVM::LLVMIsDeclaration(callee)) {
-					// intrinsics are translated one by one later; anything else has nothing to inline
-					if (calleeName.compare(0, 4, "air.") != 0 && calleeName.compare(0, 5, "llvm.") != 0) {
+					// intrinsics are translated one by one later, and an undefined weak function is null (see
+					// resolveUndefinedWeakFunctions); anything else has nothing to inline
+					if (calleeName.compare(0, 4, "air.") != 0 && calleeName.compare(0, 5, "llvm.") != 0 && !isUndefinedWeakFunction(callee)) {
 						throw std::runtime_error("Call to function " + calleeName + ", which has no body");
 					}
 					continue;
@@ -1488,6 +1534,7 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 		_externalFunctions.assign(resolver.missing.begin(), resolver.missing.end());
 		_callsThroughAddresses = resolver.throughAddresses;
 	}
+	resolveUndefinedWeakFunctions(moduleRef);
 	{
 		auto kernel = DynamicLLVM::LLVMGetNamedFunction(moduleRef, _name.c_str());
 		if (kernel) {
@@ -8507,6 +8554,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						// handled
 					} else if (translateOverflowIntrinsic(builder, inst, name, type, resID)) {
 						// handled
+					} else if (isUndefinedWeakFunction(DynamicLLVM::LLVMGetCalledValue(inst))) {
+						throw ImpossibleResultID("calls the externally defined function " + std::string(name) + ", which no library defines, without testing that it is defined");
 					} else {
 						 throw std::runtime_error(std::string("Unsupported function call (name = ") + std::string(name) + ")");
 					}
