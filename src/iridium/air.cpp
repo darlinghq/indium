@@ -8308,6 +8308,30 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					builder.setResultType(result, type);
 				} break;
 
+				case LLVMIntToPtr: {
+					// an integer made into a device or constant address is a physical pointer, see physicalPointerType
+					auto targetType = DynamicLLVM::LLVMTypeOf(inst);
+					auto addressSpace = DynamicLLVM::LLVMGetTypeKind(targetType) == LLVMPointerTypeKind ? DynamicLLVM::LLVMGetPointerAddressSpace(targetType) : 0;
+					if (addressSpace != 1 && addressSpace != 2) {
+						throw ImpossibleResultID("inttoptr to address space " + std::to_string(addressSpace) + " is unsupported: only device and constant addresses are numbers");
+					}
+					auto source = DynamicLLVM::LLVMGetOperand(inst, 0);
+					auto sourceType = DynamicLLVM::LLVMTypeOf(source);
+					if (DynamicLLVM::LLVMGetTypeKind(sourceType) != LLVMIntegerTypeKind || isLLVMBoolean(sourceType)) {
+						throw ImpossibleResultID("inttoptr requires a scalar integer operand");
+					}
+					auto argument = llvmValueToResultID(builder, source);
+					auto bits = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 64, false));
+					// PhysicalStorageBuffer64 converts from a 64-bit integer; a narrower one is zero-extended, as LLVM does
+					auto address = DynamicLLVM::LLVMGetIntTypeWidth(sourceType) == 64
+						? argument
+						: encodeUnsignedResultOp(builder, SPIRV::Opcode::UConvert, bits, { argument });
+					auto type = physicalPointerType(builder);
+					auto result = builder.encodeConvertUToPtr(type, address);
+					builder.associateExistingResultID(result, reinterpret_cast<uintptr_t>(inst));
+					builder.setResultType(result, type);
+				} break;
+
 				case LLVMZExt: {
 					auto source = DynamicLLVM::LLVMGetOperand(inst, 0);
 					auto targetType = DynamicLLVM::LLVMTypeOf(inst);
