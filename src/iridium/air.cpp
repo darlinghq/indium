@@ -3578,7 +3578,14 @@ static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef
 			return true;
 		}
 		if (fn == "dfdx" || fn == "dfdy" || fn == "fwidth") {
-			resID = builder.encodeOp(fn == "dfdx" ? Opcode::DPdx : (fn == "dfdy" ? Opcode::DPdy : Opcode::Fwidth), type, { operand(0) });
+			// SPIR-V has derivatives of 32-bit floats only, so a half is differentiated as a float
+			auto opcode = fn == "dfdx" ? Opcode::DPdx : (fn == "dfdy" ? Opcode::DPdy : Opcode::Fwidth);
+			if (width == 16) {
+				auto floatType = withLanes(builder.declareType(Type(Type::FloatTag {}, 32)));
+				resID = builder.encodeFConvert(type, builder.encodeOp(opcode, floatType, { builder.encodeFConvert(floatType, operand(0)) }));
+			} else {
+				resID = builder.encodeOp(opcode, type, { operand(0) });
+			}
 			return true;
 		}
 		return false;
@@ -5626,10 +5633,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto var = builder.addGlobalVariable(ptrIntType, SPIRV::StorageClass::Input);
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::InstanceIndex) } });
 			builder.referenceGlobalVariable(var);
-			auto load = builder.encodeLoad(intType, var);
-			_parameterIDs.push_back(load);
-			builder.associateExistingResultID(load, llparamVal);
-			builder.setResultType(load, intType);
+			// the parameter may be a ushort, while InstanceIndex has 32 bits
+			auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(llparam));
+			auto value = asParameterType(builder.encodeLoad(intType, var), type);
+			_parameterIDs.push_back(value);
+			builder.associateExistingResultID(value, llparamVal);
+			builder.setResultType(value, type);
 		} else if (kind == "air.front_facing") {
 			auto boolType = builder.declareType(SPIRV::Type(SPIRV::Type::BooleanTag {}));
 			auto boolPtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, boolType, 8));
