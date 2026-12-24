@@ -752,6 +752,8 @@ namespace Iridium {
 			ResultID _currentResultID = 1;
 			std::vector<EntryPoint> _entryPoints;
 			std::unordered_map<uintptr_t, ResultID> _associatedIDs;
+			// associations that hold in the current function only (see associateFunctionResultID)
+			std::unordered_map<uintptr_t, ResultID> _functionAssociatedIDs;
 			std::unordered_map<ResultID, std::unordered_set<Decoration>> _decorations;
 			std::unordered_map<ResultID, GlobalVariable> _globalVariables;
 			AddressingModel _addressingModel;
@@ -816,6 +818,9 @@ namespace Iridium {
 			ResultID reserveResultID();
 			ResultID associateResultID(uintptr_t association);
 			void associateExistingResultID(ResultID id, uintptr_t association);
+			// associates `id` with `association` until endFunction(): for a value shared by functions (a constant
+			// of the input) that each function has to compute itself; it takes precedence over other associations
+			void associateFunctionResultID(ResultID id, uintptr_t association);
 			ResultID lookupResultID(uintptr_t association) const;
 
 			void addEntryPoint(const EntryPoint& entryPoint);
