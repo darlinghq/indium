@@ -617,6 +617,7 @@ namespace Iridium {
 			AtomicOr = 241,
 			AtomicXor = 242,
 			AtomicFAddEXT = 6035,
+			GroupNonUniformElect = 333,
 			GroupNonUniformAll = 334,
 			GroupNonUniformAny = 335,
 			GroupNonUniformBroadcast = 337,
