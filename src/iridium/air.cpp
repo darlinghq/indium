@@ -296,8 +296,10 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 		throw std::runtime_error("Function not found in LLVM module: " + _name);
 	}
 
+	bindProgramScopeResources();
 	forwardAggregateMembers(_function);
 };
+
 
 // TEST
 #include <iostream>
@@ -3796,6 +3798,135 @@ static uint64_t airSamplerStateWord(LLVMValueRef initializer) {
 	throw ImpossibleResultID("constant sampler state is not an integer or an array of integers");
 }
 
+namespace {
+
+// Whether `value`, or a constant expression built on it, is used by an instruction of `function`.
+bool usedInFunction(LLVMValueRef value, LLVMValueRef function) {
+	for (auto use = DynamicLLVM::LLVMGetFirstUse(value); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+		auto user = DynamicLLVM::LLVMGetUser(use);
+		if (DynamicLLVM::LLVMGetValueKind(user) == LLVMInstructionValueKind) {
+			if (DynamicLLVM::LLVMGetBasicBlockParent(DynamicLLVM::LLVMGetInstructionParent(user)) == function) {
+				return true;
+			}
+		} else if (DynamicLLVM::LLVMIsConstant(user) && usedInFunction(user, function)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+}
+
+// MSL 3.2 lets a buffer, texture or sampler be bound at program scope, with the attribute an argument would have.
+// AIR declares such a resource as a global variable, lists the global in !air.global_bindings together with the
+// description an argument would have (with an index that is no argument's), and the code loads the resource from
+// the global. Every such global the function loads becomes a parameter after the declared ones, described by that
+// description, so the resource is bound and translated exactly like an argument. Two globals with one binding
+// become two parameters with that binding.
+void Iridium::AIR::Function::bindProgramScopeResources() {
+	auto module = _module.get();
+	auto count = DynamicLLVM::LLVMGetNamedMetadataNumOperands(module, "air.global_bindings");
+	if (count == 0) {
+		return;
+	}
+	std::vector<LLVMValueRef> entries(count);
+	DynamicLLVM::LLVMGetNamedMetadataOperands(module, "air.global_bindings", entries.data());
+
+	struct Binding {
+		LLVMValueRef global;
+		LLVMValueRef description;
+		std::vector<LLVMValueRef> loads;
+		LLVMTypeRef type;
+	};
+	std::vector<Binding> bindings;
+	for (auto entry: entries) {
+		// !{!"air.global_binding", <global>, <description>}
+		std::vector<LLVMValueRef> fields(DynamicLLVM::LLVMGetMDNodeNumOperands(entry));
+		DynamicLLVM::LLVMGetMDNodeOperands(entry, fields.data());
+		Binding binding { nullptr, nullptr, {}, nullptr };
+		bool tagged = false;
+		for (auto field: fields) {
+			if (!field) {
+				continue;
+			}
+			if (DynamicLLVM::LLVMIsAMDString(field)) {
+				tagged = tagged || llvmMDStringToStringView(field) == "air.global_binding";
+			} else if (DynamicLLVM::LLVMIsAMDNode(field)) {
+				binding.description = field;
+			} else if (DynamicLLVM::LLVMGetValueKind(field) == LLVMGlobalVariableValueKind) {
+				binding.global = field;
+			}
+		}
+		if (!tagged || !binding.global || !binding.description) {
+			throw ImpossibleResultID("malformed air.global_bindings entry");
+		}
+
+		auto valueType = DynamicLLVM::LLVMGlobalGetValueType(binding.global);
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(binding.global); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			bool instruction = DynamicLLVM::LLVMGetValueKind(user) == LLVMInstructionValueKind;
+			if (instruction && DynamicLLVM::LLVMGetBasicBlockParent(DynamicLLVM::LLVMGetInstructionParent(user)) != _function) {
+				continue;
+			}
+			if (!instruction) {
+				if (DynamicLLVM::LLVMIsConstant(user) && !usedInFunction(user, _function)) {
+					continue;
+				}
+				throw ImpossibleResultID("a resource bound at program scope is used through a constant expression");
+			}
+			// the global may hold the resource in a structure of one member, which is then loaded alone
+			auto loadedType = DynamicLLVM::LLVMIsALoadInst(user) ? DynamicLLVM::LLVMTypeOf(user) : nullptr;
+			auto heldType = valueType;
+			while (loadedType && heldType != loadedType && DynamicLLVM::LLVMGetTypeKind(heldType) == LLVMStructTypeKind
+				&& DynamicLLVM::LLVMCountStructElementTypes(heldType) == 1) {
+				heldType = DynamicLLVM::LLVMStructGetTypeAtIndex(heldType, 0);
+			}
+			if (!loadedType || heldType != loadedType || (binding.type && binding.type != loadedType)) {
+				throw ImpossibleResultID("a resource bound at program scope is used other than by loading it whole");
+			}
+			binding.type = loadedType;
+			binding.loads.push_back(user);
+		}
+		if (!binding.loads.empty()) {
+			bindings.push_back(std::move(binding));
+		}
+	}
+	if (bindings.empty()) {
+		return;
+	}
+
+	// a function with the extra parameters takes over the body, and the stage metadata is pointed at it
+	auto functionType = DynamicLLVM::LLVMGlobalGetValueType(_function);
+	auto declaredCount = DynamicLLVM::LLVMCountParamTypes(functionType);
+	std::vector<LLVMTypeRef> parameterTypes(declaredCount);
+	DynamicLLVM::LLVMGetParamTypes(functionType, parameterTypes.data());
+	for (auto& binding: bindings) {
+		parameterTypes.push_back(binding.type);
+	}
+	auto replacementType = DynamicLLVM::LLVMFunctionType(DynamicLLVM::LLVMGetReturnType(functionType), parameterTypes.data(),
+		static_cast<unsigned>(parameterTypes.size()), DynamicLLVM::LLVMIsFunctionVarArg(functionType));
+	auto replacement = DynamicLLVM::LLVMAddFunction(module, "", replacementType);
+	while (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(_function)) {
+		DynamicLLVM::LLVMRemoveBasicBlockFromParent(block);
+		DynamicLLVM::LLVMAppendExistingBasicBlock(replacement, block);
+	}
+	for (unsigned i = 0; i < declaredCount; ++i) {
+		DynamicLLVM::LLVMReplaceAllUsesWith(DynamicLLVM::LLVMGetParam(_function, i), DynamicLLVM::LLVMGetParam(replacement, i));
+	}
+	for (size_t i = 0; i < bindings.size(); ++i) {
+		auto parameter = DynamicLLVM::LLVMGetParam(replacement, static_cast<unsigned>(declaredCount + i));
+		for (auto load: bindings[i].loads) {
+			DynamicLLVM::LLVMReplaceAllUsesWith(load, parameter);
+			DynamicLLVM::LLVMInstructionEraseFromParent(load);
+		}
+		_programScopeBindings.push_back(bindings[i].description);
+	}
+	DynamicLLVM::LLVMReplaceAllUsesWith(_function, replacement);
+	DynamicLLVM::LLVMDeleteFunction(_function);
+	DynamicLLVM::LLVMSetValueName2(replacement, _name.data(), _name.size());
+	_function = replacement;
+}
+
 // The reflection information for a buffer, texture, sampler or vertex input parameter; other parameters
 // (fragment stage inputs and built-ins) have none.
 static std::optional<Iridium::ArgumentInfo> airArgumentInfo(LLVMValueRef parameterOperand) {
@@ -4253,6 +4384,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 	std::vector<LLVMValueRef> parameterOperands(DynamicLLVM::LLVMGetMDNodeNumOperands(rootInfoOperands[2]));
 	DynamicLLVM::LLVMGetMDNodeOperands(rootInfoOperands[2], parameterOperands.data());
+	// the resources bound at program scope follow the declared parameters
+	parameterOperands.insert(parameterOperands.end(), _programScopeBindings.begin(), _programScopeBindings.end());
 
 	for (auto parameterOperand: parameterOperands) {
 		if (auto argument = airArgumentInfo(parameterOperand)) {
