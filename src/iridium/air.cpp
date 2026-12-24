@@ -61,7 +61,18 @@ struct CallGraphWalk {
 				}
 				auto callee = DynamicLLVM::LLVMGetCalledValue(inst);
 				if (!callee || DynamicLLVM::LLVMGetValueKind(callee) != LLVMFunctionValueKind) {
-					throw std::runtime_error("Indirect calls are not supported (in function " + nameOf(function) + ")");
+					// what the called address is, which tells a function table (an address loaded from memory) from
+					// other forms
+					std::string through = "an address";
+					if (callee && DynamicLLVM::LLVMGetValueKind(callee) == LLVMArgumentValueKind) {
+						through = "an address passed as an argument";
+					} else if (callee && DynamicLLVM::LLVMGetValueKind(callee) == LLVMInstructionValueKind) {
+						auto calleeOpcode = DynamicLLVM::LLVMGetInstructionOpcode(callee);
+						through = calleeOpcode == LLVMLoad ? "an address loaded from memory"
+							: calleeOpcode == LLVMSelect || calleeOpcode == LLVMPHI ? "a choice between addresses"
+							: "a computed address";
+					}
+					throw std::runtime_error("Indirect calls are not supported (through " + through + ", in function " + nameOf(function) + ")");
 				}
 				auto calleeName = nameOf(callee);
 				if (DynamicLLVM::LLVMIsDeclaration(callee)) {
@@ -5825,6 +5836,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			builder.associateExistingResultID(target, llparamVal);
 			builder.setResultType(target, resultType);
+		} else if (kind == "air.render_target") {
+			if (funcInfo.type != FunctionType::Fragment) {
+				throw ImpossibleResultID("argument " + std::to_string(i) + " reads a color attachment, and only a fragment function can");
+			}
+			// read below, once the textures and samplers have their bindings
+		} else if (kind != "air.texture" && kind != "air.sampler" && DynamicLLVM::LLVMGetFirstUse(llparam)) {
+			// textures and samplers are bound below; anything else that is used would be a value without a translation
+			throw ImpossibleResultID("argument " + std::to_string(i) + " of kind " + std::string(kind) + " is not supported");
 		}
 	}
 
@@ -6086,6 +6105,84 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			++internalBindingIndex;
 		}
+	}
+
+	// Framebuffer fetch: a fragment function argument [[color(n)]] is what the color attachment n holds at the fragment.
+	// It is read from a subpass input whose InputAttachmentIndex is n; Indium makes the attachments of the render pass
+	// its input attachments when a pipeline that reads one is set (BindingType::InputAttachment). Only an argument that
+	// is used is bound.
+	for (size_t i = 0; i < parameterOperands.size(); ++i) {
+		auto parameterInfo = airParameterOperands(parameterOperands[i]);
+		auto llparam = DynamicLLVM::LLVMGetParam(_function, i);
+		if (airParameterKind(parameterInfo) != "air.render_target" || !DynamicLLVM::LLVMGetFirstUse(llparam)) {
+			continue;
+		}
+		auto attachment = airParameterInteger(parameterInfo, 2);
+		if (attachment < 0 || attachment >= 8) {
+			throw ImpossibleResultID("argument " + std::to_string(i) + " reads color attachment " + std::to_string(attachment) + ", and there are eight");
+		}
+		auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
+		bool vector = DynamicLLVM::LLVMGetTypeKind(parameterType) == LLVMVectorTypeKind;
+		auto llvmComponent = vector ? DynamicLLVM::LLVMGetElementType(parameterType) : parameterType;
+		unsigned componentCount = vector ? DynamicLLVM::LLVMGetVectorSize(parameterType) : 1;
+		auto componentKind = DynamicLLVM::LLVMGetTypeKind(llvmComponent);
+		bool isFloat = componentKind == LLVMFloatTypeKind || componentKind == LLVMHalfTypeKind;
+		if ((!isFloat && componentKind != LLVMIntegerTypeKind) || componentCount > 4) {
+			throw ImpossibleResultID("argument " + std::to_string(i) + " reads a color attachment as a type it cannot have");
+		}
+		bool isUnsigned = false;
+		if (auto typeNameNode = findAIMDValue(parameterOperands[i], "air.arg_type_name")) {
+			isUnsigned = llvmMDStringToStringView(typeNameNode).substr(0, 1) == "u";
+		}
+		// the subpass input has the 32-bit component type of the attachment's numeric format
+		auto sampleType = isFloat ? builder.declareType(SPIRV::Type(SPIRV::Type::FloatTag {}, 32)) : builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, !isUnsigned));
+		auto imageType = builder.declareType(SPIRV::Type(SPIRV::Type::ImageTag {}, sampleType, sampleType, SPIRV::Dim::eSubpassData, 0, false, false, 2, SPIRV::ImageFormat::Unknown));
+		auto imagePtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::UniformConstant, imageType, 8));
+		auto var = builder.addGlobalVariable(imagePtrType, SPIRV::StorageClass::UniformConstant);
+		builder.requireCapability(SPIRV::Capability::InputAttachment);
+		builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::DescriptorSet, { 1u } });
+		builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Binding, { static_cast<uint32_t>(internalBindingIndex) } });
+		builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::InputAttachmentIndex, { static_cast<uint32_t>(attachment) } });
+		builder.referenceGlobalVariable(var);
+		funcInfo.bindings.push_back(BindingInfo { BindingType::InputAttachment, static_cast<size_t>(attachment), internalBindingIndex, /* ignored: */ TextureAccessType::Read, /* ignored: */ 0 });
+		++internalBindingIndex;
+
+		auto int32Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, true));
+		auto texelType = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 4, sampleType));
+		auto image = builder.encodeLoad(imageType, var);
+		auto origin = builder.declareNullValue(builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 2, int32Type)));
+		auto texel = builder.encodeOp(SPIRV::Opcode::ImageRead, texelType, { image, origin });
+		// as many components as the argument has, of its width
+		auto readType = componentCount == 1 ? sampleType : builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, componentCount, sampleType));
+		auto value = texel;
+		if (componentCount == 1) {
+			value = builder.encodeCompositeExtract(sampleType, texel, { 0 });
+		} else if (componentCount < 4) {
+			std::vector<uint32_t> components;
+			for (unsigned c = 0; c < componentCount; ++c) {
+				components.push_back(c);
+			}
+			value = builder.encodeVectorShuffle(readType, texel, texel, components);
+		}
+		auto type = llvmTypeToSPIRVType(builder, parameterType);
+		if (type != readType) {
+			if (isFloat) {
+				value = builder.encodeFConvert(type, value);
+			} else if (DynamicLLVM::LLVMGetIntTypeWidth(llvmComponent) > 32) {
+				throw ImpossibleResultID("argument " + std::to_string(i) + " reads a color attachment as a type it cannot have");
+			} else if (DynamicLLVM::LLVMGetIntTypeWidth(llvmComponent) == 32) {
+				// LLVM integers have no sign and translate to signed ones; the bits are the attachment's either way
+				value = builder.encodeBitcast(type, value);
+			} else {
+				auto sameSign = isUnsigned ? integerTypeWithSign(builder, type, false) : type;
+				value = builder.encodeOp(isUnsigned ? SPIRV::Opcode::UConvert : SPIRV::Opcode::SConvert, sameSign, { value });
+				if (sameSign != type) {
+					value = builder.encodeBitcast(type, value);
+				}
+			}
+		}
+		builder.associateExistingResultID(value, reinterpret_cast<uintptr_t>(llparam));
+		builder.setResultType(value, type);
 	}
 
 	// declares the Vulkan-side sampler for one embedded (constant) sampler state and returns its variable; when `key` is set, it is the
@@ -6959,7 +7056,13 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						break;
 					}
 
-					auto type = llvmTypeToSPIRVType(builder, targetType);
+					// a call that returns a texture, sampler or other pointer has no type to translate it to
+					SPIRV::ResultID type;
+					try {
+						type = llvmTypeToSPIRVType(builder, targetType);
+					} catch (const ImpossibleResultID& error) {
+						throw ImpossibleResultID("call of " + std::string(name) + ": " + error.what());
+					}
 
 					if (name == "air.is_function_constant_defined") {
 						// the argument is the constant's variable, possibly through a pointer cast
