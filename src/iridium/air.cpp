@@ -1844,6 +1844,64 @@ static void emitMemcpy(
 	throw ImpossibleResultID("Unsupported llvm.memcpy storage class or size");
 }
 
+static Iridium::SPIRV::ResultID integerConstantOfType(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID typeID, int64_t value);
+
+// The bits of a scalar or vector of `typeID` whose every byte is `byte` (an 8-bit integer value): the byte widened
+// and multiplied by 0x01...01 in an unsigned integer of the scalar's width, reinterpreted as the scalar type.
+static Iridium::SPIRV::ResultID repeatedByteValue(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID typeID, Iridium::SPIRV::ResultID byte) {
+	using namespace Iridium::SPIRV;
+	auto info = *builder.reverseLookupType(typeID);
+	if (info.backingType == Type::BackingType::Vector) {
+		auto element = repeatedByteValue(builder, info.targetType, byte);
+		return builder.encodeOp(Opcode::CompositeConstruct, typeID, std::vector<uint32_t>(info.entryCount, element));
+	}
+	auto width = info.scalarWidth;
+	auto unsignedType = builder.declareType(Type(Type::IntegerTag {}, width, false));
+	auto byteType = builder.declareType(Type(Type::IntegerTag {}, 8, false));
+	auto unsignedByte = builder.lookupResultType(byte) == byteType ? byte : builder.encodeBitcast(byteType, byte);
+	ResultID bits = unsignedByte;
+	if (width > 8) {
+		uint64_t ones = 0;
+		for (unsigned i = 0; i < width / 8; ++i) {
+			ones = (ones << 8) | 1;
+		}
+		bits = builder.encodeArithBinop(Opcode::IMul, unsignedType, builder.encodeOp(Opcode::UConvert, unsignedType, { unsignedByte }), integerConstantOfType(builder, unsignedType, static_cast<int64_t>(ones)));
+	}
+	return unsignedType == typeID ? bits : builder.encodeBitcast(typeID, bits);
+}
+
+// Lowers a constant-length llvm.memset: every byte of `bytes` from `dstID` is set to `byte` (an 8-bit value). In
+// local and threadgroup memory, whose objects have types, each leaf the range covers is stored whole (the range must
+// end on a leaf boundary, as a memcpy's must); a zero fill stores null values. Device memory is written in words when
+// the pointer's promise (`dstAlign`, 0 for none) and the length allow it, else byte by byte.
+static void emitMemset(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID dstID, Iridium::SPIRV::ResultID byte, bool zero, uint64_t bytes, uint64_t dstAlign) {
+	using namespace Iridium::SPIRV;
+	auto dstTypeOpt = builder.reverseLookupType(builder.lookupResultType(dstID));
+	if (!dstTypeOpt || dstTypeOpt->backingType != Type::BackingType::Pointer) {
+		throw ImpossibleResultID("llvm.memset pointer operand has no recorded type");
+	}
+	auto dstSC = dstTypeOpt->pointerStorageClass;
+	if (dstSC == StorageClass::PhysicalStorageBuffer) {
+		bool words = bytes % 4 == 0 && (dstAlign == 0 || dstAlign % 4 == 0);
+		auto unitType = builder.declareType(Type(Type::IntegerTag {}, words ? 32 : 8, false));
+		auto unitPtrType = builder.declareType(Type(Type::PointerTag {}, StorageClass::PhysicalStorageBuffer, unitType, 8));
+		auto value = zero ? integerConstantOfType(builder, unitType, 0) : repeatedByteValue(builder, unitType, byte);
+		uint64_t unit = words ? 4 : 1;
+		for (uint64_t offset = 0; offset < bytes; offset += unit) {
+			builder.encodeStore(offsetPhysicalPointer(builder, dstID, unitPtrType, offset), value, static_cast<uint8_t>(unit));
+		}
+		return;
+	}
+	if (!isLogicalStorageClass(dstSC)) {
+		throw ImpossibleResultID("Unsupported llvm.memset storage class");
+	}
+	for (const auto& leaf: gatherValidatedMemcpyLeaves(builder, dstTypeOpt->targetType, bytes)) {
+		auto pointer = accessLogicalLeaf(builder, dstID, dstSC, leaf);
+		auto value = zero ? builder.declareNullValue(leaf.typeID) : repeatedByteValue(builder, leaf.typeID, byte);
+		builder.encodeStore(pointer, value, 0);
+	}
+}
+
 // The type of every pointer into device or constant memory: buffer arguments, getelementptr results and addresses
 // loaded from memory. Nothing reads the pointee: a getelementptr computes its byte offset from its own source element
 // type, and loads, stores and atomics re-type the pointer to what they access. So a buffer whose element type the
@@ -4022,6 +4080,54 @@ static Iridium::SPIRV::ResultID encodeBitCount(Iridium::SPIRV::Builder& builder,
 
 // Translates the AIR math, relational, conversion and derivative intrinsics that map directly onto a
 // SPIR-V or GLSL.std.450 instruction. Returns false when `name` is not one of them.
+// Saturating integer addition and subtraction (MSL's addsat and subsat, LLVM's llvm.[us](add|sub).sat): the
+// wrapped result, or the type's limit in the direction the exact result left the range. `type` is a scalar or
+// vector integer type; the operands have it.
+static Iridium::SPIRV::ResultID encodeSaturatingAddSub(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID type, bool isSigned, bool subtract, Iridium::SPIRV::ResultID lhs, Iridium::SPIRV::ResultID rhs) {
+	using namespace Iridium::SPIRV;
+	auto info = *builder.reverseLookupType(type);
+	bool vector = info.backingType == Type::BackingType::Vector;
+	auto scalarInfo = vector ? *builder.reverseLookupType(info.targetType) : info;
+	auto width = scalarInfo.scalarWidth;
+	auto boolScalar = builder.declareType(Type(Type::BooleanTag {}));
+	auto boolType = vector ? builder.declareType(Type(Type::VectorTag {}, info.entryCount, boolScalar)) : boolScalar;
+	auto zero = integerConstantOfType(builder, type, 0);
+	auto value = builder.encodeArithBinop(subtract ? Opcode::ISub : Opcode::IAdd, type, lhs, rhs);
+	if (!isSigned) {
+		// the subtrahend is the larger, or the sum wrapped around (it is less than an operand)
+		if (subtract) {
+			auto under = builder.encodeOp(Opcode::ULessThan, boolType, { lhs, rhs });
+			return builder.encodeOp(Opcode::Select, type, { under, zero, value });
+		}
+		auto over = builder.encodeOp(Opcode::ULessThan, boolType, { value, lhs });
+		return builder.encodeOp(Opcode::Select, type, { over, integerConstantOfType(builder, type, -1), value });
+	}
+	// signed: a sum of operands of one sign, or a difference of operands of different signs, whose result has the
+	// other sign has overflowed, towards the sign of the left operand
+	auto signs = subtract
+		? builder.encodeArithBinop(Opcode::BitwiseAnd, type, builder.encodeArithBinop(Opcode::BitwiseXor, type, lhs, rhs), builder.encodeArithBinop(Opcode::BitwiseXor, type, lhs, value))
+		: builder.encodeArithBinop(Opcode::BitwiseAnd, type, builder.encodeArithBinop(Opcode::BitwiseXor, type, lhs, value), builder.encodeArithBinop(Opcode::BitwiseXor, type, rhs, value));
+	auto overflow = builder.encodeOp(Opcode::SLessThan, boolType, { signs, zero });
+	auto negative = builder.encodeOp(Opcode::SLessThan, boolType, { lhs, zero });
+	auto maximum = static_cast<int64_t>((uint64_t(1) << (width - 1)) - 1);
+	auto limit = builder.encodeOp(Opcode::Select, type, { negative, integerConstantOfType(builder, type, -maximum - 1), integerConstantOfType(builder, type, maximum) });
+	return builder.encodeOp(Opcode::Select, type, { overflow, limit, value });
+}
+
+// The magnitude of the difference of two integers (MSL's absdiff), which always fits the unsigned type of their
+// width: the larger minus the smaller, with wrapping.
+static Iridium::SPIRV::ResultID encodeAbsoluteDifference(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID type, bool isSigned, Iridium::SPIRV::ResultID lhs, Iridium::SPIRV::ResultID rhs) {
+	using namespace Iridium::SPIRV;
+	auto info = *builder.reverseLookupType(type);
+	bool vector = info.backingType == Type::BackingType::Vector;
+	auto boolScalar = builder.declareType(Type(Type::BooleanTag {}));
+	auto boolType = vector ? builder.declareType(Type(Type::VectorTag {}, info.entryCount, boolScalar)) : boolScalar;
+	auto greater = builder.encodeOp(isSigned ? Opcode::SGreaterThan : Opcode::UGreaterThan, boolType, { lhs, rhs });
+	auto forward = builder.encodeArithBinop(Opcode::ISub, type, lhs, rhs);
+	auto backward = builder.encodeArithBinop(Opcode::ISub, type, rhs, lhs);
+	return builder.encodeOp(Opcode::Select, type, { greater, forward, backward });
+}
+
 static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID type, Iridium::SPIRV::ResultID& resID) {
 	using namespace Iridium::SPIRV;
 
@@ -4412,6 +4518,14 @@ static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef
 			}
 			return true;
 		}
+		if (fn == "abs_diff") {
+			resID = encodeAbsoluteDifference(builder, type, isSigned, operand(0), operand(1));
+			return true;
+		}
+		if (fn == "add_sat" || fn == "sub_sat") {
+			resID = encodeSaturatingAddSub(builder, type, isSigned, fn == "sub_sat", operand(0), operand(1));
+			return true;
+		}
 		if (fn == "abs") {
 			// the absolute value of an unsigned number is the number itself
 			resID = isSigned ? builder.encodeGLSLOp(GLSLOpcode::SAbs, type, { operand(0) }) : operand(0);
@@ -4675,6 +4789,14 @@ static bool translateOverflowIntrinsic(Iridium::SPIRV::Builder& builder, LLVMVal
 	using namespace Iridium::SPIRV;
 
 	auto parts = splitAirName(name);
+	// llvm.[us](add|sub).sat.<type>: the saturating forms
+	if (parts.size() == 4 && parts[0] == "llvm" && parts[2] == "sat"
+		&& (parts[1] == "uadd" || parts[1] == "usub" || parts[1] == "sadd" || parts[1] == "ssub")) {
+		auto lhs = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 0));
+		auto rhs = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 1));
+		resID = encodeSaturatingAddSub(builder, type, parts[1][0] == 's', parts[1].substr(1) == "sub", lhs, rhs);
+		return true;
+	}
 	if (parts.size() != 5 || parts[0] != "llvm" || parts[2] != "with" || parts[3] != "overflow") {
 		return false;
 	}
@@ -7871,6 +7993,31 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 					if (name.substr(0, 14) == "llvm.lifetime.") {
 						// the lifetime markers of local variables carry nothing SPIR-V needs
+						break;
+					}
+
+					if (name.substr(0, 11) == "llvm.assume") {
+						// a promise about values, which the translation has no use for
+						break;
+					}
+
+					if (name.substr(0, 12) == "llvm.memset.") {
+						// (destination, byte, length, volatile)
+						auto llDst = DynamicLLVM::LLVMGetOperand(inst, 0);
+						auto llByte = DynamicLLVM::LLVMGetOperand(inst, 1);
+						auto llLen = DynamicLLVM::LLVMGetOperand(inst, 2);
+						if (!DynamicLLVM::LLVMIsAConstantInt(llLen)) {
+							throw ImpossibleResultID("Unsupported non-constant llvm.memset length");
+						}
+						uint64_t bytes = DynamicLLVM::LLVMConstIntGetZExtValue(llLen);
+						if (bytes == 0) {
+							break;
+						}
+						bool zero = DynamicLLVM::LLVMIsAConstantInt(llByte) && DynamicLLVM::LLVMConstIntGetZExtValue(llByte) == 0;
+						auto kind = DynamicLLVM::LLVMGetEnumAttributeKindForName("align", 5);
+						auto attribute = DynamicLLVM::LLVMGetCallSiteEnumAttribute(inst, 1, kind);
+						emitMemset(builder, llvmValueToResultID(builder, llDst), zero ? SPIRV::ResultIDInvalid : llvmValueToResultID(builder, llByte), zero, bytes,
+							attribute ? DynamicLLVM::LLVMGetEnumAttributeValue(attribute) : 0);
 						break;
 					}
 
