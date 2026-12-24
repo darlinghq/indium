@@ -4729,16 +4729,31 @@ static Iridium::SPIRV::ResultID widenedInterfaceType(Iridium::SPIRV::Builder& bu
 }
 
 // Converts a texel from the type an image is accessed with to the type the shader uses: half textures
-// are accessed as float ones (see the texture argument declarations), and the sign of integer texels can
-// differ.
+// are accessed as float ones and short/ushort textures as int/uint ones (see the texture argument
+// declarations), and the sign of integer texels can differ.
 static Iridium::SPIRV::ResultID convertTexel(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID value, Iridium::SPIRV::ResultID fromType, Iridium::SPIRV::ResultID toType) {
 	using namespace Iridium::SPIRV;
 	if (fromType == toType) {
 		return value;
 	}
-	auto target = *builder.reverseLookupType(toType);
-	auto component = *builder.reverseLookupType(target.backingType == Type::BackingType::Vector ? target.targetType : toType);
-	return component.backingType == Type::BackingType::FloatingPoint ? builder.encodeFConvert(toType, value) : builder.encodeBitcast(toType, value);
+	auto componentOf = [&](ResultID type) {
+		auto info = *builder.reverseLookupType(type);
+		return info.backingType == Type::BackingType::Vector ? *builder.reverseLookupType(info.targetType) : info;
+	};
+	auto from = componentOf(fromType);
+	auto to = componentOf(toType);
+	if (to.backingType == Type::BackingType::FloatingPoint) {
+		return builder.encodeFConvert(toType, value);
+	}
+	if (from.scalarWidth == to.scalarWidth) {
+		return builder.encodeBitcast(toType, value);
+	}
+	// The wider side is the image's 32-bit sampled type, whose sign says whether the texture holds short or
+	// ushort texels: those are sign- or zero-extended when written. Narrowing keeps the low bits either way.
+	bool isSigned = from.scalarWidth > to.scalarWidth ? from.integerIsSigned : to.integerIsSigned;
+	auto convertedType = integerTypeWithSign(builder, toType, isSigned);
+	auto converted = builder.encodeOp(isSigned ? Opcode::SConvert : Opcode::UConvert, convertedType, { value });
+	return convertedType == toType ? converted : builder.encodeBitcast(toType, converted);
 }
 
 // llvm.fshl(a, b, n) and llvm.fshr(a, b, n): concatenate a and b (a holding the upper bits), shift left or right by
@@ -6741,6 +6756,10 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			} else if (sampleTypeName == "int" || sampleTypeName == "uint") {
 				fakeSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, sampleTypeName == "int"));
 				realSampleType = fakeSampleType;
+			} else if (sampleTypeName == "short" || sampleTypeName == "ushort") {
+				// Vulkan images have 32-bit integer sampled types only; 16-bit texels are converted (see convertTexel)
+				fakeSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, sampleTypeName == "short"));
+				realSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 16, sampleTypeName == "short"));
 			} else {
 				throw ImpossibleResultID("unsupported texture sample type " + std::string(sampleTypeName));
 			}
