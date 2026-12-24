@@ -106,6 +106,9 @@ namespace Indium {
 			// whether any binding's stride is set per draw
 			INDIUM_PROPERTY_READONLY(bool, u,U,sesDynamicVertexStride) = false;
 
+			// whether a function reads textures or samplers from the resource heap, whose set the layout has (see pipelineSetLayouts)
+			INDIUM_PROPERTY_READONLY(bool, u,U,sesResourceHeap) = false;
+
 			INDIUM_PROPERTY_REF(DescriptorSetLayouts<2>, d, D,escriptorSetLayouts);
 
 			// the Metal buffer index of each vertex buffer binding, in binding order

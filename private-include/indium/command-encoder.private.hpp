@@ -552,12 +552,13 @@ namespace Indium {
 						continue;
 					}
 					for (const auto& member: argumentBuffer.members) {
-						if (member.kind != ArgumentBufferMemberKind::Pointer) {
+						// one read from the argument buffer's memory has no member of the block
+						if (member.kind != ArgumentBufferMemberKind::Pointer || !member.addressBlockMember) {
 							continue;
 						}
 						auto entry = table->buffer(member.id);
 						if (auto privateBuf = std::dynamic_pointer_cast<PrivateBuffer>(entry.buffer)) {
-							addresses[member.addressBlockMember] = privateBuf->gpuAddress() + entry.offset;
+							addresses[*member.addressBlockMember] = privateBuf->gpuAddress() + entry.offset;
 						}
 					}
 				}

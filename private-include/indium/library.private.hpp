@@ -112,6 +112,8 @@ namespace Indium {
 		// see Iridium::FunctionInfo::externalFunctions and callsThroughAddresses: what a pipeline of the function has to link
 		std::vector<std::string> externalFunctions;
 		bool callsThroughAddresses = false;
+		// see Iridium::FunctionInfo::usesResourceHeap: the function reads textures or samplers through their resource IDs
+		bool usesResourceHeap = false;
 	};
 
 	/** How many descriptors of each class a function's descriptor set has; a texel buffer counts with the images of its access. */
@@ -199,8 +201,8 @@ namespace Indium {
 		}
 		for (const auto& argumentBuffer: info.argumentBuffers) {
 			for (const auto& member: argumentBuffer.members) {
-				if (member.kind == ArgumentBufferMemberKind::Pointer) {
-					size = std::max(size, member.addressBlockMember + 1);
+				if (member.kind == ArgumentBufferMemberKind::Pointer && member.addressBlockMember) {
+					size = std::max(size, *member.addressBlockMember + 1);
 				}
 			}
 		}

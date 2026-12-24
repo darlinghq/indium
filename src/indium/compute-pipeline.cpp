@@ -83,10 +83,13 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 
 	_descriptorSetLayouts.processFunction(std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction), 0);
 
+	_usesResourceHeap = functionInfo().usesResourceHeap;
+	auto setLayouts = pipelineSetLayouts(*_privateDevice, _descriptorSetLayouts.layouts.data(), _descriptorSetLayouts.layouts.size(), _usesResourceHeap);
+
 	VkPipelineLayoutCreateInfo layoutInfo {};
 	layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	layoutInfo.setLayoutCount = _descriptorSetLayouts.layouts.size();
-	layoutInfo.pSetLayouts = _descriptorSetLayouts.layouts.data();
+	layoutInfo.setLayoutCount = setLayouts.size();
+	layoutInfo.pSetLayouts = setLayouts.data();
 
 	// the per-draw texture flags, when the kernel reads them (see FunctionReflection::textureFlags)
 	VkPushConstantRange pushRange {};

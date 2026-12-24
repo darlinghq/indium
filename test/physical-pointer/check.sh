@@ -1,8 +1,8 @@
 #!/bin/sh
 # Usage: check.sh <mtl2spv> <scratch dir>
 # Translates physical-pointer.metallib, validates it and checks that every device pointer it computes or loads has the
-# one type Iridium gives them; then checks that each library in refused/ fails with the message its .ll names in a
-# "; refused: <text>" line.
+# one type Iridium gives them; that each library in heap/ reads the resource heap; then checks that each library in
+# refused/ fails with the message its .ll names in a "; refused: <text>" line.
 set -u
 mtl2spv=$1
 out=$2
@@ -66,6 +66,19 @@ if "$mtl2spv" "$here/pointer-to-int.metallib" "$spv" >"$out/pointer-to-int.log" 
 else
 	fail "pointer-to-int.metallib: $(cat "$out/pointer-to-int.log")"
 fi
+
+# a texture or sampler loaded from device memory is a resource ID, which names it in the resource heap (set 2)
+for lib in "$here"/heap/*.metallib; do
+	name=$(basename "$lib" .metallib)
+	if "$mtl2spv" "$lib" "$out/$name.spv" >"$out/$name.log" 2>&1 &&
+		spirv-val --target-env vulkan1.3 "$out/$name.spv" >>"$out/$name.log" 2>&1 &&
+		spirv-dis "$out/$name.spv" >"$out/$name.spvasm" 2>>"$out/$name.log" &&
+		grep -Eq 'OpDecorate %[0-9a-z_]+ DescriptorSet 2' "$out/$name.spvasm"; then
+		echo "PASS $name reads the resource heap"
+	else
+		fail "$name: $(cat "$out/$name.log")"
+	fi
+done
 
 for lib in "$here"/refused/*.metallib; do
 	name=$(basename "$lib" .metallib)

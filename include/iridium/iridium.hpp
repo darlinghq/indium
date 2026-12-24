@@ -207,7 +207,36 @@ namespace Iridium {
 		 * function with them (translateLinked).
 		 */
 		bool callsThroughAddresses = false;
+
+		/**
+		 * The function reads textures or samplers through their resource IDs (gpuResourceID), as members of an
+		 * argument buffer: it takes the resource heap as descriptor set `resourceHeapSet` (see ResourceHeapBinding).
+		 */
+		bool usesResourceHeap = false;
 	};
+
+	/**
+	 * The resource heap: one descriptor set, shared by every pipeline of a device, in which a texture or sampler is
+	 * named by its resource ID. A texture's or sampler's ID (MTLResourceID) holds its element of the heap in its low 32
+	 * bits, which a function masks to the heap's size. Element 0 is no resource (a nil member).
+	 */
+	constexpr uint32_t resourceHeapSet = 2;
+	enum class ResourceHeapBinding: uint32_t {
+		/** VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: the view a texture is sampled through. */
+		SampledImages = 0,
+		/** VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: the view a texture is written (or read and written) through. */
+		StorageImages = 1,
+		/** VK_DESCRIPTOR_TYPE_SAMPLER: the samplers. */
+		Samplers = 2,
+		/** VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: the view a texture is read through by coordinates (a cube as a 2D array). */
+		FetchImages = 3,
+		/** VK_DESCRIPTOR_TYPE_SAMPLER: the samplers with their compare function, for depth comparisons. */
+		ComparisonSamplers = 4,
+	};
+	/** The number of textures the heap holds; a power of two. */
+	constexpr uint32_t resourceHeapTextureCount = 1u << 16;
+	/** The number of samplers the heap holds; a power of two. */
+	constexpr uint32_t resourceHeapSamplerCount = 1u << 12;
 
 	struct OutputInfo {
 		std::unordered_map<std::string, FunctionInfo> functionInfos;
