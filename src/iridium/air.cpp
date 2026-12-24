@@ -2000,6 +2000,10 @@ static Iridium::SPIRV::ResultID llvmTypeToSPIRVType(Iridium::SPIRV::Builder& bui
 
 		case LLVMVectorTypeKind: {
 			auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGetElementType(llvmType));
+			// SPIR-V vectors have at least two components: a one-component vector is its element (see isOneComponentVector)
+			if (DynamicLLVM::LLVMGetVectorSize(llvmType) == 1) {
+				return type;
+			}
 			return builder.declareType(Type(Type::VectorTag {}, DynamicLLVM::LLVMGetVectorSize(llvmType), type));
 		} break;
 
@@ -2350,6 +2354,9 @@ static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& bui
 			default:
 				throw ImpossibleResultID("unsupported float vector constant element type kind " + std::to_string((int)elementKind));
 		}
+		if (DynamicLLVM::LLVMGetVectorSize(type) == 1) {
+			return element;
+		}
 		std::vector<ResultID> vals(DynamicLLVM::LLVMGetVectorSize(type), element);
 		return builder.declareConstantComposite(llvmTypeToSPIRVType(builder, type), vals);
 	}
@@ -2437,6 +2444,9 @@ static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& bui
 				vals.push_back(llvmValueToResultID(builder, constant));
 			}
 
+			if (typeKind == LLVMVectorTypeKind && count == 1) {
+				return vals[0];
+			}
 			return builder.declareConstantComposite(llvmTypeToSPIRVType(builder, type), vals);
 		} break;
 
@@ -2451,6 +2461,9 @@ static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& bui
 				vals.push_back(llvmValueToResultID(builder, constant));
 			}
 
+			if (typeKind == LLVMVectorTypeKind && count == 1) {
+				return vals[0];
+			}
 			return builder.declareConstantComposite(llvmTypeToSPIRVType(builder, type), vals);
 		} break;
 
@@ -2514,6 +2527,11 @@ static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& bui
 			throw ImpossibleResultID("unsupported LLVM value kind " + std::to_string((int)kind));
 	}
 };
+
+// Whether `type` is a vector of one component, which is translated as its element: SPIR-V has no such vectors.
+static bool isOneComponentVector(LLVMTypeRef type) {
+	return DynamicLLVM::LLVMGetTypeKind(type) == LLVMVectorTypeKind && DynamicLLVM::LLVMGetVectorSize(type) == 1;
+}
 
 static bool isThreeLaneVector(LLVMTypeRef type) {
 	return DynamicLLVM::LLVMGetTypeKind(type) == LLVMVectorTypeKind && DynamicLLVM::LLVMGetVectorSize(type) == 3;
@@ -8233,7 +8251,26 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						components[i] = (val == DynamicLLVM::LLVMGetUndefMaskElem()) ? UINT32_MAX : val;
 					}
 
-					auto resID = builder.encodeVectorShuffle(type, llvmValueToResultID(builder, vec1), llvmValueToResultID(builder, vec2), components);
+					SPIRV::ResultID resID;
+					if (isOneComponentVector(targetType) || isOneComponentVector(DynamicLLVM::LLVMTypeOf(vec1))) {
+						// a one-component vector is a scalar, which OpVectorShuffle does not take: pick the elements one by one
+						auto elementType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGetElementType(targetType));
+						unsigned firstSize = DynamicLLVM::LLVMGetVectorSize(DynamicLLVM::LLVMTypeOf(vec1));
+						std::vector<SPIRV::ResultID> elements;
+						for (auto component: components) {
+							if (component == UINT32_MAX) {
+								elements.push_back(builder.declareUndefinedValue(elementType));
+								continue;
+							}
+							auto source = component < firstSize ? vec1 : vec2;
+							auto index = component < firstSize ? component : component - firstSize;
+							auto sourceID = llvmValueToResultID(builder, source);
+							elements.push_back(isOneComponentVector(DynamicLLVM::LLVMTypeOf(source)) ? sourceID : builder.encodeCompositeExtract(elementType, sourceID, { index }));
+						}
+						resID = elements.size() == 1 ? elements[0] : builder.encodeOp(SPIRV::Opcode::CompositeConstruct, type, elements);
+					} else {
+						resID = builder.encodeVectorShuffle(type, llvmValueToResultID(builder, vec1), llvmValueToResultID(builder, vec2), components);
+					}
 
 					builder.associateExistingResultID(resID, reinterpret_cast<uintptr_t>(inst));
 					builder.setResultType(resID, type);
@@ -8275,7 +8312,10 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					auto targetType = DynamicLLVM::LLVMTypeOf(inst);
 					auto type = llvmTypeToSPIRVType(builder, targetType);
 
-					auto resID = builder.encodeVectorInsertDynamic(type, llvmValueToResultID(builder, vector), llvmValueToResultID(builder, component), llvmValueToResultID(builder, index));
+					// inserting the only component of a one-component vector makes the vector that component
+					auto resID = isOneComponentVector(targetType)
+						? llvmValueToResultID(builder, component)
+						: builder.encodeVectorInsertDynamic(type, llvmValueToResultID(builder, vector), llvmValueToResultID(builder, component), llvmValueToResultID(builder, index));
 
 					builder.associateExistingResultID(resID, reinterpret_cast<uintptr_t>(inst));
 					builder.setResultType(resID, type);
@@ -8289,6 +8329,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 					auto resID = isWideVectorBitcast(vector)
 						? encodeWideVectorElement(builder, vector, index, type)
+						: isOneComponentVector(DynamicLLVM::LLVMTypeOf(vector))
+						? llvmValueToResultID(builder, vector)
 						: builder.encodeVectorExtractDynamic(type, llvmValueToResultID(builder, vector), llvmValueToResultID(builder, index));
 
 					builder.associateExistingResultID(resID, reinterpret_cast<uintptr_t>(inst));
