@@ -237,7 +237,7 @@ int main(int argc, char** argv) {
 				mb.emitMemcpyCall(fn, slot, LLVMGetParam(k, 0), 128);
 				return mb.finishKernelContainer(1);
 			},
-			false, "Unsupported llvm.memcpy storage class or size", 0
+			false, "llvm.memcpy copies more than a local or constant array holds", 0
 		},
 		{
 			// Vulkan does not take an access of an i64 that is declared less than 8-aligned
@@ -349,18 +349,34 @@ int main(int argc, char** argv) {
 			true, nullptr, 0
 		},
 		{
-			"psb-to-function-unsupported-i16-leaf-rejected",
+			// 8 and 16-bit leaves in device memory are loaded and stored as themselves, as a plain narrow load or store is
+			"psb-to-function-narrow-members",
+			[]() {
+				ModuleBuilder mb;
+				auto k = mb.beginKernel(1);
+				LLVMTypeRef fields[] = { mb.i16, mb.i16, mb.i8, mb.i8, mb.i16 };
+				auto shortArr = LLVMArrayType(LLVMStructTypeInContext(mb.c, fields, 5, 0), 2);
+				auto slot = mb.dynamicSlot(shortArr);
+				auto fn = mb.declareMemcpy("llvm.memcpy.p0.p1.i64", 0, 1);
+				mb.emitMemcpyCall(fn, slot, LLVMGetParam(k, 0), 8);
+				return mb.finishKernelContainer(1);
+			},
+			true, nullptr, 0
+		},
+		{
+			// a 16-bit leaf at byte 2 of a pointer that promises 4 is 2-aligned
+			"function-to-psb-narrow-members-alignment",
 			[]() {
 				ModuleBuilder mb;
 				auto k = mb.beginKernel(1);
 				LLVMTypeRef fields[] = { mb.i16, mb.i16 };
 				auto shortArr = LLVMArrayType(LLVMStructTypeInContext(mb.c, fields, 2, 0), 2);
 				auto slot = mb.dynamicSlot(shortArr);
-				auto fn = mb.declareMemcpy("llvm.memcpy.p0.p1.i64", 0, 1);
-				mb.emitMemcpyCall(fn, slot, LLVMGetParam(k, 0), 4);
+				auto fn = mb.declareMemcpy("llvm.memcpy.p1.p0.i64", 1, 0);
+				mb.emitMemcpyCall(fn, LLVMGetParam(k, 0), slot, 4, 4, 4);
 				return mb.finishKernelContainer(1);
 			},
-			false, "leaf type is unsupported", 0
+			true, nullptr, 0, { 4 }, { 2, 2 }, true
 		},
 		{
 			"psb-to-function-partial-leaf-20bytes-rejected",
