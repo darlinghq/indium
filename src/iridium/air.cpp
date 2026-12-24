@@ -1855,6 +1855,45 @@ static Iridium::SPIRV::ResultID physicalPointerType(Iridium::SPIRV::Builder& bui
 	return builder.declareType(Type(Type::PointerTag {}, StorageClass::PhysicalStorageBuffer, word, 8));
 }
 
+// A null device or constant address (`ptr addrspace(1) null`): SPIR-V has no null constant of a physical pointer type,
+// so the function converts the integer 0 once, at the start of its entry block, where it dominates every use, also
+// the incoming value of a PHI over any edge. Each such null constant the function uses stands for that value until the
+// function ends. Called at the start of the entry block, with the function's blocks and the instructions inserted before them.
+static void defineNullAddresses(Iridium::SPIRV::Builder& builder, const std::vector<LLVMBasicBlockRef>& blocks, const std::vector<LLVMValueRef>& extraInstructions) {
+	using namespace Iridium::SPIRV;
+	std::vector<LLVMValueRef> nulls;
+	auto scan = [&](LLVMValueRef inst) {
+		auto count = DynamicLLVM::LLVMGetNumOperands(inst);
+		for (int i = 0; i < count; ++i) {
+			auto operand = DynamicLLVM::LLVMGetOperand(inst, i);
+			if (!operand || DynamicLLVM::LLVMGetValueKind(operand) != LLVMConstantPointerNullValueKind) {
+				continue;
+			}
+			auto addressSpace = DynamicLLVM::LLVMGetPointerAddressSpace(DynamicLLVM::LLVMTypeOf(operand));
+			if ((addressSpace == 1 || addressSpace == 2) && std::find(nulls.begin(), nulls.end(), operand) == nulls.end()) {
+				nulls.push_back(operand);
+			}
+		}
+	};
+	for (auto inst: extraInstructions) {
+		scan(inst);
+	}
+	for (auto block: blocks) {
+		for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+			scan(inst);
+		}
+	}
+	if (nulls.empty()) {
+		return;
+	}
+	auto type = physicalPointerType(builder);
+	auto null = builder.encodeConvertUToPtr(type, builder.declareConstantScalar<uint64_t>(0));
+	builder.setResultType(null, type);
+	for (auto value: nulls) {
+		builder.associateFunctionResultID(null, reinterpret_cast<uintptr_t>(value));
+	}
+}
+
 // Vulkan requires an access through a physical pointer to be aligned to the largest scalar it reads or writes, which
 // for an address is all of its 8 bytes. A smaller alignment in the module is refused rather than assumed to be wrong;
 // a larger one is reported as 8.
@@ -2431,6 +2470,12 @@ static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& bui
 		case LLVMPoisonValueValueKind:
 		case LLVMUndefValueValueKind: {
 			return builder.declareUndefinedValue(llvmTypeToSPIRVType(builder, type));
+		} break;
+
+		case LLVMConstantPointerNullValueKind: {
+			// a null device or constant address is defined by the function that uses it (see defineNullAddresses)
+			throw ImpossibleResultID("null pointer in address space " + std::to_string(DynamicLLVM::LLVMGetPointerAddressSpace(type))
+				+ (DynamicLLVM::LLVMGetPointerAddressSpace(type) == 1 || DynamicLLVM::LLVMGetPointerAddressSpace(type) == 2 ? " used outside an instruction" : ""));
 		} break;
 
 		case LLVMConstantAggregateZeroValueKind: {
@@ -5690,6 +5735,9 @@ static constexpr size_t maxFunctionConstantIndex = 65535;
 static constexpr uint32_t firstStageInRegionSpecializationID = firstFunctionConstantSpecializationID + 2 * (maxFunctionConstantIndex + 1);
 // The grid size a kernel keeps its threads inside (see FunctionInfo::gridSizeSpecializationIDs) follows the stage-in region.
 static constexpr uint32_t firstGridSizeSpecializationID = firstStageInRegionSpecializationID + 6;
+// The second to fourth components of a vector function constant with Metal index N have the SpecIds from
+// firstConstantComponentSpecializationID + 3 * N on; they follow the grid size.
+static constexpr uint32_t firstConstantComponentSpecializationID = firstGridSizeSpecializationID + 3;
 
 // Whether the function calls the threadgroup barrier, whose threads must all arrive and so cannot leave early.
 static bool hasWorkgroupBarrier(LLVMValueRef function) {
@@ -6140,28 +6188,53 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			auto global = fields[0];
 			auto storageType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGlobalGetValueType(global));
-			SPIRV::ResultID value = SPIRV::ResultIDInvalid;
-			if (typeName == "bool") {
-				info.type = FunctionConstantInfo::Type::Bool;
-				value = builder.declareConstantScalar<bool>(false, info.specializationID);
-			} else if (typeName == "short" || typeName == "ushort") {
-				info.type = typeName == "short" ? FunctionConstantInfo::Type::Short : FunctionConstantInfo::Type::UShort;
-				// LLVM represents both 16-bit integers with the same storage type.
-				value = builder.declareConstantScalar<int16_t>(0, info.specializationID);
-			} else if (typeName == "int" || typeName == "uint") {
-				// the 32 bits are the same whichever way they are read, and LLVM has no unsigned integers
-				info.type = typeName == "int" ? FunctionConstantInfo::Type::Int : FunctionConstantInfo::Type::UInt;
-				value = builder.declareConstantScalar<int32_t>(0, info.specializationID);
-			} else if (typeName == "float") {
-				info.type = FunctionConstantInfo::Type::Float;
-				value = builder.declareConstantScalar<float>(0, info.specializationID);
-			} else if (typeName == "half") {
-				// a 16-bit float specialization constant, which Vulkan sets from 2 bytes
-				info.type = FunctionConstantInfo::Type::Half;
-				Iridium::Float16 zero = 0.0;
-				value = builder.declareConstantScalar<const Iridium::Float16*>(&zero, info.specializationID);
-			} else {
+			// a vector constant (float2, ushort4, ...) has a specialization constant per component: the first has
+			// specializationID, the others the SpecIds from firstConstantComponentSpecializationID on (see there)
+			std::string_view baseName;
+			size_t componentCount = 1;
+			if (!splitMetalTypeName(typeName, baseName, componentCount) || typeName.substr(0, 7) == "packed_") {
 				throw ImpossibleResultID("unsupported function constant type " + std::string(typeName));
+			}
+			auto storage = *builder.reverseLookupType(storageType);
+			if ((componentCount == 1) != (storage.backingType != SPIRV::Type::BackingType::Vector) || (componentCount > 1 && storage.entryCount != componentCount)) {
+				throw ImpossibleResultID("function constant " + info.name + " of type " + std::string(typeName) + " is stored in a global of another shape");
+			}
+			auto storageComponentType = componentCount == 1 ? storageType : storage.targetType;
+			std::vector<SPIRV::ResultID> components;
+			for (size_t component = 0; component < componentCount; ++component) {
+				uint32_t specializationID = info.specializationID;
+				if (component > 0) {
+					specializationID = firstConstantComponentSpecializationID + 3 * info.index + (component - 1);
+					info.componentSpecializationIDs.push_back(specializationID);
+				}
+				SPIRV::ResultID value = SPIRV::ResultIDInvalid;
+				if (baseName == "bool") {
+					info.type = FunctionConstantInfo::Type::Bool;
+					value = builder.declareConstantScalar<bool>(false, specializationID);
+					// LLVM keeps a bool in a byte
+					if (builder.reverseLookupType(storageComponentType)->backingType == SPIRV::Type::BackingType::Integer) {
+						value = builder.encodeOp(SPIRV::Opcode::Select, storageComponentType, { value, integerConstantOfType(builder, storageComponentType, 1), integerConstantOfType(builder, storageComponentType, 0) });
+					}
+				} else if (baseName == "short" || baseName == "ushort") {
+					info.type = baseName == "short" ? FunctionConstantInfo::Type::Short : FunctionConstantInfo::Type::UShort;
+					// LLVM represents both 16-bit integers with the same storage type.
+					value = builder.declareConstantScalar<int16_t>(0, specializationID);
+				} else if (baseName == "int" || baseName == "uint") {
+					// the 32 bits are the same whichever way they are read, and LLVM has no unsigned integers
+					info.type = baseName == "int" ? FunctionConstantInfo::Type::Int : FunctionConstantInfo::Type::UInt;
+					value = builder.declareConstantScalar<int32_t>(0, specializationID);
+				} else if (baseName == "float") {
+					info.type = FunctionConstantInfo::Type::Float;
+					value = builder.declareConstantScalar<float>(0, specializationID);
+				} else if (baseName == "half") {
+					// a 16-bit float specialization constant, which Vulkan sets from 2 bytes
+					info.type = FunctionConstantInfo::Type::Half;
+					Iridium::Float16 zero = 0.0;
+					value = builder.declareConstantScalar<const Iridium::Float16*>(&zero, specializationID);
+				} else {
+					throw ImpossibleResultID("unsupported function constant type " + std::string(typeName));
+				}
+				components.push_back(value);
 			}
 
 			auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Private, storageType, 8));
@@ -6170,10 +6243,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.associateExistingResultID(variable, reinterpret_cast<uintptr_t>(global));
 			functionConstantDefined[global] = builder.declareConstantScalar<bool>(false, info.definedSpecializationID);
 
-			if (info.type == FunctionConstantInfo::Type::Bool) {
-				// LLVM keeps a bool in a byte
-				value = builder.encodeOp(SPIRV::Opcode::Select, storageType, { value, builder.declareConstantScalar<int8_t>(1), builder.declareConstantScalar<int8_t>(0) });
-			}
+			auto value = componentCount == 1 ? components[0] : builder.encodeOp(SPIRV::Opcode::CompositeConstruct, storageType, components);
 			builder.encodeStore(variable, value);
 
 			funcInfo.functionConstants.push_back(std::move(info));
@@ -7430,6 +7500,10 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.insertLabel(builder.lookupResultID(reinterpret_cast<uintptr_t>(bb)));
 		}
 
+		if (entryBlock) {
+			defineNullAddresses(builder, blocks, initializerInstructions);
+		}
+
 		// set once an instruction ends the SPIR-V block (OpKill); the rest of the AIR block is dead
 		bool blockTerminated = false;
 
@@ -8061,6 +8135,23 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 					auto lhs = llvmValueToResultID(builder, op1);
 					auto rhs = llvmValueToResultID(builder, op2);
+					if (DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(op1)) == LLVMPointerTypeKind) {
+						// device and constant addresses are compared as integers, which is what they are
+						auto uint64Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 64, false));
+						auto asAddress = [&](SPIRV::ResultID pointer) {
+							auto pointerType = builder.reverseLookupType(builder.lookupResultType(pointer));
+							if (!pointerType || pointerType->backingType != SPIRV::Type::BackingType::Pointer || pointerType->pointerStorageClass != SPIRV::StorageClass::PhysicalStorageBuffer) {
+								throw ImpossibleResultID("comparison of pointers that are not device or constant addresses");
+							}
+							return builder.encodeConvertPtrToU(uint64Type, pointer);
+						};
+						lhs = asAddress(lhs);
+						rhs = asAddress(rhs);
+						auto resID = builder.encodeOp(comparison, type, { lhs, rhs });
+						builder.associateExistingResultID(resID, reinterpret_cast<uintptr_t>(inst));
+						builder.setResultType(resID, type);
+						break;
+					}
 					auto operandType = *builder.reverseLookupType(llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(op1)));
 					auto operandComponent = operandType.backingType == SPIRV::Type::BackingType::Vector ? *builder.reverseLookupType(operandType.targetType) : operandType;
 					if (operandComponent.backingType == SPIRV::Type::BackingType::Boolean) {

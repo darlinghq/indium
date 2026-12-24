@@ -243,6 +243,7 @@ namespace {
 				converted.index = constant.index;
 				converted.specializationID = constant.specializationID;
 				converted.definedSpecializationID = constant.definedSpecializationID;
+				converted.componentSpecializationIDs = constant.componentSpecializationIDs;
 				functionInfo.functionConstants.push_back(std::move(converted));
 			}
 
@@ -1856,7 +1857,12 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				if (!indices.insert(constant.index).second || !names.insert(constant.name).second) {
 					return fail("function '" + name + "' has two function constants with index " + std::to_string(constant.index) + " or name '" + constant.name + "'");
 				}
-				for (auto id: { constant.specializationID, constant.definedSpecializationID }) {
+				if (constant.componentSpecializationIDs.size() > 3) {
+					return fail("function '" + name + "' has a function constant with more than 4 components");
+				}
+				std::vector<uint32_t> ids { constant.specializationID, constant.definedSpecializationID };
+				ids.insert(ids.end(), constant.componentSpecializationIDs.begin(), constant.componentSpecializationIDs.end());
+				for (auto id: ids) {
 					if (!specializationIDs.insert(id).second) {
 						return fail("function '" + name + "' uses specialization ID " + std::to_string(id) + " for two function constants");
 					}
