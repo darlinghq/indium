@@ -5252,6 +5252,12 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	bool readsWithSampler = read && argumentCount > 1 && isReadSampler(DynamicLLVM::LLVMGetOperand(inst, 1));
 	// (a gather of a depth texture has a constant before the coordinates, as the comparing sample does)
 	unsigned coordinatesIndex = (compare || gatherDepth || gatherCompare || readDepthMultisample) ? 3 : ((sample || gather || readsWithSampler) ? 2 : 1);
+	// so does a sample of a depth texture that the compiler emits; a hand-written one may go without it
+	bool depthSampleConstant = sampleDepth && !compare && argumentCount > 3
+		&& DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(argument(2))) == LLVMIntegerTypeKind && !isLLVMBoolean(DynamicLLVM::LLVMTypeOf(argument(2)));
+	if (depthSampleConstant) {
+		coordinatesIndex = 3;
+	}
 
 	// an array texture (and a cube read/write) takes the layer/face as another coordinate (a float one when sampling)
 	auto coordinates = operand(coordinatesIndex);
@@ -5392,13 +5398,32 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		// (not for cube textures), a flag that selects an explicit LOD, and that LOD.
 		bool cube = imageType.imageDimensionality == Dim::eCube;
 		unsigned lodFlagIndex = compare ? (cube ? 5 : 7) : (cube ? 3 : 5) + layerOperands;
-		if (sampleDepth && lodFlagIndex > 3 && (lodFlagIndex >= argumentCount || !DynamicLLVM::LLVMIsAConstantInt(argument(lodFlagIndex)))) {
+		if (depthSampleConstant) {
+			++lodFlagIndex;
+		} else if (sampleDepth && lodFlagIndex > 3 && (lodFlagIndex >= argumentCount || !DynamicLLVM::LLVMIsAConstantInt(argument(lodFlagIndex)))) {
 			--lodFlagIndex;
 		}
-		auto offset = cube ? nullptr : argument(lodFlagIndex - 1);
-		auto lodFlag = lodFlagIndex < argumentCount ? argument(lodFlagIndex) : nullptr;
+		// The calls end with the flag, the LOD, the minimum LOD and an integer, whatever operands come before them (a
+		// depth texture's take one more before the coordinates); where they do, that places the flag.
+		if (argumentCount >= 4) {
+			auto isKind = [&](unsigned index, LLVMTypeKind kind) { return DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(argument(index))) == kind; };
+			unsigned flag = argumentCount - 4;
+			if (isLLVMBoolean(DynamicLLVM::LLVMTypeOf(argument(flag))) && isKind(flag + 1, LLVMFloatTypeKind) && isKind(flag + 2, LLVMFloatTypeKind)
+				&& isKind(flag + 3, LLVMIntegerTypeKind) && !isLLVMBoolean(DynamicLLVM::LLVMTypeOf(argument(flag + 3)))) {
+				lodFlagIndex = flag;
+			}
+		}
+		// A sample with gradients (air.sample_*_grad) has the two gradients after the coordinates (and the layer, and
+		// the reference value), then the minimum LOD, and (not for cube textures) a flag and the offset.
+		bool gradientSample = name.find("_grad.") != name.npos;
+		unsigned gradientIndex = coordinatesIndex + 1 + layerOperands + (compare ? 1 : 0);
+		if (gradientSample && gradientIndex + (cube ? 3 : 5) > argumentCount) {
+			throw ImpossibleResultID("a sample with gradients has too few operands");
+		}
+		auto offset = cube ? nullptr : argument(gradientSample ? gradientIndex + 4 : lodFlagIndex - 1);
+		auto lodFlag = !gradientSample && lodFlagIndex < argumentCount ? argument(lodFlagIndex) : nullptr;
 		bool givenLod = (lodFlag && DynamicLLVM::LLVMIsAConstantInt(lodFlag)) ? (DynamicLLVM::LLVMConstIntGetZExtValue(lodFlag) != 0) : false;
-		bool explicitLod = givenLod || stage != Iridium::FunctionType::Fragment;
+		bool explicitLod = !gradientSample && (givenLod || stage != Iridium::FunctionType::Fragment);
 		bool hasOffset = offset && !DynamicLLVM::LLVMIsNull(offset);
 		bool constantOffset = true;
 		auto offsetID = hasOffset ? airTexelOffset(builder, offset, constantOffset) : ResultIDInvalid;
@@ -5407,9 +5432,12 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 
 		// Vulkan has no sampling with an offset that is only known at run time, so such an offset moves the coordinates
 		// instead (see offsetSampleCoordinates), by the size of the level the LOD selects.
-		bool gradients = false;
-		ResultID gradientX = ResultIDInvalid;
-		ResultID gradientY = ResultIDInvalid;
+		bool gradients = gradientSample;
+		ResultID gradientX = gradientSample ? operand(gradientIndex) : ResultIDInvalid;
+		ResultID gradientY = gradientSample ? operand(gradientIndex + 1) : ResultIDInvalid;
+		if (gradientSample && hasOffset && !constantOffset) {
+			throw ImpossibleResultID("a sample with gradients and an offset only known at run time is unsupported");
+		}
 		if (hasOffset && !constantOffset) {
 			ResultID level;
 			if (explicitLod) {
@@ -5431,7 +5459,8 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 
 		std::vector<uint32_t> arguments { sampled, coordinates };
 		if (compare) {
-			arguments.push_back(operand(3 + layerOperands));
+			// the reference value follows the coordinates and the layer
+			arguments.push_back(operand(coordinatesIndex + 1 + layerOperands));
 		}
 		// image operands: Lod = 0x2, Grad = 0x4, ConstOffset = 0x8
 		uint32_t imageOperands = (gradients ? 0x4 : (explicitLod ? 0x2 : 0)) | (constOffsetOperand ? 0x8 : 0);
