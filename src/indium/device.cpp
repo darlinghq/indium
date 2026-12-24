@@ -179,6 +179,7 @@ namespace {
 
 			functionInfo.externalFunctions = info.externalFunctions;
 			functionInfo.callsThroughAddresses = info.callsThroughAddresses;
+			functionInfo.usesResourceHeap = info.usesResourceHeap;
 
 			for (const auto& binding: info.bindings) {
 				static_assert(static_cast<uint8_t>(Iridium::TextureAccessType::Sample) == static_cast<uint8_t>(Indium::TextureAccessType::Sample));
@@ -883,6 +884,7 @@ Indium::PrivateDevice::~PrivateDevice() {
 		return;
 	}
 	_textureUploader.releaseAll();
+	_resourceHeap.reset();
 	_extendedRangeKernel.reset();
 	_timestampConvertKernel.reset();
 	// every buffer and texture holds a reference to the device, so none is left
@@ -897,6 +899,13 @@ Indium::PrivateDevice::~PrivateDevice() {
 	}
 	DynamicVK::vkDestroySemaphore(_device, _eventLoopSemaphores[0], nullptr);
 	DynamicVK::vkDestroyDevice(_device, nullptr);
+};
+
+Indium::ResourceHeap& Indium::PrivateDevice::resourceHeap() {
+	std::call_once(_resourceHeapOnce, [&]() {
+		_resourceHeap = std::make_unique<ResourceHeap>(*this);
+	});
+	return *_resourceHeap;
 };
 
 std::string Indium::PrivateDevice::name() const {
@@ -1671,10 +1680,21 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				}
 			}
 
+			std::unordered_set<size_t> argumentBufferIndices;
 			for (const auto& argumentBuffer: functionReflection.argumentBuffers) {
 				const std::string where = "argument buffer '" + argumentBuffer.name + "' of function '" + name + "'";
 
-				if (!bufferIndices.insert(argumentBuffer.index).second) {
+				// one whose memory the function reads is the Buffer binding at its index as well
+				const bool hasBuffer = std::any_of(functionReflection.bindings.begin(), functionReflection.bindings.end(), [&](const BindingDescriptor& binding) {
+					return binding.type == BindingType::Buffer && binding.index == argumentBuffer.index;
+				});
+				if (argumentBuffer.readsMemory && !hasBuffer) {
+					return fail(where + " reads its memory, but the function has no buffer at its index " + std::to_string(argumentBuffer.index));
+				}
+				if (!argumentBuffer.readsMemory && !bufferIndices.insert(argumentBuffer.index).second) {
+					return fail(where + " is at buffer index " + std::to_string(argumentBuffer.index) + ", which another buffer has");
+				}
+				if (argumentBuffer.readsMemory && !argumentBufferIndices.insert(argumentBuffer.index).second) {
 					return fail(where + " is at buffer index " + std::to_string(argumentBuffer.index) + ", which another buffer has");
 				}
 
@@ -1725,10 +1745,12 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 						}
 					} else if (member.arrayLength != 1) {
 						return fail(where + " has the pointer member '" + member.name + "' with " + std::to_string(member.arrayLength) + " elements, and a pointer member is one");
-					} else if (member.addressBlockMember >= maxBlockMembers) {
-						return fail(where + " has the pointer member '" + member.name + "' at member " + std::to_string(member.addressBlockMember) + " of the address block, which holds " + std::to_string(maxBlockMembers) + " addresses on this device");
-					} else if (!blockMembers.insert(member.addressBlockMember).second) {
-						return fail(where + " has the pointer member '" + member.name + "' at member " + std::to_string(member.addressBlockMember) + " of the address block, which another buffer has");
+					} else if (!member.addressBlockMember) {
+						// read from the argument buffer's memory
+					} else if (*member.addressBlockMember >= maxBlockMembers) {
+						return fail(where + " has the pointer member '" + member.name + "' at member " + std::to_string(*member.addressBlockMember) + " of the address block, which holds " + std::to_string(maxBlockMembers) + " addresses on this device");
+					} else if (!blockMembers.insert(*member.addressBlockMember).second) {
+						return fail(where + " has the pointer member '" + member.name + "' at member " + std::to_string(*member.addressBlockMember) + " of the address block, which another buffer has");
 					}
 
 				}

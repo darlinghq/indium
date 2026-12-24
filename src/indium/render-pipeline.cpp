@@ -112,10 +112,15 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 		}
 	}
 
+	for (const auto& function: { _vertexFunction, _fragmentFunction }) {
+		_usesResourceHeap = _usesResourceHeap || (function && function->functionInfo().usesResourceHeap);
+	}
+	auto setLayouts = pipelineSetLayouts(*_privateDevice, _descriptorSetLayouts.layouts.data(), _descriptorSetLayouts.layouts.size(), _usesResourceHeap);
+
 	VkPipelineLayoutCreateInfo layoutCreateInfo {};
 	layoutCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-	layoutCreateInfo.setLayoutCount = _descriptorSetLayouts.layouts.size();
-	layoutCreateInfo.pSetLayouts = _descriptorSetLayouts.layouts.data();
+	layoutCreateInfo.setLayoutCount = setLayouts.size();
+	layoutCreateInfo.pSetLayouts = setLayouts.data();
 
 	// the per-draw texture flags of the functions that read them (see FunctionReflection::textureFlags)
 	std::vector<VkPushConstantRange> pushRanges;

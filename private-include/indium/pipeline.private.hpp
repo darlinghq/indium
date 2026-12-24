@@ -6,8 +6,32 @@
 
 #include <array>
 #include <set>
+#include <stdexcept>
+#include <vector>
 
 namespace Indium {
+	/**
+	 * The descriptor set layouts of a pipeline whose functions' own sets have the layouts `own`, followed by the
+	 * resource heap's set (Iridium::resourceHeapSet) when a function `usesHeap`; an empty layout fills each set in
+	 * between. Throws when the device cannot have the heap.
+	 */
+	inline std::vector<VkDescriptorSetLayout> pipelineSetLayouts(PrivateDevice& device, const VkDescriptorSetLayout* own, size_t count, bool usesHeap) {
+		std::vector<VkDescriptorSetLayout> layouts(own, own + count);
+		if (!usesHeap) {
+			return layouts;
+		}
+		auto& heap = device.resourceHeap();
+		auto heapLayout = heap.layout();
+		if (heapLayout == VK_NULL_HANDLE) {
+			throw std::invalid_argument("The function reads textures or samplers from an argument buffer, which needs the resource heap, and " + heap.unavailableReason());
+		}
+		while (layouts.size() < Iridium::resourceHeapSet) {
+			layouts.push_back(heap.emptyLayout());
+		}
+		layouts.push_back(heapLayout);
+		return layouts;
+	}
+
 	template<size_t count>
 	struct DescriptorSetLayouts {
 	private:
