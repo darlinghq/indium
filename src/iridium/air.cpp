@@ -4503,9 +4503,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::FrontFacing) } });
 			builder.referenceGlobalVariable(var);
 			auto load = builder.encodeLoad(boolType, var);
+			// The SPIR-V builtin is a boolean. A function can declare the argument as a wider integer (a bool in memory
+			// is a byte), and then uses it as one, so the value is converted to 1 or 0 of that type.
+			auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
+			auto valueType = boolType;
+			if (DynamicLLVM::LLVMGetTypeKind(parameterType) == LLVMIntegerTypeKind && DynamicLLVM::LLVMGetIntTypeWidth(parameterType) > 1) {
+				valueType = llvmTypeToSPIRVType(builder, parameterType);
+				load = builder.encodeOp(SPIRV::Opcode::Select, valueType, { load, integerConstantOfType(builder, valueType, 1), integerConstantOfType(builder, valueType, 0) });
+			} else if (DynamicLLVM::LLVMGetTypeKind(parameterType) != LLVMIntegerTypeKind) {
+				throw ImpossibleResultID("front_facing must be a bool");
+			}
 			_parameterIDs.push_back(load);
 			builder.associateExistingResultID(load, llparamVal);
-			builder.setResultType(load, boolType);
+			builder.setResultType(load, valueType);
 		} else if (kind == "air.point_coord") {
 			// the position of the fragment within the point being rasterized, [[point_coord]] in MSL: a float2
 			auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
