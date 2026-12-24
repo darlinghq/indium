@@ -1,6 +1,8 @@
 #include <optional>
+#include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <iridium/air.hpp>
 #include <iridium/bits.hpp>
 #include <iridium/spirv.hpp>
@@ -1842,6 +1844,64 @@ static void emitMemcpy(
 	}
 
 	throw ImpossibleResultID("Unsupported llvm.memcpy storage class or size");
+}
+
+static Iridium::SPIRV::ResultID integerConstantOfType(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID typeID, int64_t value);
+
+// The bits of a scalar or vector of `typeID` whose every byte is `byte` (an 8-bit integer value): the byte widened
+// and multiplied by 0x01...01 in an unsigned integer of the scalar's width, reinterpreted as the scalar type.
+static Iridium::SPIRV::ResultID repeatedByteValue(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID typeID, Iridium::SPIRV::ResultID byte) {
+	using namespace Iridium::SPIRV;
+	auto info = *builder.reverseLookupType(typeID);
+	if (info.backingType == Type::BackingType::Vector) {
+		auto element = repeatedByteValue(builder, info.targetType, byte);
+		return builder.encodeOp(Opcode::CompositeConstruct, typeID, std::vector<uint32_t>(info.entryCount, element));
+	}
+	auto width = info.scalarWidth;
+	auto unsignedType = builder.declareType(Type(Type::IntegerTag {}, width, false));
+	auto byteType = builder.declareType(Type(Type::IntegerTag {}, 8, false));
+	auto unsignedByte = builder.lookupResultType(byte) == byteType ? byte : builder.encodeBitcast(byteType, byte);
+	ResultID bits = unsignedByte;
+	if (width > 8) {
+		uint64_t ones = 0;
+		for (unsigned i = 0; i < width / 8; ++i) {
+			ones = (ones << 8) | 1;
+		}
+		bits = builder.encodeArithBinop(Opcode::IMul, unsignedType, builder.encodeOp(Opcode::UConvert, unsignedType, { unsignedByte }), integerConstantOfType(builder, unsignedType, static_cast<int64_t>(ones)));
+	}
+	return unsignedType == typeID ? bits : builder.encodeBitcast(typeID, bits);
+}
+
+// Lowers a constant-length llvm.memset: every byte of `bytes` from `dstID` is set to `byte` (an 8-bit value). In
+// local and threadgroup memory, whose objects have types, each leaf the range covers is stored whole (the range must
+// end on a leaf boundary, as a memcpy's must); a zero fill stores null values. Device memory is written in words when
+// the pointer's promise (`dstAlign`, 0 for none) and the length allow it, else byte by byte.
+static void emitMemset(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID dstID, Iridium::SPIRV::ResultID byte, bool zero, uint64_t bytes, uint64_t dstAlign) {
+	using namespace Iridium::SPIRV;
+	auto dstTypeOpt = builder.reverseLookupType(builder.lookupResultType(dstID));
+	if (!dstTypeOpt || dstTypeOpt->backingType != Type::BackingType::Pointer) {
+		throw ImpossibleResultID("llvm.memset pointer operand has no recorded type");
+	}
+	auto dstSC = dstTypeOpt->pointerStorageClass;
+	if (dstSC == StorageClass::PhysicalStorageBuffer) {
+		bool words = bytes % 4 == 0 && (dstAlign == 0 || dstAlign % 4 == 0);
+		auto unitType = builder.declareType(Type(Type::IntegerTag {}, words ? 32 : 8, false));
+		auto unitPtrType = builder.declareType(Type(Type::PointerTag {}, StorageClass::PhysicalStorageBuffer, unitType, 8));
+		auto value = zero ? integerConstantOfType(builder, unitType, 0) : repeatedByteValue(builder, unitType, byte);
+		uint64_t unit = words ? 4 : 1;
+		for (uint64_t offset = 0; offset < bytes; offset += unit) {
+			builder.encodeStore(offsetPhysicalPointer(builder, dstID, unitPtrType, offset), value, static_cast<uint8_t>(unit));
+		}
+		return;
+	}
+	if (!isLogicalStorageClass(dstSC)) {
+		throw ImpossibleResultID("Unsupported llvm.memset storage class");
+	}
+	for (const auto& leaf: gatherValidatedMemcpyLeaves(builder, dstTypeOpt->targetType, bytes)) {
+		auto pointer = accessLogicalLeaf(builder, dstID, dstSC, leaf);
+		auto value = zero ? builder.declareNullValue(leaf.typeID) : repeatedByteValue(builder, leaf.typeID, byte);
+		builder.encodeStore(pointer, value, 0);
+	}
 }
 
 // The type of every pointer into device or constant memory: buffer arguments, getelementptr results and addresses
@@ -4022,6 +4082,54 @@ static Iridium::SPIRV::ResultID encodeBitCount(Iridium::SPIRV::Builder& builder,
 
 // Translates the AIR math, relational, conversion and derivative intrinsics that map directly onto a
 // SPIR-V or GLSL.std.450 instruction. Returns false when `name` is not one of them.
+// Saturating integer addition and subtraction (MSL's addsat and subsat, LLVM's llvm.[us](add|sub).sat): the
+// wrapped result, or the type's limit in the direction the exact result left the range. `type` is a scalar or
+// vector integer type; the operands have it.
+static Iridium::SPIRV::ResultID encodeSaturatingAddSub(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID type, bool isSigned, bool subtract, Iridium::SPIRV::ResultID lhs, Iridium::SPIRV::ResultID rhs) {
+	using namespace Iridium::SPIRV;
+	auto info = *builder.reverseLookupType(type);
+	bool vector = info.backingType == Type::BackingType::Vector;
+	auto scalarInfo = vector ? *builder.reverseLookupType(info.targetType) : info;
+	auto width = scalarInfo.scalarWidth;
+	auto boolScalar = builder.declareType(Type(Type::BooleanTag {}));
+	auto boolType = vector ? builder.declareType(Type(Type::VectorTag {}, info.entryCount, boolScalar)) : boolScalar;
+	auto zero = integerConstantOfType(builder, type, 0);
+	auto value = builder.encodeArithBinop(subtract ? Opcode::ISub : Opcode::IAdd, type, lhs, rhs);
+	if (!isSigned) {
+		// the subtrahend is the larger, or the sum wrapped around (it is less than an operand)
+		if (subtract) {
+			auto under = builder.encodeOp(Opcode::ULessThan, boolType, { lhs, rhs });
+			return builder.encodeOp(Opcode::Select, type, { under, zero, value });
+		}
+		auto over = builder.encodeOp(Opcode::ULessThan, boolType, { value, lhs });
+		return builder.encodeOp(Opcode::Select, type, { over, integerConstantOfType(builder, type, -1), value });
+	}
+	// signed: a sum of operands of one sign, or a difference of operands of different signs, whose result has the
+	// other sign has overflowed, towards the sign of the left operand
+	auto signs = subtract
+		? builder.encodeArithBinop(Opcode::BitwiseAnd, type, builder.encodeArithBinop(Opcode::BitwiseXor, type, lhs, rhs), builder.encodeArithBinop(Opcode::BitwiseXor, type, lhs, value))
+		: builder.encodeArithBinop(Opcode::BitwiseAnd, type, builder.encodeArithBinop(Opcode::BitwiseXor, type, lhs, value), builder.encodeArithBinop(Opcode::BitwiseXor, type, rhs, value));
+	auto overflow = builder.encodeOp(Opcode::SLessThan, boolType, { signs, zero });
+	auto negative = builder.encodeOp(Opcode::SLessThan, boolType, { lhs, zero });
+	auto maximum = static_cast<int64_t>((uint64_t(1) << (width - 1)) - 1);
+	auto limit = builder.encodeOp(Opcode::Select, type, { negative, integerConstantOfType(builder, type, -maximum - 1), integerConstantOfType(builder, type, maximum) });
+	return builder.encodeOp(Opcode::Select, type, { overflow, limit, value });
+}
+
+// The magnitude of the difference of two integers (MSL's absdiff), which always fits the unsigned type of their
+// width: the larger minus the smaller, with wrapping.
+static Iridium::SPIRV::ResultID encodeAbsoluteDifference(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID type, bool isSigned, Iridium::SPIRV::ResultID lhs, Iridium::SPIRV::ResultID rhs) {
+	using namespace Iridium::SPIRV;
+	auto info = *builder.reverseLookupType(type);
+	bool vector = info.backingType == Type::BackingType::Vector;
+	auto boolScalar = builder.declareType(Type(Type::BooleanTag {}));
+	auto boolType = vector ? builder.declareType(Type(Type::VectorTag {}, info.entryCount, boolScalar)) : boolScalar;
+	auto greater = builder.encodeOp(isSigned ? Opcode::SGreaterThan : Opcode::UGreaterThan, boolType, { lhs, rhs });
+	auto forward = builder.encodeArithBinop(Opcode::ISub, type, lhs, rhs);
+	auto backward = builder.encodeArithBinop(Opcode::ISub, type, rhs, lhs);
+	return builder.encodeOp(Opcode::Select, type, { greater, forward, backward });
+}
+
 static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID type, Iridium::SPIRV::ResultID& resID) {
 	using namespace Iridium::SPIRV;
 
@@ -4412,6 +4520,14 @@ static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef
 			}
 			return true;
 		}
+		if (fn == "abs_diff") {
+			resID = encodeAbsoluteDifference(builder, type, isSigned, operand(0), operand(1));
+			return true;
+		}
+		if (fn == "add_sat" || fn == "sub_sat") {
+			resID = encodeSaturatingAddSub(builder, type, isSigned, fn == "sub_sat", operand(0), operand(1));
+			return true;
+		}
 		if (fn == "abs") {
 			// the absolute value of an unsigned number is the number itself
 			resID = isSigned ? builder.encodeGLSLOp(GLSLOpcode::SAbs, type, { operand(0) }) : operand(0);
@@ -4675,6 +4791,14 @@ static bool translateOverflowIntrinsic(Iridium::SPIRV::Builder& builder, LLVMVal
 	using namespace Iridium::SPIRV;
 
 	auto parts = splitAirName(name);
+	// llvm.[us](add|sub).sat.<type>: the saturating forms
+	if (parts.size() == 4 && parts[0] == "llvm" && parts[2] == "sat"
+		&& (parts[1] == "uadd" || parts[1] == "usub" || parts[1] == "sadd" || parts[1] == "ssub")) {
+		auto lhs = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 0));
+		auto rhs = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 1));
+		resID = encodeSaturatingAddSub(builder, type, parts[1][0] == 's', parts[1].substr(1) == "sub", lhs, rhs);
+		return true;
+	}
 	if (parts.size() != 5 || parts[0] != "llvm" || parts[2] != "with" || parts[3] != "overflow") {
 		return false;
 	}
@@ -5002,14 +5126,201 @@ static Iridium::SPIRV::ResultID offsetLevel(Iridium::SPIRV::Builder& builder, Ir
 	return builder.encodeGLSLOp(GLSLOpcode::SClamp, int32Type, { rounded, builder.declareConstantScalar<int32_t>(0), last });
 }
 
+// The image type of a texture of the class `textureClassName` (texture2d, depth2d_array, texture_buffer, ...) with
+// texels of `sampleTypeName` (float, half, int, ...), accessed as `accessType` says.
+static Iridium::SPIRV::ResultID textureImageType(Iridium::SPIRV::Builder& builder, std::string_view textureClassName, std::string_view sampleTypeName, Iridium::TextureAccessType accessType) {
+	using Iridium::TextureAccessType;
+	bool texelBuffer = textureClassName == "texture_buffer";
+	Iridium::SPIRV::ResultID fakeSampleType = Iridium::SPIRV::ResultIDInvalid;
+	Iridium::SPIRV::ResultID realSampleType = Iridium::SPIRV::ResultIDInvalid;
+	Iridium::SPIRV::Dim dimensionality;
+
+	// TODO: find a better way to do this than just matching different strings
+	if (sampleTypeName == "half") {
+		// WORKAROUND: Vulkan doesn't support 16-bit samplers. not sure why the hell it doesn't when most every other graphics
+		//             API does, but it doesn't. so, we work around this by sampling as a 32-bit float and converting to a 16-bit one.
+		fakeSampleType = builder.declareType(Iridium::SPIRV::Type(Iridium::SPIRV::Type::FloatTag {}, 32));
+		realSampleType = builder.declareType(Iridium::SPIRV::Type(Iridium::SPIRV::Type::FloatTag {}, 16));
+	} else if (sampleTypeName == "float") {
+		fakeSampleType = builder.declareType(Iridium::SPIRV::Type(Iridium::SPIRV::Type::FloatTag {}, 32));
+		realSampleType = fakeSampleType;
+	} else if (sampleTypeName == "int" || sampleTypeName == "uint") {
+		fakeSampleType = builder.declareType(Iridium::SPIRV::Type(Iridium::SPIRV::Type::IntegerTag {}, 32, sampleTypeName == "int"));
+		realSampleType = fakeSampleType;
+	} else if (sampleTypeName == "short" || sampleTypeName == "ushort") {
+		// Vulkan images have 32-bit integer sampled types only; 16-bit texels are converted (see convertTexel)
+		fakeSampleType = builder.declareType(Iridium::SPIRV::Type(Iridium::SPIRV::Type::IntegerTag {}, 32, sampleTypeName == "short"));
+		realSampleType = builder.declareType(Iridium::SPIRV::Type(Iridium::SPIRV::Type::IntegerTag {}, 16, sampleTypeName == "short"));
+	} else {
+		throw ImpossibleResultID("unsupported texture sample type " + std::string(sampleTypeName));
+	}
+
+	// depth textures declare the same dimensions as the color ones
+	bool isDepth = textureClassName.substr(0, 5) == "depth";
+	std::string colorClassName(textureClassName);
+	if (isDepth) {
+		colorClassName.replace(0, 5, "texture");
+	}
+
+	// TODO: same here (find a better way...)
+	bool isArrayed = false;
+	bool isMultisampled = false;
+	if (colorClassName == "texture2d") {
+		dimensionality = Iridium::SPIRV::Dim::e2D;
+	} else if (colorClassName == "texture2d_ms") {
+		dimensionality = Iridium::SPIRV::Dim::e2D;
+		isMultisampled = true;
+	} else if (colorClassName == "texture2d_ms_array") {
+		dimensionality = Iridium::SPIRV::Dim::e2D;
+		isArrayed = true;
+		isMultisampled = true;
+	} else if (colorClassName == "texture2d_array") {
+		dimensionality = Iridium::SPIRV::Dim::e2D;
+		isArrayed = true;
+	} else if (colorClassName == "texturecube") {
+		if (accessType == TextureAccessType::Fetch) {
+			dimensionality = Iridium::SPIRV::Dim::e2D;
+			isArrayed = true;
+		} else {
+			dimensionality = Iridium::SPIRV::Dim::eCube;
+		}
+	} else if (colorClassName == "texturecube_array") {
+		if (accessType == TextureAccessType::Fetch) {
+			dimensionality = Iridium::SPIRV::Dim::e2D;
+			isArrayed = true;
+		} else {
+			dimensionality = Iridium::SPIRV::Dim::eCube;
+			isArrayed = true;
+		}
+	} else if (colorClassName == "texture1d") {
+		dimensionality = Iridium::SPIRV::Dim::e1D;
+	} else if (colorClassName == "texture1d_array") {
+		dimensionality = Iridium::SPIRV::Dim::e1D;
+		isArrayed = true;
+	} else if (colorClassName == "texture3d") {
+		dimensionality = Iridium::SPIRV::Dim::e3D;
+	} else if (texelBuffer) {
+		dimensionality = Iridium::SPIRV::Dim::eBuffer;
+	} else {
+		// any other class
+		throw std::runtime_error(std::string("unsupported texture class ") + std::string(textureClassName));
+	}
+
+	bool isSampledImage = accessType == TextureAccessType::Sample || accessType == TextureAccessType::Fetch;
+	return builder.declareType(Iridium::SPIRV::Type(Iridium::SPIRV::Type::ImageTag {}, fakeSampleType, realSampleType, dimensionality, isDepth ? 1 : 2, isArrayed, isMultisampled, isSampledImage ? 1 : 2, Iridium::SPIRV::ImageFormat::Unknown));
+}
+
+// What a texture intrinsic `name` does to its texture (operand 0), as far as the view of a texture it needs depends on
+// it: Sample also stands for a gather, a level-of-detail calculation and a size query.
+enum class TextureIntrinsicKind { None, Sample, Read, Write, Query };
+
+// The kind of the texture intrinsic `name`, and in `rest` what follows its operation: the texture class with the
+// texel type (as in "2d_array.u.v4i16"), after "texture_" or "depth_", which `depth` tells.
+static TextureIntrinsicKind textureIntrinsicKind(std::string_view name, std::string_view& rest, bool& depth) {
+	static const struct { std::string_view prefix; TextureIntrinsicKind kind; } operations[] = {
+		{ "air.sample_compare_", TextureIntrinsicKind::Sample }, { "air.sample_", TextureIntrinsicKind::Sample },
+		{ "air.gather_compare_", TextureIntrinsicKind::Sample }, { "air.gather_", TextureIntrinsicKind::Sample },
+		{ "air.calculate_clamped_lod_", TextureIntrinsicKind::Sample }, { "air.calculate_unclamped_lod_", TextureIntrinsicKind::Sample },
+		{ "air.read_", TextureIntrinsicKind::Read }, { "air.write_", TextureIntrinsicKind::Write },
+		{ "air.get_width_", TextureIntrinsicKind::Query }, { "air.get_height_", TextureIntrinsicKind::Query },
+		{ "air.get_depth_", TextureIntrinsicKind::Query }, { "air.get_array_size_", TextureIntrinsicKind::Query },
+		{ "air.get_num_samples_", TextureIntrinsicKind::Query }, { "air.get_num_mip_levels_", TextureIntrinsicKind::Query },
+		{ "air.is_null_", TextureIntrinsicKind::Query },
+	};
+	for (const auto& operation: operations) {
+		if (name.substr(0, operation.prefix.size()) != operation.prefix) {
+			continue;
+		}
+		auto afterOperation = name.substr(operation.prefix.size());
+		for (std::string_view classPrefix: { "texture_", "depth_" }) {
+			if (afterOperation.substr(0, classPrefix.size()) == classPrefix) {
+				rest = afterOperation.substr(classPrefix.size());
+				depth = classPrefix == "depth_";
+				return operation.kind;
+			}
+		}
+	}
+	return TextureIntrinsicKind::None;
+}
+
+// The image type through which the texture intrinsic call `call` (named `name`) accesses a texture that comes from the
+// resource heap, as the member of an argument buffer, and the binding of the heap whose views have that type. The
+// call's name says the class of the texture and the type of its texels, and how it accesses it; a read or a write
+// says the texture's access qualifier in its last operand (1 read, 2 write, 3 read_write). A size query names no
+// access: `writtenElsewhere` says whether the texture it queries is written, so a storage view.
+static void heapTextureAccess(Iridium::SPIRV::Builder& builder, LLVMValueRef call, std::string_view name, bool writtenElsewhere, Iridium::SPIRV::ResultID& imageType, Iridium::ResourceHeapBinding& binding) {
+	using Iridium::TextureAccessType;
+	std::string_view rest;
+	bool depth = false;
+	auto kind = textureIntrinsicKind(name, rest, depth);
+	if (kind == TextureIntrinsicKind::None) {
+		throw ImpossibleResultID("a texture from an argument buffer is used by " + std::string(name) + ", which is not a texture intrinsic");
+	}
+
+	// "2d_array.u.v4i16": the class, then the sign and the type of the texels
+	auto dot = rest.find('.');
+	auto classPart = rest.substr(0, dot);
+	std::string_view signToken;
+	std::string_view typeToken;
+	while (dot != rest.npos) {
+		auto next = rest.find('.', dot + 1);
+		auto token = rest.substr(dot + 1, next == rest.npos ? rest.npos : next - dot - 1);
+		if (token == "s" || token == "u") {
+			signToken = token;
+		} else {
+			typeToken = token;
+		}
+		dot = next;
+	}
+	if (classPart == "buffer_1d") {
+		throw ImpossibleResultID("a texture_buffer from an argument buffer is not supported");
+	}
+	std::string className = std::string(depth ? "depth" : "texture") + std::string(classPart);
+
+	std::string_view sampleType = "float";
+	if (!typeToken.empty()) {
+		auto scalar = typeToken.substr(typeToken[0] == 'v' ? typeToken.find_first_not_of("v0123456789") : 0);
+		if (scalar == "f16") {
+			sampleType = "half";
+		} else if (scalar == "i32") {
+			sampleType = signToken == "u" ? "uint" : "int";
+		} else if (scalar == "i16") {
+			sampleType = signToken == "u" ? "ushort" : "short";
+		} else if (scalar != "f32") {
+			throw ImpossibleResultID("a texture from an argument buffer is accessed with texels of type " + std::string(typeToken) + " (" + std::string(name) + ")");
+		}
+	}
+
+	auto accessType = TextureAccessType::Sample;
+	if (kind == TextureIntrinsicKind::Write) {
+		accessType = TextureAccessType::Write;
+	} else if (kind == TextureIntrinsicKind::Read) {
+		// read(texture, ..., access): read_write textures are storage images, the others are read by coordinates
+		auto argumentCount = DynamicLLVM::LLVMGetNumOperands(call) - 1;
+		auto access = argumentCount > 0 ? DynamicLLVM::LLVMGetOperand(call, argumentCount - 1) : nullptr;
+		bool readWrite = access && DynamicLLVM::LLVMIsAConstantInt(access) && DynamicLLVM::LLVMConstIntGetZExtValue(access) == 3;
+		accessType = readWrite ? TextureAccessType::ReadWrite : TextureAccessType::Fetch;
+	} else if (kind == TextureIntrinsicKind::Query && writtenElsewhere) {
+		accessType = TextureAccessType::ReadWrite;
+	}
+
+	imageType = textureImageType(builder, className, sampleType, accessType);
+	binding = accessType == TextureAccessType::Sample ? Iridium::ResourceHeapBinding::SampledImages
+		: accessType == TextureAccessType::Fetch ? Iridium::ResourceHeapBinding::FetchImages
+		: Iridium::ResourceHeapBinding::StorageImages;
+}
+
 // The number of images a storage texture is bound as when it is written at a level only known at run time: the
 // most levels a Metal texture has (a 16384-texel texture has 15).
 static constexpr uint32_t storageLevelArraySize = 16;
 
 // Translates the AIR texture intrinsics: sampling (with or without a depth comparison), gathers, reads, writes and size
 // queries. Returns false when `name` is not one of them. `samplerFor` resolves a sampler operand (a constant sampler has no value of its own).
-template<typename SamplerFor, typename IsReadSampler>
-static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID resultType, Iridium::FunctionType stage, SamplerFor&& samplerFor, IsReadSampler&& isReadSampler, Iridium::SPIRV::ResultID& resID) {
+// `heapTextureFor` gives the pointer to a texture that comes from the resource heap, or ResultIDInvalid for one that is an
+// argument; `isNonUniform` says whether a pointer to a texture or sampler is an element of the heap chosen by a value that
+// may differ between invocations, so that what is loaded through it is decorated NonUniform.
+template<typename SamplerFor, typename IsReadSampler, typename HeapTextureFor, typename IsNonUniform>
+static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID resultType, Iridium::FunctionType stage, SamplerFor&& samplerFor, IsReadSampler&& isReadSampler, HeapTextureFor&& heapTextureFor, IsNonUniform&& isNonUniform, Iridium::SPIRV::ResultID& resID) {
 	using namespace Iridium::SPIRV;
 
 	bool compare = name.substr(0, 25) == "air.sample_compare_depth_";
@@ -5054,6 +5365,15 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		return llvmValueToResultID(builder, argument(i));
 	};
 
+	// what is loaded through an element of the resource heap that differs between invocations is NonUniform
+	bool nonUniformAccess = false;
+	auto markNonUniform = [&](ResultID value) {
+		if (nonUniformAccess) {
+			builder.addDecoration(value, Decoration { DecorationType::NonUniform, {} });
+		}
+		return value;
+	};
+
 	auto loadSampler = [&](LLVMValueRef value) {
 		auto samplerPointer = samplerFor(value);
 		auto samplerType = builder.declareType(Type(Type::SamplerTag {}));
@@ -5061,10 +5381,16 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		if (!pointerType || pointerType->backingType != Type::BackingType::Pointer || pointerType->targetType != samplerType) {
 			throw ImpossibleResultID("sampler operand is not a sampler argument");
 		}
-		return builder.encodeLoad(samplerType, samplerPointer);
+		nonUniformAccess = nonUniformAccess || isNonUniform(samplerPointer);
+		return markNonUniform(builder.encodeLoad(samplerType, samplerPointer));
 	};
 
-	auto texturePointer = operand(0);
+	auto texturePointer = heapTextureFor(argument(0));
+	if (texturePointer == ResultIDInvalid) {
+		texturePointer = operand(0);
+	} else {
+		nonUniformAccess = isNonUniform(texturePointer);
+	}
 	auto pointerType = builder.reverseLookupType(builder.lookupResultType(texturePointer));
 	if (!pointerType || pointerType->backingType != Type::BackingType::Pointer) {
 		throw ImpossibleResultID("texture operand is not a texture argument");
@@ -5085,7 +5411,7 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	auto imageTypeID = pointerType->targetType;
 	auto imageType = *builder.reverseLookupType(imageTypeID);
 	// the image to access: for an array of levels it is chosen by the level, below
-	auto image = levelArray ? ResultIDInvalid : builder.encodeLoad(imageTypeID, texturePointer);
+	auto image = levelArray ? ResultIDInvalid : markNonUniform(builder.encodeLoad(imageTypeID, texturePointer));
 	// the image of a level of an array of levels, by a 32-bit index
 	auto levelImageAt = [&](ResultID index) {
 		auto elementPointerType = builder.declareType(Type(Type::PointerTag {}, pointerType->pointerStorageClass, imageTypeID, 8));
@@ -5350,7 +5676,7 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		}
 		auto sampler = loadSampler(argument(1));
 		auto sampledType = builder.declareType(Type(Type::SampledImageTag {}, imageTypeID));
-		auto sampled = builder.encodeSampledImage(sampledType, image, sampler);
+		auto sampled = markNonUniform(builder.encodeSampledImage(sampledType, image, sampler));
 
 		std::vector<uint32_t> arguments { sampled, coordinates };
 		if (gatherCompare) {
@@ -5386,7 +5712,7 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		} else if (sample) {
 		auto sampler = loadSampler(argument(1));
 		auto sampledType = builder.declareType(Type(Type::SampledImageTag {}, imageTypeID));
-		auto sampled = builder.encodeSampledImage(sampledType, image, sampler);
+		auto sampled = markNonUniform(builder.encodeSampledImage(sampledType, image, sampler));
 
 		// The operands that follow the coordinates (and the layer, or the depth reference) are an offset
 		// (not for cube textures), a flag that selects an explicit LOD, and that LOD.
@@ -5694,7 +6020,8 @@ static std::optional<Iridium::ArgumentInfo> airArgumentInfo(LLVMValueRef paramet
 
 	Iridium::ArgumentInfo argument;
 	auto kind = llvmMDStringToStringView(info[1]);
-	if (kind == "air.buffer") {
+	// an argument buffer (air.indirect_buffer) is a buffer whose memory the function reads, see analyze()
+	if (kind == "air.buffer" || kind == "air.indirect_buffer") {
 		argument.type = Iridium::BindingType::Buffer;
 	} else if (kind == "air.texture") {
 		argument.type = Iridium::BindingType::Texture;
@@ -6283,7 +6610,10 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 		auto kind = airParameterKind(parameterInfo);
 
-		if (kind == "air.buffer") {
+		// An argument buffer (air.indirect_buffer) is passed like any other buffer, by its address: the function
+		// reads its members from memory. Constants are inline, a pointer member is an address, and a texture or
+		// sampler member holds the resource's ID, which names it in the resource heap (see heapTexturePointer).
+		if (kind == "air.buffer" || kind == "air.indirect_buffer") {
 			++bufferCount;
 		}
 	}
@@ -6303,10 +6633,10 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			auto kind = airParameterKind(parameterInfo);
 
-			if (kind == "air.buffer") {
+			if (kind == "air.buffer" || kind == "air.indirect_buffer") {
 				auto typeNameNode = findAIMDValue(parameterOperand, "air.arg_type_name");
 				if (!typeNameNode) {
-					throw ImpossibleResultID("air.buffer descriptor has no air.arg_type_name");
+					throw ImpossibleResultID(std::string(kind) + " descriptor has no air.arg_type_name");
 				}
 				auto typeName = llvmMDStringToStringView(typeNameNode);
 				std::string_view base;
@@ -6377,7 +6707,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			_parameterIDs.push_back(value);
 			builder.associateExistingResultID(value, llparamVal);
 			builder.setResultType(value, type);
-		} else if (kind == "air.buffer") {
+		} else if (kind == "air.buffer" || kind == "air.indirect_buffer") {
 			// find the location index info
 			size_t infoIdx = 0;
 			for (; infoIdx < parameterInfo.size(); ++infoIdx) {
@@ -6800,83 +7130,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			bool levelArray = !texelBuffer && (accessType == TextureAccessType::Write || accessType == TextureAccessType::ReadWrite) && dynamicLevelTextures.count(DynamicLLVM::LLVMGetParam(_function, i)) != 0;
 			funcInfo.bindings.push_back(BindingInfo { BindingType::Texture, bindingIndex, internalBindingIndex, accessType, 0, texelBuffer, levelArray ? storageLevelArraySize : 1 });
 
-			SPIRV::ResultID fakeSampleType = SPIRV::ResultIDInvalid;
-			SPIRV::ResultID realSampleType = SPIRV::ResultIDInvalid;
-			SPIRV::Dim dimensionality;
-
-			// TODO: find a better way to do this than just matching different strings
-			if (sampleTypeName == "half") {
-				// WORKAROUND: Vulkan doesn't support 16-bit samplers. not sure why the hell it doesn't when most every other graphics
-				//             API does, but it doesn't. so, we work around this by sampling as a 32-bit float and converting to a 16-bit one.
-				fakeSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::FloatTag {}, 32));
-				realSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::FloatTag {}, 16));
-			} else if (sampleTypeName == "float") {
-				fakeSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::FloatTag {}, 32));
-				realSampleType = fakeSampleType;
-			} else if (sampleTypeName == "int" || sampleTypeName == "uint") {
-				fakeSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, sampleTypeName == "int"));
-				realSampleType = fakeSampleType;
-			} else if (sampleTypeName == "short" || sampleTypeName == "ushort") {
-				// Vulkan images have 32-bit integer sampled types only; 16-bit texels are converted (see convertTexel)
-				fakeSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, sampleTypeName == "short"));
-				realSampleType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 16, sampleTypeName == "short"));
-			} else {
-				throw ImpossibleResultID("unsupported texture sample type " + std::string(sampleTypeName));
-			}
-
-			// depth textures declare the same dimensions as the color ones
-			bool isDepth = textureClassName.substr(0, 5) == "depth";
-			std::string colorClassName(textureClassName);
-			if (isDepth) {
-				colorClassName.replace(0, 5, "texture");
-			}
-
-			// TODO: same here (find a better way...)
-			bool isArrayed = false;
-			bool isMultisampled = false;
-			if (colorClassName == "texture2d") {
-				dimensionality = SPIRV::Dim::e2D;
-			} else if (colorClassName == "texture2d_ms") {
-				dimensionality = SPIRV::Dim::e2D;
-				isMultisampled = true;
-			} else if (colorClassName == "texture2d_ms_array") {
-				dimensionality = SPIRV::Dim::e2D;
-				isArrayed = true;
-				isMultisampled = true;
-			} else if (colorClassName == "texture2d_array") {
-				dimensionality = SPIRV::Dim::e2D;
-				isArrayed = true;
-			} else if (colorClassName == "texturecube") {
-				if (accessType == TextureAccessType::Fetch) {
-					dimensionality = SPIRV::Dim::e2D;
-					isArrayed = true;
-				} else {
-					dimensionality = SPIRV::Dim::eCube;
-				}
-			} else if (colorClassName == "texturecube_array") {
-				if (accessType == TextureAccessType::Fetch) {
-					dimensionality = SPIRV::Dim::e2D;
-					isArrayed = true;
-				} else {
-					dimensionality = SPIRV::Dim::eCube;
-					isArrayed = true;
-				}
-			} else if (colorClassName == "texture1d") {
-				dimensionality = SPIRV::Dim::e1D;
-			} else if (colorClassName == "texture1d_array") {
-				dimensionality = SPIRV::Dim::e1D;
-				isArrayed = true;
-			} else if (colorClassName == "texture3d") {
-				dimensionality = SPIRV::Dim::e3D;
-			} else if (texelBuffer) {
-				dimensionality = SPIRV::Dim::eBuffer;
-			} else {
-				// any other class
-				throw std::runtime_error(std::string("unsupported texture class ") + std::string(textureClassName));
-			}
-
-			bool isSampledImage = accessType == TextureAccessType::Sample || accessType == TextureAccessType::Fetch;
-			auto imageType = builder.declareType(SPIRV::Type(SPIRV::Type::ImageTag {}, fakeSampleType, realSampleType, dimensionality, isDepth ? 1 : 2, isArrayed, isMultisampled, isSampledImage ? 1 : 2, SPIRV::ImageFormat::Unknown));
+			auto imageType = textureImageType(builder, textureClassName, sampleTypeName, accessType);
 			auto declaredType = imageType;
 			if (levelArray) {
 				// an array of opaque images has no layout
@@ -7158,6 +7412,107 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			}
 		}
 	}
+
+	// Textures and samplers that are members of an argument buffer are loaded from its memory: the member holds the
+	// resource's ID (gpuResourceID), whose low 32 bits are its element of the resource heap (see resourceHeapSet). The
+	// loads whose value a texture intrinsic takes as its texture or its sampler are found here; each becomes the element
+	// it names, masked to the size of the heap, and each intrinsic accesses the heap's view of the type it needs there.
+	std::unordered_set<LLVMValueRef> heapTextureLoads;
+	std::unordered_set<LLVMValueRef> heapSamplerLoads;
+	std::unordered_set<LLVMValueRef> heapWrittenTextures;
+	std::unordered_set<LLVMValueRef> heapComparisonSamplers;
+	std::unordered_map<LLVMValueRef, SPIRV::ResultID> heapIndices;
+	std::map<std::pair<SPIRV::ResultID, ResourceHeapBinding>, SPIRV::ResultID> heapVariables;
+	std::unordered_set<SPIRV::ResultID> nonUniformHeapPointers;
+	for (LLVMBasicBlockRef bb = DynamicLLVM::LLVMGetFirstBasicBlock(_function); bb != nullptr; bb = DynamicLLVM::LLVMGetNextBasicBlock(bb)) {
+		for (LLVMValueRef inst = DynamicLLVM::LLVMGetFirstInstruction(bb); inst != nullptr; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+			if (DynamicLLVM::LLVMGetInstructionOpcode(inst) != LLVMCall) {
+				continue;
+			}
+			auto callee = DynamicLLVM::LLVMGetCalledValue(inst);
+			if (!callee || DynamicLLVM::LLVMGetValueKind(callee) != LLVMFunctionValueKind) {
+				continue;
+			}
+			size_t calleeNameLength = 0;
+			auto calleeName = DynamicLLVM::LLVMGetValueName2(callee, &calleeNameLength);
+			std::string_view callName(calleeName ? calleeName : "", calleeName ? calleeNameLength : 0);
+			std::string_view rest;
+			bool depth = false;
+			auto kind = textureIntrinsicKind(callName, rest, depth);
+			if (kind == TextureIntrinsicKind::None || DynamicLLVM::LLVMGetNumOperands(inst) < 2) {
+				continue;
+			}
+			auto texture = DynamicLLVM::LLVMGetOperand(inst, 0);
+			if (DynamicLLVM::LLVMIsALoadInst(texture)) {
+				heapTextureLoads.insert(texture);
+				if (kind == TextureIntrinsicKind::Write) {
+					heapWrittenTextures.insert(texture);
+				}
+			}
+			bool takesSampler = callName.substr(0, 11) == "air.sample_" || callName.substr(0, 11) == "air.gather_" || callName.substr(0, 14) == "air.calculate_";
+			if (takesSampler && DynamicLLVM::LLVMGetNumOperands(inst) > 2) {
+				auto sampler = DynamicLLVM::LLVMGetOperand(inst, 1);
+				if (DynamicLLVM::LLVMIsALoadInst(sampler)) {
+					heapSamplerLoads.insert(sampler);
+					if (callName.find("_compare_") != callName.npos) {
+						heapComparisonSamplers.insert(sampler);
+					}
+				}
+			}
+		}
+	}
+	for (auto sampler: heapComparisonSamplers) {
+		// a sampler is fetched once per load, and the load decides which of the heap's two sampler views it reads
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(sampler); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			size_t userNameLength = 0;
+			auto userCallee = DynamicLLVM::LLVMGetInstructionOpcode(user) == LLVMCall ? DynamicLLVM::LLVMGetCalledValue(user) : nullptr;
+			auto userName = userCallee ? DynamicLLVM::LLVMGetValueName2(userCallee, &userNameLength) : nullptr;
+			if (!userName || std::string_view(userName, userNameLength).find("_compare_") == std::string_view::npos) {
+				throw ImpossibleResultID("a sampler from an argument buffer is used both with and without a depth comparison");
+			}
+		}
+	}
+	// the heap's variable of the elements of `elementType` at `binding`, an array of `count` of them
+	auto heapVariable = [&](SPIRV::ResultID elementType, ResourceHeapBinding binding, uint32_t count) {
+		auto key = std::make_pair(elementType, binding);
+		auto found = heapVariables.find(key);
+		if (found != heapVariables.end()) {
+			return found->second;
+		}
+		// an array of opaque objects has no layout
+		SPIRV::Type arrayType(SPIRV::Type::ArrayTag {}, elementType, count, 8 * count, 8);
+		arrayType.layoutFree = true;
+		auto arrayTypeID = builder.declareType(arrayType);
+		auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::UniformConstant, arrayTypeID, 8));
+		auto variable = builder.addGlobalVariable(pointerType, SPIRV::StorageClass::UniformConstant);
+		builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::DescriptorSet, { resourceHeapSet } });
+		builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::Binding, { static_cast<uint32_t>(binding) } });
+		builder.referenceGlobalVariable(variable);
+		builder.setResultType(variable, pointerType);
+		funcInfo.usesResourceHeap = true;
+		heapVariables.emplace(key, variable);
+		return variable;
+	};
+	// the pointer to the element of the heap that the ID loaded by `load` names, in the heap's variable of elements of `elementType`
+	auto heapElement = [&](LLVMValueRef load, SPIRV::ResultID elementType, ResourceHeapBinding binding, uint32_t count) {
+		auto index = heapIndices.find(load);
+		if (index == heapIndices.end()) {
+			throw ImpossibleResultID("a texture or sampler from an argument buffer is used before it is loaded");
+		}
+		bool storage = binding == ResourceHeapBinding::StorageImages;
+		builder.requireCapability(storage ? SPIRV::Capability::StorageImageArrayDynamicIndexing : SPIRV::Capability::SampledImageArrayDynamicIndexing);
+		builder.requireCapability(SPIRV::Capability::ShaderNonUniform);
+		builder.requireCapability(storage ? SPIRV::Capability::StorageImageArrayNonUniformIndexing : SPIRV::Capability::SampledImageArrayNonUniformIndexing);
+		auto variable = heapVariable(elementType, binding, count);
+		auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::UniformConstant, elementType, 8));
+		auto element = builder.encodeAccessChain(pointerType, variable, { index->second });
+		builder.setResultType(element, pointerType);
+		// the ID is data the invocations read, which need not be the same in all of them
+		builder.addDecoration(element, SPIRV::Decoration { SPIRV::DecorationType::NonUniform, {} });
+		nonUniformHeapPointers.insert(element);
+		return element;
+	};
 
 	// A kernel without a threadgroup barrier skips every thread beyond the grid size it is dispatched over, which
 	// only differs from the grid of whole threadgroups when the application dispatches threads (Metal's
@@ -7755,6 +8110,30 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					auto ptr = DynamicLLVM::LLVMGetOperand(inst, 0);
 					auto targetType = DynamicLLVM::LLVMTypeOf(inst);
 					auto op = llvmValueToResultID(builder, ptr);
+
+					// a texture or sampler member of an argument buffer: its ID, which names its element of the heap
+					if (heapTextureLoads.count(inst) || heapSamplerLoads.count(inst)) {
+						if (heapTextureLoads.count(inst) && heapSamplerLoads.count(inst)) {
+							throw ImpossibleResultID("a value from an argument buffer is used both as a texture and as a sampler");
+						}
+						auto memberType = builder.reverseLookupType(builder.lookupResultType(op));
+						if (!memberType || memberType->backingType != SPIRV::Type::BackingType::Pointer || memberType->pointerStorageClass != SPIRV::StorageClass::PhysicalStorageBuffer) {
+							throw ImpossibleResultID("a texture or sampler is loaded from memory other than a buffer's");
+						}
+						auto u64Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 64, false));
+						auto u32Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, false));
+						auto idPointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::PhysicalStorageBuffer, u64Type, 8));
+						auto idPointer = builder.encodeBitcast(idPointerType, op);
+						builder.setResultType(idPointer, idPointerType);
+						auto id = builder.encodeLoad(u64Type, idPointer, addressAlignment(alignment));
+						// the element is kept inside the heap whatever the member holds
+						uint32_t count = heapTextureLoads.count(inst) ? resourceHeapTextureCount : resourceHeapSamplerCount;
+						auto index = builder.encodeArithBinop(SPIRV::Opcode::BitwiseAnd, u32Type, builder.encodeUConvert(u32Type, id), builder.declareConstantScalar<uint32_t>(count - 1));
+						heapIndices[inst] = index;
+						builder.associateExistingResultID(index, reinterpret_cast<uintptr_t>(inst));
+						builder.setResultType(index, u32Type);
+						break;
+					}
 					// A pointer operand's recorded type is what carries the storage
 					// class the re-type below copies, and it does not miss on any
 					// AIR in the corpus: every producer of a pointer calls
@@ -7898,6 +8277,31 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						break;
 					}
 
+					if (name.substr(0, 11) == "llvm.assume") {
+						// a promise about values, which the translation has no use for
+						break;
+					}
+
+					if (name.substr(0, 12) == "llvm.memset.") {
+						// (destination, byte, length, volatile)
+						auto llDst = DynamicLLVM::LLVMGetOperand(inst, 0);
+						auto llByte = DynamicLLVM::LLVMGetOperand(inst, 1);
+						auto llLen = DynamicLLVM::LLVMGetOperand(inst, 2);
+						if (!DynamicLLVM::LLVMIsAConstantInt(llLen)) {
+							throw ImpossibleResultID("Unsupported non-constant llvm.memset length");
+						}
+						uint64_t bytes = DynamicLLVM::LLVMConstIntGetZExtValue(llLen);
+						if (bytes == 0) {
+							break;
+						}
+						bool zero = DynamicLLVM::LLVMIsAConstantInt(llByte) && DynamicLLVM::LLVMConstIntGetZExtValue(llByte) == 0;
+						auto kind = DynamicLLVM::LLVMGetEnumAttributeKindForName("align", 5);
+						auto attribute = DynamicLLVM::LLVMGetCallSiteEnumAttribute(inst, 1, kind);
+						emitMemset(builder, llvmValueToResultID(builder, llDst), zero ? SPIRV::ResultIDInvalid : llvmValueToResultID(builder, llByte), zero, bytes,
+							attribute ? DynamicLLVM::LLVMGetEnumAttributeValue(attribute) : 0);
+						break;
+					}
+
 					if (name.substr(0, 12) == "llvm.memcpy.") {
 						auto llDst = DynamicLLVM::LLVMGetOperand(inst, 0);
 						auto llSrc = DynamicLLVM::LLVMGetOperand(inst, 1);
@@ -8028,11 +8432,33 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					} else if (name == "air.discard_fragment") {
 						builder.encodeOpWithoutResult(SPIRV::Opcode::Kill, {});
 						blockTerminated = true;
+					} else if (name.substr(0, 12) == "air.is_null_" && DynamicLLVM::LLVMGetNumOperands(inst) == 2 && heapTextureLoads.count(DynamicLLVM::LLVMGetOperand(inst, 0))) {
+						// element 0 of the heap is no texture: a nil member holds ID 0
+						auto index = heapIndices.find(DynamicLLVM::LLVMGetOperand(inst, 0));
+						if (index == heapIndices.end()) {
+							throw ImpossibleResultID("a texture from an argument buffer is used before it is loaded");
+						}
+						resID = builder.encodeOp(SPIRV::Opcode::IEqual, type, { index->second, builder.declareConstantScalar<uint32_t>(0) });
 					} else if (translateAirTexture(builder, inst, name, type, funcInfo.type, [&](LLVMValueRef sampler) {
+						if (heapSamplerLoads.count(sampler)) {
+							auto samplerType = builder.declareType(SPIRV::Type(SPIRV::Type::SamplerTag {}));
+							auto binding = heapComparisonSamplers.count(sampler) ? ResourceHeapBinding::ComparisonSamplers : ResourceHeapBinding::Samplers;
+							return heapElement(sampler, samplerType, binding, resourceHeapSamplerCount);
+						}
 						auto constantSampler = constantSamplers.find(sampler);
 						return constantSampler != constantSamplers.end() ? constantSampler->second : llvmValueToResultID(builder, sampler);
 					}, [&](LLVMValueRef sampler) {
 						return readSamplerCalls.count(sampler) != 0;
+					}, [&](LLVMValueRef texture) {
+						if (!heapTextureLoads.count(texture)) {
+							return SPIRV::ResultIDInvalid;
+						}
+						SPIRV::ResultID imageType;
+						ResourceHeapBinding binding;
+						heapTextureAccess(builder, inst, name, heapWrittenTextures.count(texture) != 0, imageType, binding);
+						return heapElement(texture, imageType, binding, resourceHeapTextureCount);
+					}, [&](SPIRV::ResultID pointer) {
+						return nonUniformHeapPointers.count(pointer) != 0;
 					}, resID)) {
 						// handled
 					} else if (translateCopysign(builder, inst, name, type, resID)) {

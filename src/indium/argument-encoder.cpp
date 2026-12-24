@@ -1,6 +1,8 @@
 #include <indium/argument-encoder.private.hpp>
 #include <indium/buffer.private.hpp>
 #include <indium/device.private.hpp>
+#include <indium/sampler.private.hpp>
+#include <indium/texture.private.hpp>
 
 #include <algorithm>
 #include <cstring>
@@ -16,12 +18,33 @@ namespace {
 	 * What the values an app may write into an argument buffer name. Entries are weak, and one that expired is
 	 * dropped when the maps grow.
 	 */
+	/**
+	 * A texture's or sampler's resource ID holds its element of the device's resource heap (see
+	 * Indium::ResourceHeap) in its low 32 bits, which a function that reads it from an argument buffer indexes the
+	 * heap with; bit 48 is set in every ID and bit 40 in a sampler's, so that IDs are far from zero and no texture
+	 * has a sampler's. A resource the heap cannot take gets an ID from bit 49 on, which names no element.
+	 */
+	constexpr uint64_t heapIDBase = uint64_t(1) << 48;
+	constexpr uint64_t samplerIDBit = uint64_t(1) << 40;
+
+	/**
+	 * What the values an app may write into an argument buffer name. Entries are weak, and one that expired is
+	 * dropped when the maps grow; its element of the heap is freed then.
+	 */
 	struct Resources {
 		std::mutex mutex;
-		// far from zero, so that the small integers other data holds name no resource
-		uint64_t lastID = uint64_t(1) << 48;
+		// the IDs of resources the heap cannot take
+		uint64_t lastID = uint64_t(1) << 49;
+		struct Entry {
+			uint64_t id = 0;
+			std::weak_ptr<void> object;
+			// the device whose heap holds the resource, and its element there (0 for none)
+			std::weak_ptr<Indium::PrivateDevice> device;
+			uint32_t element = 0;
+			bool sampler = false;
+		};
 		// the object's address to its ID; the weak pointer tells a new object at a reused address from the old one
-		std::map<const void*, std::pair<uint64_t, std::weak_ptr<void>>> ids;
+		std::map<const void*, Entry> ids;
 		std::map<uint64_t, std::weak_ptr<Indium::Texture>> textures;
 		std::map<uint64_t, std::weak_ptr<Indium::SamplerState>> samplers;
 		struct Range {
@@ -31,14 +54,29 @@ namespace {
 		std::map<uint64_t, Range> buffers;
 		size_t purgeAt = 64;
 
+		// forgets the resource of `entry`, which is gone, and frees its element of the heap
+		void forget(const Entry& entry) {
+			textures.erase(entry.id);
+			samplers.erase(entry.id);
+			if (entry.element == 0) {
+				return;
+			}
+			if (auto device = entry.device.lock()) {
+				if (entry.sampler) {
+					device->resourceHeap().removeSampler(entry.element);
+				} else {
+					device->resourceHeap().removeTexture(entry.element);
+				}
+			}
+		}
+
 		void purge() {
 			if (ids.size() + buffers.size() < purgeAt) {
 				return;
 			}
 			for (auto it = ids.begin(); it != ids.end();) {
-				if (it->second.second.expired()) {
-					textures.erase(it->second.first);
-					samplers.erase(it->second.first);
+				if (it->second.object.expired()) {
+					forget(it->second);
 					it = ids.erase(it);
 				} else {
 					++it;
@@ -57,22 +95,37 @@ namespace {
 		return *instance;
 	}
 
-	template<typename T>
-	uint64_t resourceID(const std::shared_ptr<T>& object, std::map<uint64_t, std::weak_ptr<T>> Resources::* byID) {
+	// `addToHeap` puts the object into the heap of `device` and returns its element there, or 0
+	template<typename T, typename AddToHeap>
+	uint64_t resourceID(const std::shared_ptr<T>& object, std::map<uint64_t, std::weak_ptr<T>> Resources::* byID, bool sampler, std::shared_ptr<Indium::PrivateDevice> device, AddToHeap&& addToHeap) {
 		if (!object) {
 			return 0;
 		}
 		auto& all = resources();
 		std::lock_guard lock(all.mutex);
 		auto it = all.ids.find(object.get());
-		if (it != all.ids.end() && !it->second.second.expired()) {
-			return it->second.first;
+		if (it != all.ids.end()) {
+			if (!it->second.object.expired()) {
+				return it->second.id;
+			}
+			// an object that is gone had this address
+			all.forget(it->second);
+			all.ids.erase(it);
 		}
 		all.purge();
-		const uint64_t id = ++all.lastID;
-		all.ids[object.get()] = { id, object };
-		(all.*byID)[id] = object;
-		return id;
+		Resources::Entry entry;
+		entry.object = object;
+		entry.sampler = sampler;
+		entry.element = device ? addToHeap(device->resourceHeap()) : 0;
+		if (entry.element != 0) {
+			entry.device = device;
+			entry.id = heapIDBase | (sampler ? samplerIDBit : 0) | entry.element;
+		} else {
+			entry.id = ++all.lastID;
+		}
+		all.ids[object.get()] = entry;
+		(all.*byID)[entry.id] = object;
+		return entry.id;
 	}
 
 	template<typename T>
@@ -103,11 +156,19 @@ namespace {
 };
 
 uint64_t Indium::textureResourceID(const std::shared_ptr<Texture>& texture) {
-	return resourceID(texture, &Resources::textures);
+	auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture);
+	auto device = privateTexture ? std::dynamic_pointer_cast<PrivateDevice>(privateTexture->device()) : nullptr;
+	return resourceID(texture, &Resources::textures, false, device, [&](ResourceHeap& heap) {
+		return heap.addTexture(*privateTexture);
+	});
 };
 
 uint64_t Indium::samplerResourceID(const std::shared_ptr<SamplerState>& sampler) {
-	return resourceID(sampler, &Resources::samplers);
+	auto privateSampler = std::dynamic_pointer_cast<PrivateSamplerState>(sampler);
+	auto device = privateSampler ? std::dynamic_pointer_cast<PrivateDevice>(privateSampler->device()) : nullptr;
+	return resourceID(sampler, &Resources::samplers, true, device, [&](ResourceHeap& heap) {
+		return heap.addSampler(*privateSampler);
+	});
 };
 
 void Indium::registerBufferAddress(const std::shared_ptr<PrivateBuffer>& buffer, uint64_t address, size_t length) {
