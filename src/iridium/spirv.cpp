@@ -248,7 +248,14 @@ void Iridium::SPIRV::Builder::associateExistingResultID(ResultID id, uintptr_t a
 	_associatedIDs.try_emplace(association, id);
 };
 
+void Iridium::SPIRV::Builder::associateFunctionResultID(ResultID id, uintptr_t association) {
+	_functionAssociatedIDs[association] = id;
+};
+
 Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::lookupResultID(uintptr_t association) const {
+	if (auto local = _functionAssociatedIDs.find(association); local != _functionAssociatedIDs.end()) {
+		return local->second;
+	}
 	auto it = _associatedIDs.find(association);
 	if (it == _associatedIDs.end()) {
 		//throw std::out_of_range("No such association present in associated ID map");
@@ -335,6 +342,7 @@ void Iridium::SPIRV::Builder::endFunction() {
 		_currentFunctionWriter->writeIntegerLE<uint32_t>(id);
 	}
 	_forwardPhiOperands.clear();
+	_functionAssociatedIDs.clear();
 	_currentFunctionWriter->seek(end);
 	_currentFunctionWriter = nullptr;
 };

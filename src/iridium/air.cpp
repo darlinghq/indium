@@ -1855,6 +1855,45 @@ static Iridium::SPIRV::ResultID physicalPointerType(Iridium::SPIRV::Builder& bui
 	return builder.declareType(Type(Type::PointerTag {}, StorageClass::PhysicalStorageBuffer, word, 8));
 }
 
+// A null device or constant address (`ptr addrspace(1) null`): SPIR-V has no null constant of a physical pointer type,
+// so the function converts the integer 0 once, at the start of its entry block, where it dominates every use, also
+// the incoming value of a PHI over any edge. Each such null constant the function uses stands for that value until the
+// function ends. Called at the start of the entry block, with the function's blocks and the instructions inserted before them.
+static void defineNullAddresses(Iridium::SPIRV::Builder& builder, const std::vector<LLVMBasicBlockRef>& blocks, const std::vector<LLVMValueRef>& extraInstructions) {
+	using namespace Iridium::SPIRV;
+	std::vector<LLVMValueRef> nulls;
+	auto scan = [&](LLVMValueRef inst) {
+		auto count = DynamicLLVM::LLVMGetNumOperands(inst);
+		for (int i = 0; i < count; ++i) {
+			auto operand = DynamicLLVM::LLVMGetOperand(inst, i);
+			if (!operand || DynamicLLVM::LLVMGetValueKind(operand) != LLVMConstantPointerNullValueKind) {
+				continue;
+			}
+			auto addressSpace = DynamicLLVM::LLVMGetPointerAddressSpace(DynamicLLVM::LLVMTypeOf(operand));
+			if ((addressSpace == 1 || addressSpace == 2) && std::find(nulls.begin(), nulls.end(), operand) == nulls.end()) {
+				nulls.push_back(operand);
+			}
+		}
+	};
+	for (auto inst: extraInstructions) {
+		scan(inst);
+	}
+	for (auto block: blocks) {
+		for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+			scan(inst);
+		}
+	}
+	if (nulls.empty()) {
+		return;
+	}
+	auto type = physicalPointerType(builder);
+	auto null = builder.encodeConvertUToPtr(type, builder.declareConstantScalar<uint64_t>(0));
+	builder.setResultType(null, type);
+	for (auto value: nulls) {
+		builder.associateFunctionResultID(null, reinterpret_cast<uintptr_t>(value));
+	}
+}
+
 // Vulkan requires an access through a physical pointer to be aligned to the largest scalar it reads or writes, which
 // for an address is all of its 8 bytes. A smaller alignment in the module is refused rather than assumed to be wrong;
 // a larger one is reported as 8.
@@ -2418,6 +2457,12 @@ static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& bui
 		case LLVMPoisonValueValueKind:
 		case LLVMUndefValueValueKind: {
 			return builder.declareUndefinedValue(llvmTypeToSPIRVType(builder, type));
+		} break;
+
+		case LLVMConstantPointerNullValueKind: {
+			// a null device or constant address is defined by the function that uses it (see defineNullAddresses)
+			throw ImpossibleResultID("null pointer in address space " + std::to_string(DynamicLLVM::LLVMGetPointerAddressSpace(type))
+				+ (DynamicLLVM::LLVMGetPointerAddressSpace(type) == 1 || DynamicLLVM::LLVMGetPointerAddressSpace(type) == 2 ? " used outside an instruction" : ""));
 		} break;
 
 		case LLVMConstantAggregateZeroValueKind: {
@@ -7393,6 +7438,10 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.insertLabel(builder.lookupResultID(reinterpret_cast<uintptr_t>(bb)));
 		}
 
+		if (entryBlock) {
+			defineNullAddresses(builder, blocks, initializerInstructions);
+		}
+
 		// set once an instruction ends the SPIR-V block (OpKill); the rest of the AIR block is dead
 		bool blockTerminated = false;
 
@@ -8024,6 +8073,23 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 					auto lhs = llvmValueToResultID(builder, op1);
 					auto rhs = llvmValueToResultID(builder, op2);
+					if (DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(op1)) == LLVMPointerTypeKind) {
+						// device and constant addresses are compared as integers, which is what they are
+						auto uint64Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 64, false));
+						auto asAddress = [&](SPIRV::ResultID pointer) {
+							auto pointerType = builder.reverseLookupType(builder.lookupResultType(pointer));
+							if (!pointerType || pointerType->backingType != SPIRV::Type::BackingType::Pointer || pointerType->pointerStorageClass != SPIRV::StorageClass::PhysicalStorageBuffer) {
+								throw ImpossibleResultID("comparison of pointers that are not device or constant addresses");
+							}
+							return builder.encodeConvertPtrToU(uint64Type, pointer);
+						};
+						lhs = asAddress(lhs);
+						rhs = asAddress(rhs);
+						auto resID = builder.encodeOp(comparison, type, { lhs, rhs });
+						builder.associateExistingResultID(resID, reinterpret_cast<uintptr_t>(inst));
+						builder.setResultType(resID, type);
+						break;
+					}
 					auto operandType = *builder.reverseLookupType(llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(op1)));
 					auto operandComponent = operandType.backingType == SPIRV::Type::BackingType::Vector ? *builder.reverseLookupType(operandType.targetType) : operandType;
 					if (operandComponent.backingType == SPIRV::Type::BackingType::Boolean) {
