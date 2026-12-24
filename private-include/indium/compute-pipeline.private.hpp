@@ -47,5 +47,7 @@ namespace Indium {
 
 		INDIUM_PROPERTY_REF(DescriptorSetLayouts<1>, d,D,escriptorSetLayouts);
 		INDIUM_PROPERTY_READONLY(VkPipelineLayout, l,L,ayout) = VK_NULL_HANDLE;
+		// whether the kernel reads textures or samplers from the resource heap, whose set the layout has (see pipelineSetLayouts)
+		INDIUM_PROPERTY_READONLY(bool, u,U,sesResourceHeap) = false;
 	};
 };
