@@ -1,5 +1,6 @@
 #include <indium/render-pipeline.private.hpp>
 #include <indium/device.private.hpp>
+#include <indium/function-table.private.hpp>
 #include <indium/library.private.hpp>
 #include <indium/shader-capabilities.private.hpp>
 #include <indium/types.private.hpp>
@@ -12,6 +13,23 @@ Indium::RenderPipelineState::~RenderPipelineState() {};
 
 std::shared_ptr<Indium::Device> Indium::PrivateRenderPipelineState::device() {
 	return _privateDevice;
+};
+
+std::shared_ptr<Indium::FunctionHandle> Indium::PrivateRenderPipelineState::functionHandle(std::shared_ptr<Function> function, RenderStages stage) {
+	if (stage == RenderStages::Vertex) {
+		return linkedFunctionHandle(_privateDevice, _vertexLinkedFunctions, function);
+	}
+	if (stage == RenderStages::Fragment) {
+		return linkedFunctionHandle(_privateDevice, _fragmentLinkedFunctions, function);
+	}
+	return nullptr;
+};
+
+std::shared_ptr<Indium::VisibleFunctionTable> Indium::PrivateRenderPipelineState::newVisibleFunctionTable(const VisibleFunctionTableDescriptor& descriptor, RenderStages stage) {
+	if (stage != RenderStages::Vertex && stage != RenderStages::Fragment) {
+		return nullptr;
+	}
+	return std::make_shared<PrivateVisibleFunctionTable>(_privateDevice, descriptor);
 };
 
 Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<PrivateDevice> device, const RenderPipelineDescriptor& descriptor):
@@ -29,6 +47,10 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 	if (!_vertexFunction) {
 		throw std::runtime_error("Vertex function cannot be null in render pipeline");
 	}
+	checkRenderLinkedFunctions(descriptor.vertexFunction, descriptor.vertexLinkedFunctions);
+	checkRenderLinkedFunctions(descriptor.fragmentFunction, descriptor.fragmentLinkedFunctions);
+	_vertexLinkedFunctions = descriptor.vertexLinkedFunctions;
+	_fragmentLinkedFunctions = descriptor.fragmentLinkedFunctions;
 	if (_fragmentFunction && _fragmentFunction->functionInfo().writesStencilUnsupported) {
 		throw std::runtime_error("The fragment function writes the stencil reference, which this device cannot do (it has no VK_EXT_shader_stencil_export)");
 	}

@@ -26,6 +26,7 @@ bool known(Iridium::FunctionType value) {
 		case Iridium::FunctionType::Vertex:
 		case Iridium::FunctionType::Fragment:
 		case Iridium::FunctionType::Kernel:
+		case Iridium::FunctionType::Visible:
 			return true;
 	}
 	return false;
@@ -277,7 +278,7 @@ void write(Writer& out, const Iridium::FunctionInfo::StageInterfaceField& value)
 }
 
 void write(Writer& out, const Iridium::FunctionInfo& value) {
-	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs] = value;
+	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions, callsThroughAddresses] = value;
 	out.enumerator(type);
 	out.u32(static_cast<uint32_t>(functionConstants.size()));
 	for (const auto& item: functionConstants) {
@@ -312,6 +313,11 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 			out.u32(id);
 		}
 	}
+	out.u32(static_cast<uint32_t>(externalFunctions.size()));
+	for (const auto& name: externalFunctions) {
+		out.string(name);
+	}
+	out.boolean(callsThroughAddresses);
 }
 
 void write(Writer& out, const Iridium::OutputInfo& value) {
@@ -336,7 +342,7 @@ constexpr size_t minEmbeddedSamplerBytes = 3 + 2 + 1 + 1 + 1 + 1 + 1 + 4 + 4;
 constexpr size_t minMemberBytes = 8 + 4 + 4;
 constexpr size_t minStageInterfaceFieldBytes = 4 + 4 + 4;
 constexpr size_t minArgumentBytes = 1 + 8 + 4 + 4 + 8 + 8 + 4;
-constexpr size_t minFunctionBytes = 1 + 5 * 4 + 8 + 1;
+constexpr size_t minFunctionBytes = 1 + 5 * 4 + 8 + 1 + 1 + 4 + 1;
 
 void read(Reader& in, Iridium::FunctionConstantInfo& value) {
 	value.name = in.string();
@@ -427,6 +433,11 @@ void read(Reader& in, Iridium::FunctionInfo& value) {
 		}
 		value.gridSizeSpecializationIDs = ids;
 	}
+	value.externalFunctions.resize(in.count(4));
+	for (auto& name: value.externalFunctions) {
+		name = in.string();
+	}
+	value.callsThroughAddresses = in.boolean();
 }
 
 void read(Reader& in, Iridium::OutputInfo& value) {

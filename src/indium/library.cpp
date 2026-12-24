@@ -140,6 +140,15 @@ std::shared_ptr<Indium::Device> Indium::PrivateLibrary::device() {
 	return _privateDevice;
 };
 
+void Indium::PrivateFunction::copySpecialization(const PrivateFunction& other) {
+	_specializationEntries = other._specializationEntries;
+	_specializationData = other._specializationData;
+	_specializationInfo.mapEntryCount = _specializationEntries.size();
+	_specializationInfo.pMapEntries = _specializationEntries.data();
+	_specializationInfo.dataSize = _specializationData.size() * sizeof(uint32_t);
+	_specializationInfo.pData = _specializationData.data();
+};
+
 Indium::PrivateFunction::PrivateFunction(std::shared_ptr<PrivateLibrary> library, const std::string& name, const FunctionInfo& functionInfo):
 	_library(library),
 	_privateDevice(library->privateDevice()),

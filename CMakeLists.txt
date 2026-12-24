@@ -57,6 +57,7 @@ set(indium_sources
 	src/indium/command-queue.cpp
 	src/indium/compute-command-encoder.cpp
 	src/indium/compute-pipeline.cpp
+	src/indium/function-table.cpp
 	src/indium/counter.cpp
 	src/indium/depth-stencil.cpp
 	src/indium/device.cpp

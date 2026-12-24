@@ -41,6 +41,8 @@ namespace Indium {
 			std::shared_ptr<PrivateFunction> _vertexFunction;
 			std::shared_ptr<PrivateFunction> _fragmentFunction;
 			std::optional<VertexDescriptor> _vertexDescriptor;
+			std::shared_ptr<LinkedFunctions> _vertexLinkedFunctions;
+			std::shared_ptr<LinkedFunctions> _fragmentLinkedFunctions;
 
 			std::vector<VkVertexInputBindingDescription> _vertexBindingDescs;
 			std::vector<VkVertexInputAttributeDescription> _vertexAttrDescs;
@@ -71,6 +73,8 @@ namespace Indium {
 			~PrivateRenderPipelineState();
 
 			virtual std::shared_ptr<Device> device() override;
+			virtual std::shared_ptr<FunctionHandle> functionHandle(std::shared_ptr<Function> function, RenderStages stage) override;
+			virtual std::shared_ptr<VisibleFunctionTable> newVisibleFunctionTable(const VisibleFunctionTableDescriptor& descriptor, RenderStages stage) override;
 
 			// TODO: see if we can take advantage of Vulkan render pass compatibility
 			//       and create a dummy render pass using the information we're given

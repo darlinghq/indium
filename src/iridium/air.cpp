@@ -21,9 +21,20 @@ namespace DynamicLLVM = Iridium::DynamicLLVM;
 
 // Calls to helper functions are resolved by inlining the callee into the kernel before translation, so that
 // every pointer keeps the type the kernel's argument description gives it and the translator only ever sees
-// one function. Metal Shading Language has no recursion and no function pointers, so a module that has either
-// (or a call that has no body to inline) is not valid AIR and is refused here. The module comes from outside,
+// one function. Calls through function addresses are turned into direct calls first (see FunctionPointerResolver).
+// Recursion, and a call that has no body to inline, are refused here. The module comes from outside,
 // so the walk is bounded in depth and in the size of the expanded function.
+uint64_t Iridium::visibleFunctionAddress(const std::string& name) {
+	// 64-bit FNV-1a of the name. A library cannot have two functions of one name, and the translation refuses
+	// a library in which two visible functions get one value.
+	uint64_t hash = 0xcbf29ce484222325ull;
+	for (unsigned char c: name) {
+		hash ^= c;
+		hash *= 0x100000001b3ull;
+	}
+	return hash ? hash : 1;
+};
+
 namespace {
 
 constexpr unsigned maxCallDepth = 128;
@@ -750,6 +761,641 @@ static void foldNullTextures(LLVMValueRef function) {
 	}
 }
 
+// Calls of visible functions. A [[visible]] function is not part of the module of the entry function that calls it:
+// it is a function of its own, with its own module, in the entry function's library or in another library that a
+// pipeline links (MTLLinkedFunctions). The visible functions an entry function can reach are linked into its module,
+// after which a direct call of one is an ordinary call that is inlined. A direct call of a visible function that the
+// module does not define calls a declaration named after the function with the suffix ".MTL_VISIBLE_FN_REF".
+//
+// A call through an address (an entry loaded from a function table, a function pointer) cannot be inlined as it is,
+// since SPIR-V has no calls through addresses: it becomes a call of a dispatcher that compares the address with the
+// function table value (Iridium::visibleFunctionAddress) of each candidate visible function that has the call's type
+// and calls the one it is, which the walk then inlines like any call. A use of a visible function's address as a
+// value is replaced by that same number, so an address taken in the shader and one the application put in a table
+// compare alike.
+//
+// An address that is none of the candidates is a table entry the application did not set to a function the pipeline
+// links, which Metal leaves undefined: the call does nothing and gives an undefined value. So does a direct call of
+// a visible function that is not linked, which a pipeline does not allow (FunctionInfo::externalFunctions).
+class FunctionPointerResolver {
+	static constexpr std::string_view referenceSuffix = ".MTL_VISIBLE_FN_REF";
+
+	LLVMModuleRef _module;
+	LLVMContextRef _context;
+	const Iridium::AIR::LinkContext& _link;
+	std::string _entry;
+	// the visible functions linked into the module, with their function table values
+	std::vector<std::pair<LLVMValueRef, uint64_t>> _visible;
+	std::unordered_map<LLVMTypeRef, LLVMValueRef> _dispatchers;
+	std::set<std::string> _linked;
+
+	static std::string nameOf(LLVMValueRef value) {
+		return CallGraphWalk::nameOf(value);
+	}
+
+	static bool isIndirectCall(LLVMValueRef inst) {
+		if (DynamicLLVM::LLVMGetInstructionOpcode(inst) != LLVMCall) {
+			return false;
+		}
+		// a function address is a pointer in address space 0; a call through any other pointer (or inline assembly)
+		// stays as it is, and is refused by the translation
+		auto callee = DynamicLLVM::LLVMGetCalledValue(inst);
+		if (!callee || DynamicLLVM::LLVMGetValueKind(callee) == LLVMFunctionValueKind || DynamicLLVM::LLVMGetValueKind(callee) == LLVMInlineAsmValueKind) {
+			return false;
+		}
+		auto type = DynamicLLVM::LLVMTypeOf(callee);
+		return DynamicLLVM::LLVMGetTypeKind(type) == LLVMPointerTypeKind && DynamicLLVM::LLVMGetPointerAddressSpace(type) == 0;
+	}
+
+	// the visible function a declaration of the module stands for, or an empty string
+	std::string referencedName(LLVMValueRef function) const {
+		auto name = nameOf(function);
+		if (name.size() > referenceSuffix.size() && name.compare(name.size() - referenceSuffix.size(), referenceSuffix.size(), referenceSuffix) == 0) {
+			return name.substr(0, name.size() - referenceSuffix.size());
+		}
+		return _link.linkable.count(name) ? name : std::string();
+	}
+
+	// The functions the entry function can reach: what it calls, the visible functions linked into the module, and
+	// what the functions it reaches call or take the address of. A module may have more functions than one entry
+	// function needs.
+	std::set<LLVMValueRef> reachable() {
+		std::set<LLVMValueRef> result;
+		std::vector<LLVMValueRef> pending;
+		// the visible functions linked for calls through addresses are reached through the dispatchers made later
+		std::vector<std::string> roots(_linked.begin(), _linked.end());
+		roots.push_back(_entry);
+		for (auto& root: roots) {
+			auto function = DynamicLLVM::LLVMGetNamedFunction(_module, root.c_str());
+			if (function && result.insert(function).second) {
+				pending.push_back(function);
+			}
+		}
+		while (!pending.empty()) {
+			auto function = pending.back();
+			pending.pop_back();
+			for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+				for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+					auto count = DynamicLLVM::LLVMGetNumOperands(inst);
+					for (int i = 0; i < count; ++i) {
+						auto operand = DynamicLLVM::LLVMGetOperand(inst, i);
+						if (operand && DynamicLLVM::LLVMGetValueKind(operand) == LLVMFunctionValueKind && result.insert(operand).second) {
+							pending.push_back(operand);
+						}
+					}
+				}
+			}
+		}
+		return result;
+	}
+
+	bool callsThroughAddresses() {
+		for (auto function: reachable()) {
+			for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+				for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+					if (isIndirectCall(inst)) {
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	bool isCandidate(const std::string& name) const {
+		auto found = _link.linkable.find(name);
+		if (found == _link.linkable.end() || found->second.type != static_cast<uint8_t>(Iridium::AIR::Function::Type::Visible)) {
+			return false;
+		}
+		return !_link.candidates || _link.candidates->count(name);
+	}
+
+	void linkOne(const std::string& name) {
+		if (!_linked.insert(name).second) {
+			return;
+		}
+		auto existing = DynamicLLVM::LLVMGetNamedFunction(_module, name.c_str());
+		if (existing && !DynamicLLVM::LLVMIsDeclaration(existing)) {
+			// the module has its own copy of the function
+			return;
+		}
+		auto& linkable = _link.linkable.at(name);
+		auto buffer = DynamicLLVM::LLVMCreateMemoryBufferWithMemoryRange(static_cast<const char*>(linkable.bitcode), linkable.bitcodeSize, "", false);
+		if (!buffer) {
+			throw std::runtime_error("Failed to read the bitcode of function " + name);
+		}
+		LLVMModuleRef other = nullptr;
+		bool failed = DynamicLLVM::LLVMParseBitcodeInContext2(_context, buffer, &other);
+		DynamicLLVM::LLVMDisposeMemoryBuffer(buffer);
+		if (failed) {
+			throw std::runtime_error("Failed to parse the bitcode of function " + name);
+		}
+		// the linker takes the other module over, whether it succeeds or not
+		if (DynamicLLVM::LLVMLinkModules2(_module, other)) {
+			throw std::runtime_error("Failed to link function " + name + " into the module of the function that calls it");
+		}
+	}
+
+	// Links the visible functions the module refers to, and the ones they refer to, and points the references at them.
+	// With a call through an address, every candidate is linked. Returns the names of the referenced functions that
+	// could not be linked.
+	std::set<std::string> link(bool throughAddresses) {
+		if (throughAddresses) {
+			for (auto& [name, linkable]: _link.linkable) {
+				if (isCandidate(name)) {
+					linkOne(name);
+				}
+			}
+		}
+		// one reference at a time, and the module looked at again after each: linking a module can replace the
+		// declarations it resolves
+		std::set<std::string> missing;
+		std::set<std::string> skipped;
+		while (true) {
+			LLVMValueRef declaration = nullptr;
+			std::string name;
+			for (auto function: reachable()) {
+				if (!DynamicLLVM::LLVMIsDeclaration(function) || skipped.count(nameOf(function))) {
+					continue;
+				}
+				name = referencedName(function);
+				if (!name.empty()) {
+					declaration = function;
+					break;
+				}
+			}
+			if (!declaration) {
+				break;
+			}
+			if (_link.linkable.count(name) && !_linked.count(name)) {
+				linkOne(name);
+				continue;
+			}
+			auto definition = DynamicLLVM::LLVMGetNamedFunction(_module, name.c_str());
+			if (definition && definition != declaration && !DynamicLLVM::LLVMIsDeclaration(definition)) {
+				DynamicLLVM::LLVMReplaceAllUsesWith(declaration, definition);
+				DynamicLLVM::LLVMDeleteFunction(declaration);
+				continue;
+			}
+			missing.insert(name);
+			skipped.insert(nameOf(declaration));
+		}
+
+		std::unordered_map<uint64_t, std::string> taken;
+		for (auto& name: _linked) {
+			if (!isCandidate(name)) {
+				continue;
+			}
+			auto function = DynamicLLVM::LLVMGetNamedFunction(_module, name.c_str());
+			if (!function || DynamicLLVM::LLVMIsDeclaration(function)) {
+				continue;
+			}
+			auto address = Iridium::visibleFunctionAddress(name);
+			auto [it, inserted] = taken.emplace(address, name);
+			if (!inserted) {
+				throw std::runtime_error("Visible functions " + it->second + " and " + name + " have the same function table value");
+			}
+			_visible.emplace_back(function, address);
+		}
+		return missing;
+	}
+
+	// Replaces each use of a visible function's address as a value by its function table value.
+	void replaceAddressUses() {
+		auto int64Type = DynamicLLVM::LLVMInt64TypeInContext(_context);
+		for (auto& [function, address]: _visible) {
+			std::vector<std::pair<LLVMValueRef, unsigned>> operands;
+			for (auto use = DynamicLLVM::LLVMGetFirstUse(function); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+				auto user = DynamicLLVM::LLVMGetUser(use);
+				if (DynamicLLVM::LLVMGetValueKind(user) != LLVMInstructionValueKind) {
+					// a constant that holds the address (a table in constant memory) is not rewritten
+					continue;
+				}
+				auto count = DynamicLLVM::LLVMGetNumOperands(user);
+				bool isCall = DynamicLLVM::LLVMGetInstructionOpcode(user) == LLVMCall;
+				for (int i = 0; i < count; ++i) {
+					// the callee of a call is its last operand
+					if (DynamicLLVM::LLVMGetOperand(user, i) == function && !(isCall && i == count - 1)) {
+						operands.emplace_back(user, i);
+					}
+				}
+			}
+			auto value = DynamicLLVM::LLVMConstIntToPtr(DynamicLLVM::LLVMConstInt(int64Type, address, false), DynamicLLVM::LLVMTypeOf(function));
+			for (auto& [user, index]: operands) {
+				DynamicLLVM::LLVMSetOperand(user, index, value);
+			}
+		}
+	}
+
+	LLVMValueRef dispatcher(LLVMTypeRef functionType) {
+		auto found = _dispatchers.find(functionType);
+		if (found != _dispatchers.end()) {
+			return found->second;
+		}
+		auto int64Type = DynamicLLVM::LLVMInt64TypeInContext(_context);
+		auto returnType = DynamicLLVM::LLVMGetReturnType(functionType);
+		bool returnsVoid = DynamicLLVM::LLVMGetTypeKind(returnType) == LLVMVoidTypeKind;
+		std::vector<LLVMTypeRef> params(DynamicLLVM::LLVMCountParamTypes(functionType));
+		DynamicLLVM::LLVMGetParamTypes(functionType, params.data());
+		params.insert(params.begin(), int64Type);
+		auto dispatchType = DynamicLLVM::LLVMFunctionType(returnType, params.data(), params.size(), false);
+		std::string name = "iridium.dispatch." + std::to_string(_dispatchers.size());
+		auto dispatch = DynamicLLVM::LLVMAddFunction(_module, name.c_str(), dispatchType);
+		DynamicLLVM::LLVMSetLinkage(dispatch, LLVMInternalLinkage);
+
+		std::vector<std::pair<LLVMValueRef, uint64_t>> candidates;
+		for (auto& [function, address]: _visible) {
+			if (DynamicLLVM::LLVMGlobalGetValueType(function) == functionType) {
+				candidates.emplace_back(function, address);
+			}
+		}
+
+		auto builder = DynamicLLVM::LLVMCreateBuilderInContext(_context);
+		auto entry = DynamicLLVM::LLVMAppendBasicBlockInContext(_context, dispatch, "entry");
+		auto none = DynamicLLVM::LLVMAppendBasicBlockInContext(_context, dispatch, "none");
+		DynamicLLVM::LLVMPositionBuilderAtEnd(builder, entry);
+		auto choice = DynamicLLVM::LLVMBuildSwitch(builder, DynamicLLVM::LLVMGetParam(dispatch, 0), none, candidates.size());
+		std::vector<LLVMValueRef> arguments(params.size() - 1);
+		for (size_t i = 0; i < arguments.size(); ++i) {
+			arguments[i] = DynamicLLVM::LLVMGetParam(dispatch, i + 1);
+		}
+		for (auto& [function, address]: candidates) {
+			auto block = DynamicLLVM::LLVMAppendBasicBlockInContext(_context, dispatch, "call");
+			DynamicLLVM::LLVMAddCase(choice, DynamicLLVM::LLVMConstInt(int64Type, address, false), block);
+			DynamicLLVM::LLVMPositionBuilderAtEnd(builder, block);
+			auto call = DynamicLLVM::LLVMBuildCall2(builder, functionType, function, arguments.data(), arguments.size(), "");
+			DynamicLLVM::LLVMSetInstructionCallConv(call, DynamicLLVM::LLVMGetFunctionCallConv(function));
+			if (returnsVoid) {
+				DynamicLLVM::LLVMBuildRetVoid(builder);
+			} else {
+				DynamicLLVM::LLVMBuildRet(builder, call);
+			}
+		}
+		DynamicLLVM::LLVMPositionBuilderAtEnd(builder, none);
+		if (returnsVoid) {
+			DynamicLLVM::LLVMBuildRetVoid(builder);
+		} else {
+			DynamicLLVM::LLVMBuildRet(builder, DynamicLLVM::LLVMGetUndef(returnType));
+		}
+		DynamicLLVM::LLVMDisposeBuilder(builder);
+		_dispatchers.emplace(functionType, dispatch);
+		return dispatch;
+	}
+
+	// The called address as a 64-bit integer. A function address is a pointer the translation has no type for (it
+	// points at no memory), so the integer is read where the address is: a load of the address from memory becomes a
+	// load of the integer, a choice between addresses a choice between integers, and a constant address its number.
+	LLVMValueRef addressOf(LLVMBuilderRef builder, LLVMValueRef value, unsigned depth = 0) {
+		auto int64Type = DynamicLLVM::LLVMInt64TypeInContext(_context);
+		// the number replaceAddressUses gave the address of a visible function
+		if (DynamicLLVM::LLVMGetValueKind(value) == LLVMConstantExprValueKind && DynamicLLVM::LLVMGetConstOpcode(value) == LLVMIntToPtr) {
+			auto number = DynamicLLVM::LLVMGetOperand(value, 0);
+			if (DynamicLLVM::LLVMTypeOf(number) == int64Type) {
+				return number;
+			}
+		}
+		if (depth < 16 && DynamicLLVM::LLVMGetValueKind(value) == LLVMInstructionValueKind) {
+			auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(value);
+			if (opcode == LLVMLoad) {
+				auto builder2 = DynamicLLVM::LLVMCreateBuilderInContext(_context);
+				DynamicLLVM::LLVMPositionBuilderBefore(builder2, value);
+				auto load = DynamicLLVM::LLVMBuildLoad2(builder2, int64Type, DynamicLLVM::LLVMGetOperand(value, 0), "");
+				DynamicLLVM::LLVMSetAlignment(load, DynamicLLVM::LLVMGetAlignment(value));
+				DynamicLLVM::LLVMDisposeBuilder(builder2);
+				return load;
+			}
+			if (opcode == LLVMIntToPtr && DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(value, 0)) == int64Type) {
+				return DynamicLLVM::LLVMGetOperand(value, 0);
+			}
+			if (opcode == LLVMSelect) {
+				auto builder2 = DynamicLLVM::LLVMCreateBuilderInContext(_context);
+				auto a = addressOf(builder, DynamicLLVM::LLVMGetOperand(value, 1), depth + 1);
+				auto b = addressOf(builder, DynamicLLVM::LLVMGetOperand(value, 2), depth + 1);
+				DynamicLLVM::LLVMPositionBuilderBefore(builder2, value);
+				auto choice = DynamicLLVM::LLVMBuildSelect(builder2, DynamicLLVM::LLVMGetOperand(value, 0), a, b, "");
+				DynamicLLVM::LLVMDisposeBuilder(builder2);
+				return choice;
+			}
+		}
+		return DynamicLLVM::LLVMBuildPtrToInt(builder, value, int64Type, "");
+	}
+
+	// Whether `type` is or holds a function address (a pointer in address space 0, which is also what a pointer to
+	// thread memory is), and the type with the 64-bit integer of the same size and alignment in its place.
+	LLVMTypeRef withAddressesAsIntegers(LLVMTypeRef type, bool& changed) {
+		auto int64Type = DynamicLLVM::LLVMInt64TypeInContext(_context);
+		switch (DynamicLLVM::LLVMGetTypeKind(type)) {
+			case LLVMPointerTypeKind:
+				if (DynamicLLVM::LLVMGetPointerAddressSpace(type) == 0) {
+					changed = true;
+					return int64Type;
+				}
+				return type;
+			case LLVMArrayTypeKind: {
+				auto element = withAddressesAsIntegers(DynamicLLVM::LLVMGetElementType(type), changed);
+				return changed ? DynamicLLVM::LLVMArrayType(element, DynamicLLVM::LLVMGetArrayLength(type)) : type;
+			}
+			case LLVMStructTypeKind: {
+				std::vector<LLVMTypeRef> elements(DynamicLLVM::LLVMCountStructElementTypes(type));
+				DynamicLLVM::LLVMGetStructElementTypes(type, elements.data());
+				bool any = false;
+				for (auto& element: elements) {
+					element = withAddressesAsIntegers(element, any);
+				}
+				if (!any) {
+					return type;
+				}
+				changed = true;
+				return DynamicLLVM::LLVMStructTypeInContext(_context, elements.data(), elements.size(), DynamicLLVM::LLVMIsPackedStruct(type));
+			}
+			default:
+				return type;
+		}
+	}
+
+	// Whether `value`, stored where a function address is kept, is one: a visible function's number, no address, or
+	// an address read from memory (a table entry, or another such slot).
+	static bool isFunctionAddressValue(LLVMValueRef value) {
+		auto kind = DynamicLLVM::LLVMGetValueKind(value);
+		if (kind == LLVMConstantPointerNullValueKind || kind == LLVMUndefValueValueKind || kind == LLVMPoisonValueValueKind) {
+			return true;
+		}
+		if (kind == LLVMConstantExprValueKind) {
+			return DynamicLLVM::LLVMGetConstOpcode(value) == LLVMIntToPtr;
+		}
+		return kind == LLVMInstructionValueKind && DynamicLLVM::LLVMGetInstructionOpcode(value) == LLVMLoad;
+	}
+
+	// Collects the loads and stores of a pointer in address space 0 through `address` (the variable or an element
+	// of it), and returns false when the variable is used otherwise, or holds such a pointer that is no function
+	// address: a pointer stored or loaded that is used as something else than a called address.
+	bool collectAddressSlotUses(LLVMValueRef address, std::vector<LLVMValueRef>& loads, std::vector<LLVMValueRef>& stores, std::vector<LLVMValueRef>& elements, unsigned depth = 0) {
+		if (depth > 8) {
+			return false;
+		}
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(address); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			if (DynamicLLVM::LLVMGetValueKind(user) != LLVMInstructionValueKind) {
+				return false;
+			}
+			switch (DynamicLLVM::LLVMGetInstructionOpcode(user)) {
+				case LLVMGetElementPtr:
+					if (DynamicLLVM::LLVMGetOperand(user, 0) != address || !collectAddressSlotUses(user, loads, stores, elements, depth + 1)) {
+						return false;
+					}
+					elements.push_back(user);
+					break;
+				case LLVMLoad: {
+					auto type = DynamicLLVM::LLVMTypeOf(user);
+					if (DynamicLLVM::LLVMGetTypeKind(type) == LLVMPointerTypeKind) {
+						if (DynamicLLVM::LLVMGetPointerAddressSpace(type) != 0) {
+							return false;
+						}
+						loads.push_back(user);
+					}
+				} break;
+				case LLVMStore: {
+					auto value = DynamicLLVM::LLVMGetOperand(user, 0);
+					if (value == address) {
+						return false;
+					}
+					auto type = DynamicLLVM::LLVMTypeOf(value);
+					if (DynamicLLVM::LLVMGetTypeKind(type) == LLVMPointerTypeKind) {
+						if (DynamicLLVM::LLVMGetPointerAddressSpace(type) != 0 || !isFunctionAddressValue(value)) {
+							return false;
+						}
+						stores.push_back(user);
+					} else if (DynamicLLVM::LLVMGetTypeKind(type) != LLVMIntegerTypeKind && DynamicLLVM::LLVMGetTypeKind(type) != LLVMFloatTypeKind &&
+						DynamicLLVM::LLVMGetTypeKind(type) != LLVMHalfTypeKind) {
+						return false;
+					}
+				} break;
+				case LLVMCall: {
+					// the markers of where the variable is used, which do not depend on its type
+					auto callee = DynamicLLVM::LLVMGetCalledValue(user);
+					if (DynamicLLVM::LLVMGetValueKind(callee) != LLVMFunctionValueKind || nameOf(callee).rfind("llvm.lifetime.", 0) != 0) {
+						return false;
+					}
+				} break;
+				default:
+					return false;
+			}
+		}
+		return true;
+	}
+
+	// Whether every use of `value` (a function address read from a slot) is a call through it, a choice of such
+	// addresses that is called, or a store of it into another slot.
+	static bool usedOnlyAsCalledAddress(LLVMValueRef value, unsigned depth = 0) {
+		if (depth > 8) {
+			return false;
+		}
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(value); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			if (DynamicLLVM::LLVMGetValueKind(user) != LLVMInstructionValueKind) {
+				return false;
+			}
+			switch (DynamicLLVM::LLVMGetInstructionOpcode(user)) {
+				case LLVMCall:
+					if (DynamicLLVM::LLVMGetCalledValue(user) != value) {
+						return false;
+					}
+					break;
+				case LLVMSelect:
+					if (DynamicLLVM::LLVMGetOperand(user, 0) == value || !usedOnlyAsCalledAddress(user, depth + 1)) {
+						return false;
+					}
+					break;
+				case LLVMStore:
+					if (DynamicLLVM::LLVMGetOperand(user, 0) != value) {
+						return false;
+					}
+					break;
+				default:
+					return false;
+			}
+		}
+		return true;
+	}
+
+	// A local variable that keeps function addresses (an array of them, or a structure with one) keeps their numbers
+	// instead: the translation has no type for a function address, but has one for the integer. A variable that
+	// keeps a pointer to thread memory is left as it is.
+	void keepFunctionAddressesAsIntegers() {
+		auto int64Type = DynamicLLVM::LLVMInt64TypeInContext(_context);
+		std::vector<LLVMValueRef> variables;
+		for (auto function: reachable()) {
+			for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+				for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+					if (DynamicLLVM::LLVMGetInstructionOpcode(inst) == LLVMAlloca) {
+						variables.push_back(inst);
+					}
+				}
+			}
+		}
+		auto builder = DynamicLLVM::LLVMCreateBuilderInContext(_context);
+		for (auto variable: variables) {
+			bool changed = false;
+			auto integerType = withAddressesAsIntegers(DynamicLLVM::LLVMGetAllocatedType(variable), changed);
+			std::vector<LLVMValueRef> loads, stores, elements;
+			if (!changed || !collectAddressSlotUses(variable, loads, stores, elements) || loads.empty()) {
+				continue;
+			}
+			bool onlyCalled = true;
+			for (auto load: loads) {
+				onlyCalled = onlyCalled && usedOnlyAsCalledAddress(load);
+			}
+			if (!onlyCalled) {
+				continue;
+			}
+			DynamicLLVM::LLVMPositionBuilderBefore(builder, variable);
+			auto replacement = DynamicLLVM::LLVMBuildAlloca(builder, integerType, "");
+			DynamicLLVM::LLVMSetAlignment(replacement, DynamicLLVM::LLVMGetAlignment(variable));
+			DynamicLLVM::LLVMReplaceAllUsesWith(variable, replacement);
+			DynamicLLVM::LLVMInstructionEraseFromParent(variable);
+			// the element addresses are computed with the integer in place of the address too (the same offsets),
+			// the outermost first, whose replacement the ones computed from it then use
+			for (auto it = elements.rbegin(); it != elements.rend(); ++it) {
+				auto element = *it;
+				bool elementChanged = false;
+				auto sourceType = withAddressesAsIntegers(DynamicLLVM::LLVMGetGEPSourceElementType(element), elementChanged);
+				if (!elementChanged) {
+					continue;
+				}
+				std::vector<LLVMValueRef> indices;
+				for (int i = 1; i < DynamicLLVM::LLVMGetNumOperands(element); ++i) {
+					indices.push_back(DynamicLLVM::LLVMGetOperand(element, i));
+				}
+				DynamicLLVM::LLVMPositionBuilderBefore(builder, element);
+				auto rebuilt = DynamicLLVM::LLVMBuildGEP2(builder, sourceType, DynamicLLVM::LLVMGetOperand(element, 0), indices.data(), indices.size(), "");
+				DynamicLLVM::LLVMReplaceAllUsesWith(element, rebuilt);
+				DynamicLLVM::LLVMInstructionEraseFromParent(element);
+			}
+			for (auto store: stores) {
+				DynamicLLVM::LLVMPositionBuilderBefore(builder, store);
+				auto number = addressOf(builder, DynamicLLVM::LLVMGetOperand(store, 0));
+				auto old = DynamicLLVM::LLVMGetOperand(store, 0);
+				DynamicLLVM::LLVMSetOperand(store, 0, number);
+				eraseIfUnused(old);
+			}
+			for (auto load: loads) {
+				DynamicLLVM::LLVMPositionBuilderBefore(builder, load);
+				auto number = DynamicLLVM::LLVMBuildLoad2(builder, int64Type, DynamicLLVM::LLVMGetOperand(load, 0), "");
+				DynamicLLVM::LLVMSetAlignment(number, DynamicLLVM::LLVMGetAlignment(load));
+				auto address = DynamicLLVM::LLVMBuildIntToPtr(builder, number, DynamicLLVM::LLVMTypeOf(load), "");
+				DynamicLLVM::LLVMReplaceAllUsesWith(load, address);
+				DynamicLLVM::LLVMInstructionEraseFromParent(load);
+			}
+		}
+		DynamicLLVM::LLVMDisposeBuilder(builder);
+	}
+
+	void dispatchIndirectCalls() {
+		std::vector<LLVMValueRef> calls;
+		for (auto function = DynamicLLVM::LLVMGetFirstFunction(_module); function; function = DynamicLLVM::LLVMGetNextFunction(function)) {
+			for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+				for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+					if (isIndirectCall(inst)) {
+						calls.push_back(inst);
+					}
+				}
+			}
+		}
+		auto int64Type = DynamicLLVM::LLVMInt64TypeInContext(_context);
+		auto builder = DynamicLLVM::LLVMCreateBuilderInContext(_context);
+		for (auto call: calls) {
+			auto functionType = DynamicLLVM::LLVMGetCalledFunctionType(call);
+			if (DynamicLLVM::LLVMIsFunctionVarArg(functionType)) {
+				throw std::runtime_error("Indirect call of a variadic function type");
+			}
+			auto dispatch = dispatcher(functionType);
+			DynamicLLVM::LLVMPositionBuilderBefore(builder, call);
+			std::vector<LLVMValueRef> arguments;
+			auto callee = DynamicLLVM::LLVMGetCalledValue(call);
+			arguments.push_back(addressOf(builder, callee));
+			auto count = DynamicLLVM::LLVMGetNumArgOperands(call);
+			for (unsigned i = 0; i < count; ++i) {
+				arguments.push_back(DynamicLLVM::LLVMGetOperand(call, i));
+			}
+			auto replacement = DynamicLLVM::LLVMBuildCall2(builder, DynamicLLVM::LLVMGlobalGetValueType(dispatch), dispatch, arguments.data(), arguments.size(), "");
+			if (DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMGetReturnType(functionType)) != LLVMVoidTypeKind) {
+				DynamicLLVM::LLVMReplaceAllUsesWith(call, replacement);
+			}
+			DynamicLLVM::LLVMInstructionEraseFromParent(call);
+			eraseIfUnused(callee);
+		}
+		DynamicLLVM::LLVMDisposeBuilder(builder);
+	}
+
+	// Erases an address computation that nothing uses any more (the addresses addressOf read as integers).
+	static void eraseIfUnused(LLVMValueRef value, unsigned depth = 0) {
+		if (depth > 16 || DynamicLLVM::LLVMGetValueKind(value) != LLVMInstructionValueKind || DynamicLLVM::LLVMGetFirstUse(value)) {
+			return;
+		}
+		auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(value);
+		if (opcode != LLVMLoad && opcode != LLVMSelect && opcode != LLVMIntToPtr) {
+			return;
+		}
+		std::vector<LLVMValueRef> operands;
+		if (opcode == LLVMSelect) {
+			operands = { DynamicLLVM::LLVMGetOperand(value, 1), DynamicLLVM::LLVMGetOperand(value, 2) };
+		}
+		DynamicLLVM::LLVMInstructionEraseFromParent(value);
+		for (auto operand: operands) {
+			eraseIfUnused(operand, depth + 1);
+		}
+	}
+
+	// Replaces each call of a visible function that is not linked with an undefined value.
+	void dropMissingCalls() {
+		std::vector<LLVMValueRef> calls;
+		for (auto function = DynamicLLVM::LLVMGetFirstFunction(_module); function; function = DynamicLLVM::LLVMGetNextFunction(function)) {
+			if (!DynamicLLVM::LLVMIsDeclaration(function) || referencedName(function).empty()) {
+				continue;
+			}
+			for (auto use = DynamicLLVM::LLVMGetFirstUse(function); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+				auto user = DynamicLLVM::LLVMGetUser(use);
+				if (DynamicLLVM::LLVMGetValueKind(user) == LLVMInstructionValueKind && DynamicLLVM::LLVMGetInstructionOpcode(user) == LLVMCall &&
+					DynamicLLVM::LLVMGetCalledValue(user) == function) {
+					calls.push_back(user);
+				}
+			}
+		}
+		for (auto call: calls) {
+			auto type = DynamicLLVM::LLVMTypeOf(call);
+			if (DynamicLLVM::LLVMGetTypeKind(type) != LLVMVoidTypeKind) {
+				DynamicLLVM::LLVMReplaceAllUsesWith(call, DynamicLLVM::LLVMGetUndef(type));
+			}
+			DynamicLLVM::LLVMInstructionEraseFromParent(call);
+		}
+	}
+
+public:
+	FunctionPointerResolver(LLVMModuleRef module, const std::string& entry, const Iridium::AIR::LinkContext& link):
+		_module(module),
+		_context(DynamicLLVM::LLVMGetModuleContext(module)),
+		_link(link),
+		_entry(entry)
+	{}
+
+	// the names of the visible functions the module calls directly that are not linked
+	std::set<std::string> missing;
+	bool throughAddresses = false;
+
+	void run() {
+		throughAddresses = callsThroughAddresses();
+		missing = link(throughAddresses);
+		replaceAddressUses();
+		if (throughAddresses) {
+			keepFunctionAddressesAsIntegers();
+			dispatchIndirectCalls();
+		}
+		if (!missing.empty()) {
+			dropMissingCalls();
+		}
+	}
+};
+
 // Checks the calls reachable from the kernel and marks the called functions so that the always-inline pass
 // expands them (including the ones the compiler marked noinline).
 void prepareCallsForInlining(LLVMModuleRef module, LLVMValueRef kernel) {
@@ -803,7 +1449,7 @@ void returnFromUnreachableBlocks(LLVMModuleRef module, LLVMValueRef function) {
 
 }
 
-Iridium::AIR::Function::Function(Type type, const std::string& name, const void* bitcode, size_t bitcodeSize):
+Iridium::AIR::Function::Function(Type type, const std::string& name, const void* bitcode, size_t bitcodeSize, const LinkContext* link):
 	_name(name),
 	_type(type)
 {
@@ -831,7 +1477,15 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 
 	_module = LLVMSupport::Module(moduleRef, DynamicLLVM::LLVMDisposeModule);
 
-	// Helper functions called by the kernel are expanded into it first (see prepareCallsForInlining).
+	// The library's visible functions that the module calls are linked into it (see FunctionPointerResolver), and
+	// helper functions called by the kernel are expanded into it (see prepareCallsForInlining).
+	{
+		static const LinkContext none;
+		FunctionPointerResolver resolver(moduleRef, _name, link ? *link : none);
+		resolver.run();
+		_externalFunctions.assign(resolver.missing.begin(), resolver.missing.end());
+		_callsThroughAddresses = resolver.throughAddresses;
+	}
 	{
 		auto kernel = DynamicLLVM::LLVMGetNamedFunction(moduleRef, _name.c_str());
 		if (kernel) {
@@ -5088,6 +5742,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	//DynamicLLVM::LLVMDisposeMessage(tmp);
 
 	auto& funcInfo = outputInfo.functionInfos[_name];
+	funcInfo.externalFunctions = _externalFunctions;
+	funcInfo.callsThroughAddresses = _callsThroughAddresses;
 
 	auto namedMD = DynamicLLVM::LLVMGetFirstNamedMetadata(_module.get());
 
@@ -7803,7 +8459,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	builder.endFunction();
 };
 
-Iridium::AIR::Library::Library(const void* data, size_t size) {
+namespace {
+
+struct FunctionListEntry {
+	Iridium::AIR::Function::Type type;
+	std::string name;
+	const void* bitcode;
+	size_t bitcodeSize;
+};
+
+// The functions a Metal library lists, with their bitcode.
+std::vector<FunctionListEntry> readFunctionList(const void* data, size_t size) {
+	using namespace Iridium;
+	using Iridium::AIR::Function;
 	ByteReader reader(data, size);
 
 	// the header has a minimum length of 88 bytes
@@ -7838,12 +8506,14 @@ Iridium::AIR::Library::Library(const void* data, size_t size) {
 
 	auto funcEntryCount = reader.readIntegerLE<uint32_t>();
 
+	std::vector<FunctionListEntry> entries;
+
 	for (size_t i = 0; i < funcEntryCount; ++i) {
 		auto tagGroupSize = reader.readIntegerLE<uint32_t>();
 		// for some reason, the tag group size includes the size itself, but tag sizes do *not* include the tag headers
 		auto subreader = reader.subrange(tagGroupSize - 4);
 
-		Function::Type funcType;
+		Function::Type funcType = Function::Type::Unqualified;
 		std::string funcName;
 		const void* bitcode = nullptr;
 		size_t bitcodeSize = 0;
@@ -7889,8 +8559,81 @@ Iridium::AIR::Library::Library(const void* data, size_t size) {
 			}
 		}
 
-		_functions.try_emplace(funcName, funcType, funcName, bitcode, bitcodeSize);
+		entries.push_back(FunctionListEntry { funcType, funcName, bitcode, bitcodeSize });
 	}
+
+	return entries;
+}
+
+bool isEntryFunction(Iridium::AIR::Function::Type type) {
+	using Type = Iridium::AIR::Function::Type;
+	return type == Type::Vertex || type == Type::Fragment || type == Type::Kernel;
+}
+
+}
+
+// Only vertex, fragment and kernel functions are entry points. The others (visible functions, among them) are linked
+// into the entry functions that call them, so they are known before any entry function is made.
+Iridium::AIR::Library::Library(const void* data, size_t size) {
+	auto entries = readFunctionList(data, size);
+	for (auto& entry: entries) {
+		if (isEntryFunction(entry.type)) {
+			continue;
+		}
+		if (!entry.bitcode || entry.bitcodeSize == 0) {
+			throw std::runtime_error("Function " + entry.name + " has no bitcode");
+		}
+		_link.linkable.try_emplace(entry.name, LinkableFunction { static_cast<uint8_t>(entry.type), entry.bitcode, entry.bitcodeSize });
+		if (entry.type == Function::Type::Visible) {
+			_outputInfo.functionInfos[entry.name].type = FunctionType::Visible;
+		}
+	}
+	for (auto& entry: entries) {
+		if (isEntryFunction(entry.type)) {
+			_functions.try_emplace(entry.name, entry.type, entry.name, entry.bitcode, entry.bitcodeSize, &_link);
+		}
+	}
+};
+
+Iridium::AIR::Library::Library(const void* data, size_t size, const std::string& entryName, const std::vector<LinkedFunction>& linked) {
+	auto entries = readFunctionList(data, size);
+	for (auto& entry: entries) {
+		if (!isEntryFunction(entry.type) && entry.bitcode && entry.bitcodeSize) {
+			_link.linkable.try_emplace(entry.name, LinkableFunction { static_cast<uint8_t>(entry.type), entry.bitcode, entry.bitcodeSize });
+		}
+	}
+	// a linked function takes the place of a function of the library of the same name
+	std::unordered_map<const void*, std::vector<FunctionListEntry>> libraries;
+	for (auto& function: linked) {
+		auto [it, inserted] = libraries.try_emplace(function.libraryData);
+		if (inserted) {
+			it->second = readFunctionList(function.libraryData, function.librarySize);
+		}
+		auto found = std::find_if(it->second.begin(), it->second.end(), [&](const FunctionListEntry& entry) {
+			return entry.name == function.name;
+		});
+		if (found == it->second.end() || found->type != Function::Type::Visible || !found->bitcode || !found->bitcodeSize) {
+			throw std::runtime_error("The linked function " + function.name + " is not a visible function of its library");
+		}
+		_link.linkable[function.name] = LinkableFunction { static_cast<uint8_t>(found->type), found->bitcode, found->bitcodeSize };
+		_candidates.insert(function.name);
+	}
+	// what a linked function calls directly may be in its own library
+	for (auto& [data, entries]: libraries) {
+		for (auto& entry: entries) {
+			if (!isEntryFunction(entry.type) && entry.bitcode && entry.bitcodeSize) {
+				_link.linkable.try_emplace(entry.name, LinkableFunction { static_cast<uint8_t>(entry.type), entry.bitcode, entry.bitcodeSize });
+			}
+		}
+	}
+	_link.candidates = &_candidates;
+	for (auto& entry: entries) {
+		if (entry.name == entryName && isEntryFunction(entry.type)) {
+			_functions.try_emplace(entry.name, entry.type, entry.name, entry.bitcode, entry.bitcodeSize, &_link);
+			return;
+		}
+	}
+	throw std::runtime_error("The library has no entry function " + entryName);
 };
 
 const Iridium::AIR::Function* Iridium::AIR::Library::getFunction(const std::string& name) const {
