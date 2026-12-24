@@ -199,8 +199,8 @@ namespace Indium {
 		}
 		for (const auto& argumentBuffer: info.argumentBuffers) {
 			for (const auto& member: argumentBuffer.members) {
-				if (member.kind == ArgumentBufferMemberKind::Pointer) {
-					size = std::max(size, member.addressBlockMember + 1);
+				if (member.kind == ArgumentBufferMemberKind::Pointer && member.addressBlockMember) {
+					size = std::max(size, *member.addressBlockMember + 1);
 				}
 			}
 		}

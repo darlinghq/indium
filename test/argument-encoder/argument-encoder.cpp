@@ -186,6 +186,31 @@ int main() {
 				}
 			}
 
+			// a pointer member the function reads from the argument buffer's memory has no address block member; the
+			// encoder writes the address into the memory as for any other pointer member
+			{
+				auto inMemory = reflection;
+				auto& members = inMemory.functions.at("sampleThrough").argumentBuffers[0].members;
+				members[2].addressBlockMember.reset();
+				members[3].addressBlockMember.reset();
+				auto inMemoryLibrary = device->newLibrary(args_spv, args_spv_len, inMemory, &error);
+				auto inMemoryEncoder = inMemoryLibrary ? inMemoryLibrary->newFunction("sampleThrough")->newArgumentEncoder(0) : nullptr;
+				report(inMemoryEncoder != nullptr, "pointer members without an address block member are accepted");
+				if (!inMemoryEncoder) {
+					std::printf("  message: '%s'\n", error.c_str());
+				}
+				if (inMemoryEncoder) {
+					auto target = device->newBuffer(64, Indium::ResourceOptions::StorageModeShared);
+					auto pointee = device->newBuffer(64, Indium::ResourceOptions::StorageModeShared);
+					std::memset(target->contents(), 0, 64);
+					inMemoryEncoder->setArgumentBuffer(target, 0);
+					inMemoryEncoder->setBuffer(pointee, 8, 3);
+					uint64_t written = 0;
+					std::memcpy(&written, static_cast<char*>(target->contents()) + members[3].offset, 8);
+					report(written == pointee->gpuAddress() + 8, "the address of a pointer member without an address block member is written to the memory");
+				}
+			}
+
 			// reflections that cannot describe the function are refused, each with a reason that names the problem
 			auto refuses = [&](const char* what, const char* reason, const std::function<void(Indium::FunctionReflection&)>& change) {
 				auto broken = reflection;

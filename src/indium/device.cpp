@@ -1725,10 +1725,12 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 						}
 					} else if (member.arrayLength != 1) {
 						return fail(where + " has the pointer member '" + member.name + "' with " + std::to_string(member.arrayLength) + " elements, and a pointer member is one");
-					} else if (member.addressBlockMember >= maxBlockMembers) {
-						return fail(where + " has the pointer member '" + member.name + "' at member " + std::to_string(member.addressBlockMember) + " of the address block, which holds " + std::to_string(maxBlockMembers) + " addresses on this device");
-					} else if (!blockMembers.insert(member.addressBlockMember).second) {
-						return fail(where + " has the pointer member '" + member.name + "' at member " + std::to_string(member.addressBlockMember) + " of the address block, which another buffer has");
+					} else if (!member.addressBlockMember) {
+						// read from the argument buffer's memory
+					} else if (*member.addressBlockMember >= maxBlockMembers) {
+						return fail(where + " has the pointer member '" + member.name + "' at member " + std::to_string(*member.addressBlockMember) + " of the address block, which holds " + std::to_string(maxBlockMembers) + " addresses on this device");
+					} else if (!blockMembers.insert(*member.addressBlockMember).second) {
+						return fail(where + " has the pointer member '" + member.name + "' at member " + std::to_string(*member.addressBlockMember) + " of the address block, which another buffer has");
 					}
 
 				}

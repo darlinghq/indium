@@ -178,8 +178,12 @@ namespace Indium {
 		 */
 		size_t offset = 0;
 
-		/** Pointer members only: the index of the member of the address block that holds the buffer's address. */
-		size_t addressBlockMember = 0;
+		/**
+		 * Pointer members only: the index of the member of the address block that holds the buffer's address. None
+		 * when the function reads the address from the argument buffer's memory, where the app or the
+		 * ArgumentEncoder writes it.
+		 */
+		std::optional<size_t> addressBlockMember;
 		/** Pointer members only: the function may write through the pointer (it is not `constant` or `const`). */
 		bool writable = false;
 	};
