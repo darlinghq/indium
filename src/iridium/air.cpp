@@ -5657,6 +5657,9 @@ static constexpr size_t maxFunctionConstantIndex = 65535;
 static constexpr uint32_t firstStageInRegionSpecializationID = firstFunctionConstantSpecializationID + 2 * (maxFunctionConstantIndex + 1);
 // The grid size a kernel keeps its threads inside (see FunctionInfo::gridSizeSpecializationIDs) follows the stage-in region.
 static constexpr uint32_t firstGridSizeSpecializationID = firstStageInRegionSpecializationID + 6;
+// The second to fourth components of a vector function constant with Metal index N have the SpecIds from
+// firstConstantComponentSpecializationID + 3 * N on; they follow the grid size.
+static constexpr uint32_t firstConstantComponentSpecializationID = firstGridSizeSpecializationID + 3;
 
 // Whether the function calls the threadgroup barrier, whose threads must all arrive and so cannot leave early.
 static bool hasWorkgroupBarrier(LLVMValueRef function) {
@@ -6107,28 +6110,53 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			auto global = fields[0];
 			auto storageType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGlobalGetValueType(global));
-			SPIRV::ResultID value = SPIRV::ResultIDInvalid;
-			if (typeName == "bool") {
-				info.type = FunctionConstantInfo::Type::Bool;
-				value = builder.declareConstantScalar<bool>(false, info.specializationID);
-			} else if (typeName == "short" || typeName == "ushort") {
-				info.type = typeName == "short" ? FunctionConstantInfo::Type::Short : FunctionConstantInfo::Type::UShort;
-				// LLVM represents both 16-bit integers with the same storage type.
-				value = builder.declareConstantScalar<int16_t>(0, info.specializationID);
-			} else if (typeName == "int" || typeName == "uint") {
-				// the 32 bits are the same whichever way they are read, and LLVM has no unsigned integers
-				info.type = typeName == "int" ? FunctionConstantInfo::Type::Int : FunctionConstantInfo::Type::UInt;
-				value = builder.declareConstantScalar<int32_t>(0, info.specializationID);
-			} else if (typeName == "float") {
-				info.type = FunctionConstantInfo::Type::Float;
-				value = builder.declareConstantScalar<float>(0, info.specializationID);
-			} else if (typeName == "half") {
-				// a 16-bit float specialization constant, which Vulkan sets from 2 bytes
-				info.type = FunctionConstantInfo::Type::Half;
-				Iridium::Float16 zero = 0.0;
-				value = builder.declareConstantScalar<const Iridium::Float16*>(&zero, info.specializationID);
-			} else {
+			// a vector constant (float2, ushort4, ...) has a specialization constant per component: the first has
+			// specializationID, the others the SpecIds from firstConstantComponentSpecializationID on (see there)
+			std::string_view baseName;
+			size_t componentCount = 1;
+			if (!splitMetalTypeName(typeName, baseName, componentCount) || typeName.substr(0, 7) == "packed_") {
 				throw ImpossibleResultID("unsupported function constant type " + std::string(typeName));
+			}
+			auto storage = *builder.reverseLookupType(storageType);
+			if ((componentCount == 1) != (storage.backingType != SPIRV::Type::BackingType::Vector) || (componentCount > 1 && storage.entryCount != componentCount)) {
+				throw ImpossibleResultID("function constant " + info.name + " of type " + std::string(typeName) + " is stored in a global of another shape");
+			}
+			auto storageComponentType = componentCount == 1 ? storageType : storage.targetType;
+			std::vector<SPIRV::ResultID> components;
+			for (size_t component = 0; component < componentCount; ++component) {
+				uint32_t specializationID = info.specializationID;
+				if (component > 0) {
+					specializationID = firstConstantComponentSpecializationID + 3 * info.index + (component - 1);
+					info.componentSpecializationIDs.push_back(specializationID);
+				}
+				SPIRV::ResultID value = SPIRV::ResultIDInvalid;
+				if (baseName == "bool") {
+					info.type = FunctionConstantInfo::Type::Bool;
+					value = builder.declareConstantScalar<bool>(false, specializationID);
+					// LLVM keeps a bool in a byte
+					if (builder.reverseLookupType(storageComponentType)->backingType == SPIRV::Type::BackingType::Integer) {
+						value = builder.encodeOp(SPIRV::Opcode::Select, storageComponentType, { value, integerConstantOfType(builder, storageComponentType, 1), integerConstantOfType(builder, storageComponentType, 0) });
+					}
+				} else if (baseName == "short" || baseName == "ushort") {
+					info.type = baseName == "short" ? FunctionConstantInfo::Type::Short : FunctionConstantInfo::Type::UShort;
+					// LLVM represents both 16-bit integers with the same storage type.
+					value = builder.declareConstantScalar<int16_t>(0, specializationID);
+				} else if (baseName == "int" || baseName == "uint") {
+					// the 32 bits are the same whichever way they are read, and LLVM has no unsigned integers
+					info.type = baseName == "int" ? FunctionConstantInfo::Type::Int : FunctionConstantInfo::Type::UInt;
+					value = builder.declareConstantScalar<int32_t>(0, specializationID);
+				} else if (baseName == "float") {
+					info.type = FunctionConstantInfo::Type::Float;
+					value = builder.declareConstantScalar<float>(0, specializationID);
+				} else if (baseName == "half") {
+					// a 16-bit float specialization constant, which Vulkan sets from 2 bytes
+					info.type = FunctionConstantInfo::Type::Half;
+					Iridium::Float16 zero = 0.0;
+					value = builder.declareConstantScalar<const Iridium::Float16*>(&zero, specializationID);
+				} else {
+					throw ImpossibleResultID("unsupported function constant type " + std::string(typeName));
+				}
+				components.push_back(value);
 			}
 
 			auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Private, storageType, 8));
@@ -6137,10 +6165,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.associateExistingResultID(variable, reinterpret_cast<uintptr_t>(global));
 			functionConstantDefined[global] = builder.declareConstantScalar<bool>(false, info.definedSpecializationID);
 
-			if (info.type == FunctionConstantInfo::Type::Bool) {
-				// LLVM keeps a bool in a byte
-				value = builder.encodeOp(SPIRV::Opcode::Select, storageType, { value, builder.declareConstantScalar<int8_t>(1), builder.declareConstantScalar<int8_t>(0) });
-			}
+			auto value = componentCount == 1 ? components[0] : builder.encodeOp(SPIRV::Opcode::CompositeConstruct, storageType, components);
 			builder.encodeStore(variable, value);
 
 			funcInfo.functionConstants.push_back(std::move(info));

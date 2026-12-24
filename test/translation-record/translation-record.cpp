@@ -71,7 +71,7 @@ Indium::TranslationCache::Entry handMade() {
 	FunctionInfo vertex;
 	vertex.type = FunctionType::Vertex;
 	vertex.functionConstants.push_back(FunctionConstantInfo { "flag", FunctionConstantInfo::Type::Bool, 7, 11, 12 });
-	vertex.functionConstants.push_back(FunctionConstantInfo { "scale", FunctionConstantInfo::Type::Float, 8, 13, 14 });
+	vertex.functionConstants.push_back(FunctionConstantInfo { "scale", FunctionConstantInfo::Type::Float, 8, 13, 14, { 15, 16 } });
 	vertex.bindings.push_back(BindingInfo { BindingType::Texture, 3, 5, TextureAccessType::ReadWrite, 9, true, 16 });
 	vertex.bindings.push_back(BindingInfo { BindingType::VertexInput, 1, 2, TextureAccessType::Sample, 0, false });
 	vertex.embeddedSamplers.push_back(EmbeddedSampler {
@@ -119,7 +119,8 @@ void testHandMade() {
 	const auto& vertex = decoded.outputInfo.functionInfos.at("vertex_main");
 	report(vertex.type == Iridium::FunctionType::Vertex && vertex.functionConstants.size() == 2 && vertex.functionConstants[1].name == "scale" &&
 		vertex.functionConstants[1].type == Iridium::FunctionConstantInfo::Type::Float && vertex.functionConstants[1].index == 8 &&
-		vertex.functionConstants[1].specializationID == 13 && vertex.functionConstants[1].definedSpecializationID == 14, "function constants");
+		vertex.functionConstants[1].specializationID == 13 && vertex.functionConstants[1].definedSpecializationID == 14 &&
+		vertex.functionConstants[1].componentSpecializationIDs == std::vector<uint32_t>({ 15, 16 }) && vertex.functionConstants[0].componentSpecializationIDs.empty(), "function constants");
 	report(vertex.bindings.size() == 2 && vertex.bindings[0].type == Iridium::BindingType::Texture && vertex.bindings[0].index == 3 &&
 		vertex.bindings[0].internalIndex == 5 && vertex.bindings[0].textureAccessType == Iridium::TextureAccessType::ReadWrite &&
 		vertex.bindings[0].embeddedSamplerIndex == 9 && vertex.bindings[0].texelBuffer && vertex.bindings[0].arraySize == 16 && vertex.bindings[1].arraySize == 1, "bindings");

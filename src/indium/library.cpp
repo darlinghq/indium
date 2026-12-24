@@ -105,8 +105,11 @@ bool Indium::PrivateFunction::specialize(const FunctionConstantValues& values, s
 	for (const auto& constant: _functionInfo.functionConstants) {
 		auto byIndex = values.byIndex().find(constant.index);
 		auto byName = values.byName().find(constant.name);
-		if ((byIndex != values.byIndex().end() && byIndex->second.type != constant.type) ||
-			(byName != values.byName().end() && byName->second.type != constant.type)) {
+		auto differs = [&](const FunctionConstantValues::Value& value) {
+			return value.type != constant.type || value.componentCount() != constant.componentCount();
+		};
+		if ((byIndex != values.byIndex().end() && differs(byIndex->second)) ||
+			(byName != values.byName().end() && differs(byName->second))) {
 			errorMessage = "the value for function constant " + std::to_string(constant.index) + " ('" + constant.name + "') has another type than the constant";
 			return false;
 		}
@@ -125,7 +128,10 @@ bool Indium::PrivateFunction::specialize(const FunctionConstantValues& values, s
 			}
 		}
 
-		addSpecialization(constant.specializationID, constant.type, value ? value->bits : 0);
+		addSpecialization(constant.specializationID, constant.type, value ? value->component(0) : 0);
+		for (size_t component = 1; component < constant.componentCount(); ++component) {
+			addSpecialization(constant.componentSpecializationIDs[component - 1], constant.type, value ? value->component(component) : 0);
+		}
 		addSpecialization(constant.definedSpecializationID, FunctionConstantType::Bool, value ? 1 : 0);
 	}
 

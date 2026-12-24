@@ -307,6 +307,15 @@ namespace Indium {
 		 * (is_function_constant_defined); indium sets it for every constant that was given a value.
 		 */
 		uint32_t definedSpecializationID = 0;
+
+		/**
+		 * For a vector constant (float2, ushort4, ...), the SpecIds of its second and later components, each a
+		 * scalar of `type`; specializationID is that of the first. Empty for a scalar.
+		 */
+		std::vector<uint32_t> componentSpecializationIDs;
+
+		/** 1 for a scalar, 2 to 4 for a vector. */
+		size_t componentCount() const { return 1 + componentSpecializationIDs.size(); }
 	};
 
 	/**
@@ -317,18 +326,34 @@ namespace Indium {
 		struct Value {
 			FunctionConstantType type = FunctionConstantType::Int;
 
-			/** The value: 0 or 1 for Bool, otherwise the bit pattern of the type in the low bits. */
+			/**
+			 * The value: 0 or 1 for Bool, otherwise the bit pattern of the type in the low bits. For a vector,
+			 * its first component.
+			 */
 			uint64_t bits = 0;
+
+			/** The components of a vector value (of `type` each, as `bits`); empty for a scalar. */
+			std::vector<uint64_t> components;
+
+			size_t componentCount() const { return components.empty() ? 1 : components.size(); }
+			uint64_t component(size_t index) const { return components.empty() ? bits : components[index]; }
 		};
 
-		void setValue(size_t index, FunctionConstantType type, uint64_t bits) { _byIndex[index] = Value { type, bits }; }
-		void setValue(const std::string& name, FunctionConstantType type, uint64_t bits) { _byName[name] = Value { type, bits }; }
+		void setValue(size_t index, FunctionConstantType type, uint64_t bits) { _byIndex[index] = Value { type, bits, {} }; }
+		void setValue(const std::string& name, FunctionConstantType type, uint64_t bits) { _byName[name] = Value { type, bits, {} }; }
+		/** A value for a vector constant: 2 to 4 components of `type`. */
+		void setVectorValue(size_t index, FunctionConstantType type, const std::vector<uint64_t>& components) { _byIndex[index] = vectorValue(type, components); }
+		void setVectorValue(const std::string& name, FunctionConstantType type, const std::vector<uint64_t>& components) { _byName[name] = vectorValue(type, components); }
 		void reset() { _byIndex.clear(); _byName.clear(); }
 
 		const std::map<size_t, Value>& byIndex() const { return _byIndex; }
 		const std::map<std::string, Value>& byName() const { return _byName; }
 
 	private:
+		static Value vectorValue(FunctionConstantType type, const std::vector<uint64_t>& components) {
+			return Value { type, components.empty() ? 0 : components[0], components };
+		}
+
 		std::map<size_t, Value> _byIndex;
 		std::map<std::string, Value> _byName;
 	};

@@ -144,6 +144,12 @@ namespace Iridium {
 
 		/** The SpecId of a VkBool32 that is true when the application provided a value. */
 		uint32_t definedSpecializationID = 0;
+
+		/**
+		 * For a vector constant (float2, ushort4, ...), the SpecIds of its second and later components, each a scalar
+		 * of `type`; specializationID is that of the first. Empty for a scalar.
+		 */
+		std::vector<uint32_t> componentSpecializationIDs;
 	};
 
 	struct FunctionInfo {
