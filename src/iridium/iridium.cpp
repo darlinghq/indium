@@ -36,6 +36,23 @@ void* Iridium::translate(const void* inputData, size_t inputSize, size_t& output
 	}
 };
 
+void* Iridium::translateLinked(const void* inputData, size_t inputSize, const std::string& entry, const std::vector<LinkedFunction>& linked, size_t& outputSize, OutputInfo& outputInfo, std::string* errorMessage) {
+	try {
+		AIR::Library lib(inputData, inputSize, entry, linked);
+		SPIRV::Builder builder;
+
+		lib.buildModule(builder, outputInfo);
+
+		return builder.finalize(outputSize);
+	} catch (const std::exception& e) {
+		if (errorMessage) {
+			*errorMessage = e.what();
+		}
+		outputSize = 0;
+		return nullptr;
+	}
+};
+
 std::string Iridium::translatorId() {
 	return std::string(INDIUM_TRANSLATOR_ID) + "-llvm" + DynamicLLVM::loadedVersion();
 };

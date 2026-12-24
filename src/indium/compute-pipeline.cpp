@@ -1,5 +1,6 @@
 #include <indium/compute-pipeline.private.hpp>
 #include <indium/device.private.hpp>
+#include <indium/function-table.private.hpp>
 #include <indium/shader-capabilities.private.hpp>
 #include <algorithm>
 #include <cstdint>
@@ -17,6 +18,11 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 	_descriptor(descriptor),
 	_descriptorSetLayouts(_privateDevice)
 {
+	if (!_descriptor.computeFunction || _descriptor.computeFunction->functionType() != FunctionType::Kernel) {
+		throw std::invalid_argument("The function of a compute pipeline is not a kernel");
+	}
+	_descriptor.computeFunction = linkPipelineFunction(_privateDevice, _descriptor.computeFunction, _descriptor.linkedFunctions);
+
 	if (_descriptor.stageInputDescriptor) {
 		// TODO
 		//
@@ -233,7 +239,7 @@ size_t Indium::PrivateComputePipelineState::imageblockMemoryLength(Size dimensio
 };
 
 std::shared_ptr<Indium::FunctionHandle> Indium::PrivateComputePipelineState::functionHandle(std::shared_ptr<Function> function) {
-	throw std::runtime_error("TODO");
+	return linkedFunctionHandle(_privateDevice, _descriptor.linkedFunctions, function);
 };
 
 std::shared_ptr<Indium::ComputePipelineState> Indium::PrivateComputePipelineState::newComputePipelineState(const std::vector<std::shared_ptr<Function>>& functions) {
@@ -241,7 +247,7 @@ std::shared_ptr<Indium::ComputePipelineState> Indium::PrivateComputePipelineStat
 };
 
 std::shared_ptr<Indium::VisibleFunctionTable> Indium::PrivateComputePipelineState::newVisibleFunctionTable(const VisibleFunctionTableDescriptor& descriptor) {
-	throw std::runtime_error("TODO");
+	return std::make_shared<PrivateVisibleFunctionTable>(_privateDevice, descriptor);
 };
 
 std::shared_ptr<Indium::IntersectionFunctionTable> Indium::PrivateComputePipelineState::newIntersectionFunctionTable(const IntersectionFunctionTableDescriptor& descriptor) {

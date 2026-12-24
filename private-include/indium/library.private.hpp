@@ -1,5 +1,7 @@
 #pragma once
 
+#include <iridium/iridium.hpp>
+
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -107,6 +109,9 @@ namespace Indium {
 		bool writesStencilUnsupported = false;
 		// the SpecIds of the stage-in region's origin and size (x, y, z each), for a kernel that reads them
 		std::optional<std::array<uint32_t, 6>> stageInRegionSpecializationIDs;
+		// see Iridium::FunctionInfo::externalFunctions and callsThroughAddresses: what a pipeline of the function has to link
+		std::vector<std::string> externalFunctions;
+		bool callsThroughAddresses = false;
 	};
 
 	/** How many descriptors of each class a function's descriptor set has; a texel buffer counts with the images of its access. */
@@ -273,6 +278,9 @@ namespace Indium {
 		 */
 		bool specialize(const FunctionConstantValues& values, std::string& errorMessage);
 
+		/** Gives the function the specialization constants of `other`, a translation of the same function. */
+		void copySpecialization(const PrivateFunction& other);
+
 		/**
 		 * The specialization constants to create a pipeline stage with, or nullptr when the function
 		 * declares none. Valid for the lifetime of the function.
@@ -325,6 +333,13 @@ public:
 		 */
 		VkShaderModule fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs, const std::vector<OutputClamp>& clamps = {});
 
+		/**
+		 * The AIR library (the Metal library's bytes) this library was translated from, kept when a pipeline may have to
+		 * translate one of its functions again with linked functions (see FunctionInfo::externalFunctions); otherwise null.
+		 */
+		const std::shared_ptr<const std::vector<uint8_t>>& air() const { return _air; }
+		void setAir(std::shared_ptr<const std::vector<uint8_t>> air) { _air = std::move(air); }
+
 		/** The SPIR-V OpCapability operands declared by this library's module. */
 		const std::set<uint32_t>& capabilities() const { return _capabilities; }
 
@@ -334,5 +349,9 @@ public:
 		std::mutex _linkedMutex;
 		std::map<std::pair<std::string, std::vector<uint32_t>>, VkShaderModule> _linkedModules;
 		std::set<uint32_t> _capabilities;
+		std::shared_ptr<const std::vector<uint8_t>> _air;
 	};
+
+	/** The functions of a library Iridium translated, as indium describes them. */
+	PrivateLibrary::FunctionInfoMap functionInfosFromTranslation(const Iridium::OutputInfo& outputInfo);
 };

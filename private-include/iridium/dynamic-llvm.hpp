@@ -3,6 +3,7 @@
 #include <llvm-c/BitReader.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/Error.h>
+#include <llvm-c/Linker.h>
 #include <llvm-c/Transforms/PassBuilder.h>
 
 #include <dlfcn.h>
@@ -76,6 +77,8 @@ namespace Iridium {
 			_macro(LLVMCountIncoming) \
 			_macro(LLVMCountParamTypes) \
 			_macro(LLVMCountStructElementTypes) \
+			_macro(LLVMGetStructElementTypes) \
+			_macro(LLVMStructTypeInContext) \
 			_macro(LLVMCreatePassBuilderOptions) \
 			_macro(LLVMCreateMemoryBufferWithMemoryRange) \
 			_macro(LLVMDisposeMemoryBuffer) \
@@ -103,6 +106,7 @@ namespace Iridium {
 			_macro(LLVMSetAlignment) \
 			_macro(LLVMGetAlignment) \
 			_macro(LLVMGetArrayLength) \
+			_macro(LLVMArrayType) \
 			_macro(LLVMGetCalledValue) \
 			_macro(LLVMGetCondition) \
 			_macro(LLVMGetConstOpcode) \
@@ -197,7 +201,23 @@ namespace Iridium {
 			_macro(LLVMAddFunction) \
 			_macro(LLVMDeleteFunction) \
 			_macro(LLVMSetValueName2) \
-			_macro(LLVMTypeOf)
+			_macro(LLVMTypeOf) \
+			_macro(LLVMLinkModules2) \
+			_macro(LLVMAppendBasicBlockInContext) \
+			_macro(LLVMPositionBuilderAtEnd) \
+			_macro(LLVMBuildSwitch) \
+			_macro(LLVMAddCase) \
+			_macro(LLVMBuildPtrToInt) \
+			_macro(LLVMBuildIntToPtr) \
+			_macro(LLVMBuildAlloca) \
+			_macro(LLVMConstIntToPtr) \
+			_macro(LLVMInt64TypeInContext) \
+			_macro(LLVMSetLinkage) \
+			_macro(LLVMCountParams) \
+			_macro(LLVMGetNumArgOperands) \
+			_macro(LLVMGetFunctionCallConv) \
+			_macro(LLVMSetInstructionCallConv) \
+			_macro(LLVMGetUsedValue)
 
 		#define IRIDIUM_DYNAMICLLVM_FUNCTION_DECL(_name) \
 			extern DynamicFunction<decltype(_name)> _name;

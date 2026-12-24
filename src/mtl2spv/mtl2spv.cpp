@@ -82,6 +82,8 @@ int main(int argc, char** argv) {
 				funcTypeCode = 'v';
 			} else if (it->second.type == Iridium::FunctionType::Kernel) {
 				funcTypeCode = 'k';
+			} else if (it->second.type == Iridium::FunctionType::Visible) {
+				funcTypeCode = 'x';
 			}
 
 			outFileJSON << "\t\t\"" << funcTypeCode << '@' << it->first << "\": {" << std::endl;

@@ -17,6 +17,9 @@ namespace Iridium {
 		Vertex = 1,
 		Fragment = 2,
 		Kernel = 3,
+		// a [[visible]] function: not an entry point, but what a function table entry or a direct call of an entry
+		// function can name. Its FunctionInfo has nothing but the type.
+		Visible = 4,
 	};
 
 	enum class BindingType {
@@ -184,6 +187,20 @@ namespace Iridium {
 		 * threadgroup barrier has none, because all of its threads must reach the barrier.
 		 */
 		std::optional<std::array<uint32_t, 3>> gridSizeSpecializationIDs;
+
+		/**
+		 * The visible functions the function calls directly that its library does not have: a pipeline of the
+		 * function has to link functions of these names (translateLinked). The translation of the library alone
+		 * makes such a call do nothing.
+		 */
+		std::vector<std::string> externalFunctions;
+
+		/**
+		 * The function calls through function addresses (a function table). The translation of the library alone
+		 * calls the visible functions of the library through them; a pipeline that links functions translates the
+		 * function with them (translateLinked).
+		 */
+		bool callsThroughAddresses = false;
 	};
 
 	struct OutputInfo {
@@ -198,7 +215,33 @@ namespace Iridium {
 	std::string translatorId();
 
 	/**
+	 * The value a function table entry holds for the visible function `name` of a library. The translation of
+	 * a call through a function table (Metal's visible_function_table, or any call through a function address)
+	 * compares the address it calls with this value for each visible function of the library whose type is the
+	 * call's, so it is what a table entry has to be set to for the function (MTLFunctionHandle). Never 0, which
+	 * names no function.
+	 */
+	uint64_t visibleFunctionAddress(const std::string& name);
+
+	/**
 	 * @returns A pointer allocated with `malloc`, or `nullptr` if translation failed.
 	 */
 	void* translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo);
+
+	/** A visible function a pipeline links: the function `name` of the library in `libraryData`. */
+	struct LinkedFunction {
+		const void* libraryData = nullptr;
+		size_t librarySize = 0;
+		std::string name;
+	};
+
+	/**
+	 * Translates the entry function `entry` of the library alone, as a pipeline that links the visible functions
+	 * `linked` runs it: a direct call of a visible function calls the linked function of its name (or the library's
+	 * own), and a call through a function address calls the linked function whose function table value
+	 * (visibleFunctionAddress) the address is. The output has the one entry point.
+	 *
+	 * @returns A pointer allocated with `malloc`, or `nullptr` if translation failed, with the reason in `errorMessage`.
+	 */
+	void* translateLinked(const void* inputData, size_t inputSize, const std::string& entry, const std::vector<LinkedFunction>& linked, size_t& outputSize, OutputInfo& outputInfo, std::string* errorMessage = nullptr);
 };
