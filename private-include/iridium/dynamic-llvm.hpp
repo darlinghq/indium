@@ -88,6 +88,19 @@ namespace Iridium {
 			_macro(LLVMBuildRet) \
 			_macro(LLVMBuildRetVoid) \
 			_macro(LLVMDisposeBuilder) \
+			_macro(LLVMInstructionClone) \
+			_macro(LLVMInsertIntoBuilder) \
+			_macro(LLVMSetOperand) \
+			_macro(LLVMBuildSelect) \
+			_macro(LLVMConstInt) \
+			_macro(LLVMBuildPhi) \
+			_macro(LLVMBuildCall2) \
+			_macro(LLVMAddIncoming) \
+			_macro(LLVMBuildGEP2) \
+			_macro(LLVMBuildICmp) \
+			_macro(LLVMInt32TypeInContext) \
+			_macro(LLVMBuildLoad2) \
+			_macro(LLVMSetAlignment) \
 			_macro(LLVMGetAlignment) \
 			_macro(LLVMGetArrayLength) \
 			_macro(LLVMGetCalledValue) \
