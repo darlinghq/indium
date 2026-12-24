@@ -25,6 +25,119 @@ static bool isUndefinedWeakFunction(LLVMValueRef function) {
 		&& DynamicLLVM::LLVMGetLinkage(function) == LLVMExternalWeakLinkage;
 }
 
+// The name AIR gives a type in an intrinsic's name: i32, f16, v4f32 and so on. Empty for a type it has no such name for.
+static std::string airTypeToken(LLVMTypeRef type) {
+	using namespace Iridium;
+	switch (DynamicLLVM::LLVMGetTypeKind(type)) {
+		case LLVMIntegerTypeKind:
+			return "i" + std::to_string(DynamicLLVM::LLVMGetIntTypeWidth(type));
+		case LLVMHalfTypeKind:
+			return "f16";
+		case LLVMFloatTypeKind:
+			return "f32";
+		case LLVMDoubleTypeKind:
+			return "f64";
+		case LLVMVectorTypeKind: {
+			auto element = airTypeToken(DynamicLLVM::LLVMGetElementType(type));
+			return element.empty() || element[0] == 'v' ? std::string() : "v" + std::to_string(DynamicLLVM::LLVMGetVectorSize(type)) + element;
+		}
+		default:
+			return {};
+	}
+}
+
+// QUIRK: a module may call `mtl.force_not_checked.load.<type>.p<N>`, declared extern_weak in its
+// air.externally_defined section, without testing that it is defined (the iOS Simulator runtime's own Metal
+// libraries do). No library defines it, and its meaning is not documented. Each call is translated as a plain load
+// of <type> (the function's return type) from its one argument, a pointer in address space N: the behaviour the
+// name says ("load", "not checked"). Evidence: inference from the symbol name only (tier 5), approved by the
+// maintainer on 2026-12-24; no OS version is known. Only a declaration whose name, return type and parameter all
+// agree is treated so; any other undefined function stays refused. Its tests against null become "defined".
+// Test: test/force-not-checked-load (force-not-checked-load and force-not-checked-load-refused).
+static void lowerForceNotCheckedLoads(LLVMModuleRef module) {
+	using namespace Iridium;
+	static const std::string prefix = "mtl.force_not_checked.load.";
+	auto context = DynamicLLVM::LLVMGetModuleContext(module);
+	std::vector<LLVMValueRef> functions;
+	for (auto function = DynamicLLVM::LLVMGetFirstFunction(module); function; function = DynamicLLVM::LLVMGetNextFunction(function)) {
+		size_t length = 0;
+		const char* name = DynamicLLVM::LLVMGetValueName2(function, &length);
+		if (DynamicLLVM::LLVMIsDeclaration(function) && std::string(name, length).compare(0, prefix.size(), prefix) == 0) {
+			functions.push_back(function);
+		}
+	}
+	for (auto function: functions) {
+		size_t length = 0;
+		const char* rawName = DynamicLLVM::LLVMGetValueName2(function, &length);
+		const std::string rest = std::string(rawName, length).substr(prefix.size());
+		auto type = DynamicLLVM::LLVMGlobalGetValueType(function);
+		if (DynamicLLVM::LLVMIsFunctionVarArg(type) || DynamicLLVM::LLVMCountParamTypes(type) != 1) {
+			continue;
+		}
+		LLVMTypeRef parameter;
+		DynamicLLVM::LLVMGetParamTypes(type, &parameter);
+		auto result = DynamicLLVM::LLVMGetReturnType(type);
+		if (DynamicLLVM::LLVMGetTypeKind(parameter) != LLVMPointerTypeKind) {
+			continue;
+		}
+		auto token = airTypeToken(result);
+		if (token.empty() || rest != token + ".p" + std::to_string(DynamicLLVM::LLVMGetPointerAddressSpace(parameter))) {
+			continue;
+		}
+
+		std::vector<LLVMValueRef> calls;
+		std::vector<LLVMValueRef> comparisons;
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(function); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			if (DynamicLLVM::LLVMGetValueKind(user) != LLVMInstructionValueKind) {
+				continue;
+			}
+			auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(user);
+			if (opcode == LLVMCall && DynamicLLVM::LLVMGetCalledValue(user) == function && DynamicLLVM::LLVMGetCalledFunctionType(user) == type) {
+				if (std::find(calls.begin(), calls.end(), user) == calls.end()) {
+					calls.push_back(user);
+				}
+			} else if (opcode == LLVMICmp) {
+				auto other = DynamicLLVM::LLVMGetOperand(user, DynamicLLVM::LLVMGetOperand(user, 0) == function ? 1 : 0);
+				auto predicate = DynamicLLVM::LLVMGetICmpPredicate(user);
+				if (DynamicLLVM::LLVMIsConstant(other) && DynamicLLVM::LLVMIsNull(other) && (predicate == LLVMIntEQ || predicate == LLVMIntNE)
+					&& DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(user)) == LLVMIntegerTypeKind
+					&& std::find(comparisons.begin(), comparisons.end(), user) == comparisons.end()) {
+					comparisons.push_back(user);
+				}
+			}
+		}
+		// the natural alignment of the type, as MSL lays it out (a 3-component vector as a 4-component one)
+		auto scalarType = DynamicLLVM::LLVMGetTypeKind(result) == LLVMVectorTypeKind ? DynamicLLVM::LLVMGetElementType(result) : result;
+		unsigned scalarBytes = DynamicLLVM::LLVMGetTypeKind(scalarType) == LLVMIntegerTypeKind ? (DynamicLLVM::LLVMGetIntTypeWidth(scalarType) + 7) / 8
+			: DynamicLLVM::LLVMGetTypeKind(scalarType) == LLVMHalfTypeKind ? 2 : DynamicLLVM::LLVMGetTypeKind(scalarType) == LLVMFloatTypeKind ? 4 : 8;
+		unsigned components = DynamicLLVM::LLVMGetTypeKind(result) == LLVMVectorTypeKind ? DynamicLLVM::LLVMGetVectorSize(result) : 1;
+		unsigned alignment = scalarBytes * (components == 3 ? 4 : components);
+		if (alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > 16) {
+			continue;
+		}
+
+		auto builder = DynamicLLVM::LLVMCreateBuilderInContext(context);
+		for (auto call: calls) {
+			DynamicLLVM::LLVMPositionBuilderBefore(builder, call);
+			auto load = DynamicLLVM::LLVMBuildLoad2(builder, result, DynamicLLVM::LLVMGetOperand(call, 0), "");
+			DynamicLLVM::LLVMSetAlignment(load, alignment);
+			DynamicLLVM::LLVMReplaceAllUsesWith(call, load);
+			DynamicLLVM::LLVMInstructionEraseFromParent(call);
+		}
+		DynamicLLVM::LLVMDisposeBuilder(builder);
+		// the function is there: its address is not null
+		for (auto comparison: comparisons) {
+			bool equal = DynamicLLVM::LLVMGetICmpPredicate(comparison) == LLVMIntEQ;
+			DynamicLLVM::LLVMReplaceAllUsesWith(comparison, DynamicLLVM::LLVMConstInt(DynamicLLVM::LLVMTypeOf(comparison), equal ? 0 : 1, false));
+			DynamicLLVM::LLVMInstructionEraseFromParent(comparison);
+		}
+		if (!DynamicLLVM::LLVMGetFirstUse(function)) {
+			DynamicLLVM::LLVMDeleteFunction(function);
+		}
+	}
+}
+
 // No library defines the module's undefined weak functions, so their addresses are null, as an undefined weak symbol's
 // is. Code that calls such a function tests its address first: each comparison of the address with null is replaced
 // with its result here, so that the passes that simplify the control flow drop the calls it guards. A call that is not
@@ -1534,6 +1647,7 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 		_externalFunctions.assign(resolver.missing.begin(), resolver.missing.end());
 		_callsThroughAddresses = resolver.throughAddresses;
 	}
+	lowerForceNotCheckedLoads(moduleRef);
 	resolveUndefinedWeakFunctions(moduleRef);
 	{
 		auto kernel = DynamicLLVM::LLVMGetNamedFunction(moduleRef, _name.c_str());
