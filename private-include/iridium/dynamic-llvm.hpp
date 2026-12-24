@@ -169,6 +169,16 @@ namespace Iridium {
 			_macro(LLVMConstNull) \
 			_macro(LLVMReplaceAllUsesWith) \
 			_macro(LLVMInstructionEraseFromParent) \
+			_macro(LLVMIsALoadInst) \
+			_macro(LLVMIsAMDNode) \
+			_macro(LLVMGetInstructionParent) \
+			_macro(LLVMGetBasicBlockParent) \
+			_macro(LLVMRemoveBasicBlockFromParent) \
+			_macro(LLVMAppendExistingBasicBlock) \
+			_macro(LLVMFunctionType) \
+			_macro(LLVMAddFunction) \
+			_macro(LLVMDeleteFunction) \
+			_macro(LLVMSetValueName2) \
 			_macro(LLVMTypeOf)
 
 		#define IRIDIUM_DYNAMICLLVM_FUNCTION_DECL(_name) \

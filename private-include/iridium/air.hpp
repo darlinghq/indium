@@ -49,6 +49,11 @@ namespace Iridium {
 			// for each output, the type its value is converted to before it is stored, or ResultIDInvalid to store it as is
 			std::vector<SPIRV::ResultID> _outputStoreTypes;
 			std::vector<SPIRV::ResultID> _parameterIDs;
+			// the descriptions of the resources bound at program scope that the function uses, which became its
+			// parameters after the declared ones (see bindProgramScopeResources)
+			std::vector<LLVMValueRef> _programScopeBindings;
+
+			void bindProgramScopeResources();
 
 		public:
 			Function(Type type, const std::string& name, const void* bitcode, size_t bitcodeSize);
