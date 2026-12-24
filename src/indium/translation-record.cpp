@@ -37,6 +37,7 @@ bool known(Iridium::BindingType value) {
 		case Iridium::BindingType::Texture:
 		case Iridium::BindingType::Sampler:
 		case Iridium::BindingType::VertexInput:
+		case Iridium::BindingType::InputAttachment:
 			return true;
 	}
 	return false;
