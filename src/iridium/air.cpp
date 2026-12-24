@@ -1449,6 +1449,132 @@ void returnFromUnreachableBlocks(LLVMModuleRef module, LLVMValueRef function) {
 
 }
 
+// Simdgroup matrices. AIR holds an 8x8 matrix in a 64-component vector; the translation gives every thread of the
+// simdgroup the whole matrix (element r * 8 + c is row r, column c), so a load or a store is a plain access of each
+// element, and a multiplication needs no exchange between threads. Every thread of a simdgroup takes part in the
+// matrix functions with the same operands, so each one computes the same matrix.
+static constexpr unsigned simdgroupMatrixElements = 64;
+
+static bool isSimdgroupMatrixType(LLVMTypeRef type) {
+	return DynamicLLVM::LLVMGetTypeKind(type) == LLVMVectorTypeKind && DynamicLLVM::LLVMGetVectorSize(type) == simdgroupMatrixElements;
+}
+
+// The internal function a thread_elements() access of a matrix becomes (see lowerSimdgroupMatrixMemory).
+static constexpr std::string_view simdgroupMatrixThreadElement = "iridium.simdgroup_matrix_thread_element";
+
+// Rewrites the simdgroup matrix loads and stores of `function` into accesses of each element, which are translated
+// like any other access through their pointer (device, constant, threadgroup or thread memory alike):
+// air.simdgroup_matrix_8x8_load(pointer, size, strides, origin) and ..._store(matrix, pointer, size, strides, origin)
+// access row r, column c at element (origin.x + c) * strides.x + (origin.y + r) * strides.y of the pointer (a
+// transposed access swaps the strides and the origin). An extraction of an element from a matrix that was there
+// before, MSL's thread_elements(), becomes a call of simdgroupMatrixThreadElement.
+static void lowerSimdgroupMatrixMemory(LLVMModuleRef module, LLVMValueRef function) {
+	auto nameOf = [](LLVMValueRef value) {
+		size_t length = 0;
+		auto name = DynamicLLVM::LLVMGetValueName2(value, &length);
+		return std::string_view(name ? name : "", length);
+	};
+	std::vector<LLVMValueRef> accesses, extracts;
+	for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+		for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+			auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(inst);
+			if (opcode == LLVMExtractElement && isSimdgroupMatrixType(DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(inst, 0)))) {
+				extracts.push_back(inst);
+				continue;
+			}
+			if (opcode != LLVMCall) {
+				continue;
+			}
+			auto callee = DynamicLLVM::LLVMGetCalledValue(inst);
+			if (!callee || DynamicLLVM::LLVMGetValueKind(callee) != LLVMFunctionValueKind) {
+				continue;
+			}
+			auto name = nameOf(callee);
+			if (name.rfind("air.simdgroup_matrix_8x8_load.", 0) == 0 || name.rfind("air.simdgroup_matrix_8x8_store.", 0) == 0) {
+				accesses.push_back(inst);
+			}
+		}
+	}
+	if (accesses.empty() && extracts.empty()) {
+		return;
+	}
+
+	auto context = DynamicLLVM::LLVMGetModuleContext(module);
+	auto int32Type = DynamicLLVM::LLVMInt32TypeInContext(context);
+	auto int64Type = DynamicLLVM::LLVMInt64TypeInContext(context);
+	auto builder = DynamicLLVM::LLVMCreateBuilderInContext(context);
+
+	for (auto extract: extracts) {
+		auto matrix = DynamicLLVM::LLVMGetOperand(extract, 0);
+		auto elementType = DynamicLLVM::LLVMGetElementType(DynamicLLVM::LLVMTypeOf(matrix));
+		LLVMTypeRef parameters[] = { DynamicLLVM::LLVMTypeOf(matrix), int64Type };
+		auto calleeType = DynamicLLVM::LLVMFunctionType(elementType, parameters, 2, false);
+		std::string calleeName = std::string(simdgroupMatrixThreadElement) + "." + std::to_string(DynamicLLVM::LLVMGetTypeKind(elementType));
+		auto callee = DynamicLLVM::LLVMGetNamedFunction(module, calleeName.c_str());
+		if (!callee) {
+			callee = DynamicLLVM::LLVMAddFunction(module, calleeName.c_str(), calleeType);
+		}
+		DynamicLLVM::LLVMPositionBuilderBefore(builder, extract);
+		auto index = DynamicLLVM::LLVMGetOperand(extract, 1);
+		if (DynamicLLVM::LLVMGetIntTypeWidth(DynamicLLVM::LLVMTypeOf(index)) != 64) {
+			if (!DynamicLLVM::LLVMIsAConstantInt(index)) {
+				throw std::runtime_error("a simdgroup matrix element is taken with an index narrower than 64 bits");
+			}
+			index = DynamicLLVM::LLVMConstInt(int64Type, DynamicLLVM::LLVMConstIntGetZExtValue(index), false);
+		}
+		LLVMValueRef arguments[] = { matrix, index };
+		auto call = DynamicLLVM::LLVMBuildCall2(builder, calleeType, callee, arguments, 2, "");
+		DynamicLLVM::LLVMReplaceAllUsesWith(extract, call);
+		DynamicLLVM::LLVMInstructionEraseFromParent(extract);
+	}
+
+	for (auto call: accesses) {
+		bool store = nameOf(DynamicLLVM::LLVMGetCalledValue(call)).rfind("air.simdgroup_matrix_8x8_store.", 0) == 0;
+		unsigned first = store ? 1 : 0;
+		if (DynamicLLVM::LLVMGetNumArgOperands(call) != first + 4) {
+			throw std::runtime_error("a simdgroup matrix load or store with an unexpected number of operands");
+		}
+		auto matrixType = store ? DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(call, 0)) : DynamicLLVM::LLVMTypeOf(call);
+		if (!isSimdgroupMatrixType(matrixType)) {
+			throw std::runtime_error("a simdgroup matrix load or store of something other than an 8x8 matrix");
+		}
+		auto elementType = DynamicLLVM::LLVMGetElementType(matrixType);
+		unsigned elementSize = DynamicLLVM::LLVMGetTypeKind(elementType) == LLVMHalfTypeKind ? 2 : 4;
+		auto pointer = DynamicLLVM::LLVMGetOperand(call, first);
+		auto strides = DynamicLLVM::LLVMGetOperand(call, first + 2);
+		auto origin = DynamicLLVM::LLVMGetOperand(call, first + 3);
+		DynamicLLVM::LLVMPositionBuilderBefore(builder, call);
+		auto component = [&](LLVMValueRef vector, unsigned index) {
+			return DynamicLLVM::LLVMBuildExtractElement(builder, vector, DynamicLLVM::LLVMConstInt(int32Type, index, false), "");
+		};
+		auto strideX = component(strides, 0), strideY = component(strides, 1);
+		auto originX = component(origin, 0), originY = component(origin, 1);
+		auto matrix = store ? DynamicLLVM::LLVMGetOperand(call, 0) : DynamicLLVM::LLVMGetUndef(matrixType);
+		for (unsigned row = 0; row < 8; ++row) {
+			auto rowOffset = DynamicLLVM::LLVMBuildMul(builder, DynamicLLVM::LLVMBuildAdd(builder, originY, DynamicLLVM::LLVMConstInt(int64Type, row, false), ""), strideY, "");
+			for (unsigned column = 0; column < 8; ++column) {
+				auto columnOffset = DynamicLLVM::LLVMBuildMul(builder, DynamicLLVM::LLVMBuildAdd(builder, originX, DynamicLLVM::LLVMConstInt(int64Type, column, false), ""), strideX, "");
+				LLVMValueRef offset = DynamicLLVM::LLVMBuildAdd(builder, rowOffset, columnOffset, "");
+				auto address = DynamicLLVM::LLVMBuildGEP2(builder, elementType, pointer, &offset, 1, "");
+				auto position = DynamicLLVM::LLVMConstInt(int32Type, row * 8 + column, false);
+				if (store) {
+					auto value = DynamicLLVM::LLVMBuildExtractElement(builder, matrix, position, "");
+					DynamicLLVM::LLVMSetAlignment(DynamicLLVM::LLVMBuildStore(builder, value, address), elementSize);
+				} else {
+					auto value = DynamicLLVM::LLVMBuildLoad2(builder, elementType, address, "");
+					DynamicLLVM::LLVMSetAlignment(value, elementSize);
+					matrix = DynamicLLVM::LLVMBuildInsertElement(builder, matrix, value, position, "");
+				}
+			}
+		}
+		if (!store) {
+			DynamicLLVM::LLVMReplaceAllUsesWith(call, matrix);
+		}
+		DynamicLLVM::LLVMInstructionEraseFromParent(call);
+	}
+	DynamicLLVM::LLVMDisposeBuilder(builder);
+}
+
 Iridium::AIR::Function::Function(Type type, const std::string& name, const void* bitcode, size_t bitcodeSize, const LinkContext* link):
 	_name(name),
 	_type(type)
@@ -1531,6 +1657,7 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 	choosePointerPhis(_module.get(), _function);
 	selectAtUses(_module.get(), _function);
 	foldNullTextures(_function);
+	lowerSimdgroupMatrixMemory(_module.get(), _function);
 };
 
 
@@ -2003,6 +2130,14 @@ static Iridium::SPIRV::ResultID llvmTypeToSPIRVType(Iridium::SPIRV::Builder& bui
 			// SPIR-V vectors have at least two components: a one-component vector is its element (see isOneComponentVector)
 			if (DynamicLLVM::LLVMGetVectorSize(llvmType) == 1) {
 				return type;
+			}
+			// an 8x8 simdgroup matrix (see lowerSimdgroupMatrixMemory) is an array of its elements, which only
+			// functions hold
+			if (DynamicLLVM::LLVMGetVectorSize(llvmType) == 64) {
+				auto typeInst = *builder.reverseLookupType(type);
+				Type arrayType(Type::ArrayTag {}, type, 64, typeInst.size * 64, typeInst.alignment);
+				arrayType.layoutFree = true;
+				return builder.declareType(arrayType);
 			}
 			return builder.declareType(Type(Type::VectorTag {}, DynamicLLVM::LLVMGetVectorSize(llvmType), type));
 		} break;
@@ -3404,6 +3539,64 @@ static Iridium::SPIRV::ResultID integerTypeWithSign(Iridium::SPIRV::Builder& bui
 // Also translates the shuffles, the ballot and the votes of the quad-group functions, air.quad_<operation>[.<s|u>].<type>,
 // which work on the groups of four consecutive lanes of a subgroup. `subgroupInput(builtin)` loads one of the 32-bit
 // built-ins of the subgroup.
+// The value functions of simdgroup matrices (see lowerSimdgroupMatrixMemory): a matrix filled with one value
+// (init_filled), one with a value on its diagonal and zeros elsewhere (init_diag), the product of two matrices plus a
+// third (multiply_accumulate, a * b + c), and the elements one thread holds, MSL's thread_elements(): thread l holds
+// elements 2l and 2l + 1. `laneInput()` loads the thread's index in its simdgroup.
+template <typename LaneInput>
+static Iridium::SPIRV::ResultID translateSimdgroupMatrix(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID type, LaneInput&& laneInput) {
+	using namespace Iridium::SPIRV;
+	auto operand = [&](unsigned index) { return llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, index)); };
+	if (name.rfind(simdgroupMatrixThreadElement, 0) == 0) {
+		auto matrix = operand(0);
+		auto matrixType = builder.lookupResultType(matrix);
+		auto u32Type = builder.declareType(Type(Type::IntegerTag {}, 32, false));
+		auto index = builder.encodeOp(Opcode::UConvert, u32Type, { builder.encodeBitcast(builder.declareType(Type(Type::IntegerTag {}, 64, false)), operand(1)) });
+		auto element = builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type,
+			builder.encodeArithBinop(Opcode::IAdd, u32Type, builder.encodeArithBinop(Opcode::IMul, u32Type, laneInput(), builder.declareConstantScalar<uint32_t>(2)), index),
+			builder.declareConstantScalar<uint32_t>(simdgroupMatrixElements - 1));
+		auto variable = builder.addFunctionVariable(builder.declareType(Type(Type::PointerTag {}, StorageClass::Function, matrixType, 8)));
+		builder.encodeStore(variable, matrix, 0);
+		auto elementPointer = builder.encodeAccessChain(builder.declareType(Type(Type::PointerTag {}, StorageClass::Function, type, 8)), variable, { element });
+		return builder.encodeLoad(type, elementPointer);
+	}
+	auto info = *builder.reverseLookupType(type);
+	if (info.backingType != Type::BackingType::Array || info.entryCount != simdgroupMatrixElements) {
+		throw ImpossibleResultID(std::string(name) + " does not make an 8x8 matrix");
+	}
+	auto elementType = info.targetType;
+	if (name.rfind("air.simdgroup_matrix_8x8_init_filled.", 0) == 0 || name.rfind("air.simdgroup_matrix_8x8_init_diag.", 0) == 0) {
+		bool diagonal = name.rfind("air.simdgroup_matrix_8x8_init_diag.", 0) == 0;
+		auto value = operand(0);
+		auto zero = builder.declareNullValue(elementType);
+		std::vector<uint32_t> elements;
+		for (unsigned i = 0; i < simdgroupMatrixElements; ++i) {
+			elements.push_back(!diagonal || i / 8 == i % 8 ? value : zero);
+		}
+		return builder.encodeOp(Opcode::CompositeConstruct, type, elements);
+	}
+	if (name.rfind("air.simdgroup_matrix_8x8_multiply_accumulate.", 0) == 0) {
+		std::vector<ResultID> a, b, c;
+		for (unsigned i = 0; i < simdgroupMatrixElements; ++i) {
+			a.push_back(builder.encodeCompositeExtract(elementType, operand(0), { i }));
+			b.push_back(builder.encodeCompositeExtract(elementType, operand(1), { i }));
+			c.push_back(builder.encodeCompositeExtract(elementType, operand(2), { i }));
+		}
+		std::vector<uint32_t> elements;
+		for (unsigned row = 0; row < 8; ++row) {
+			for (unsigned column = 0; column < 8; ++column) {
+				auto sum = c[row * 8 + column];
+				for (unsigned k = 0; k < 8; ++k) {
+					sum = builder.encodeGLSLOp(GLSLOpcode::Fma, elementType, { a[row * 8 + k], b[k * 8 + column], sum });
+				}
+				elements.push_back(sum);
+			}
+		}
+		return builder.encodeOp(Opcode::CompositeConstruct, type, elements);
+	}
+	throw ImpossibleResultID("unsupported simdgroup matrix function " + std::string(name));
+}
+
 template <typename SubgroupInput>
 static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID resultType, SubgroupInput&& subgroupInput, Iridium::SPIRV::ResultID& resID) {
 	using namespace Iridium::SPIRV;
@@ -7992,6 +8185,16 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 							builder.declareConstantScalar<uint32_t>(3),
 							builder.declareConstantScalar<uint32_t>(semantics),
 						});
+					} else if (name == "air.get_simdgroup_size.i16" || name == "air.get_simdgroup_size.i32") {
+						// the threads of a simdgroup, as [[threads_per_simdgroup]] has them
+						builder.requireCapability(SPIRV::Capability::GroupNonUniform);
+						auto size = computeInput(SPIRV::BuiltinID::SubgroupSize, u32Type);
+						resID = name.back() == '6' ? encodeUnsignedResultOp(builder, SPIRV::Opcode::UConvert, type, { size }) : builder.encodeBitcast(type, size);
+					} else if (name.rfind("air.simdgroup_matrix_8x8_", 0) == 0 || name.rfind(simdgroupMatrixThreadElement, 0) == 0) {
+						resID = translateSimdgroupMatrix(builder, inst, name, type, [&]() {
+							builder.requireCapability(SPIRV::Capability::GroupNonUniform);
+							return computeInput(SPIRV::BuiltinID::SubgroupLocalInvocationId, u32Type);
+						});
 					} else if (translateAirSimd(builder, inst, name, type, [&](SPIRV::BuiltinID builtin) {
 						builder.requireCapability(SPIRV::Capability::GroupNonUniform);
 						return computeInput(builtin, u32Type);
@@ -8329,6 +8532,17 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					auto targetType = DynamicLLVM::LLVMTypeOf(inst);
 					auto type = llvmTypeToSPIRVType(builder, targetType);
 
+					// an element of a simdgroup matrix is set by a load (see lowerSimdgroupMatrixMemory), at a constant index
+					if (isSimdgroupMatrixType(targetType)) {
+						if (!DynamicLLVM::LLVMIsAConstantInt(index)) {
+							throw ImpossibleResultID("an element of a simdgroup matrix is set at an index only known at run time");
+						}
+						auto resID = builder.encodeCompositeInsert(type, llvmValueToResultID(builder, component), llvmValueToResultID(builder, vector), { static_cast<uint32_t>(DynamicLLVM::LLVMConstIntGetZExtValue(index)) });
+						builder.associateExistingResultID(resID, reinterpret_cast<uintptr_t>(inst));
+						builder.setResultType(resID, type);
+						break;
+					}
+
 					// inserting the only component of a one-component vector makes the vector that component
 					auto resID = isOneComponentVector(targetType)
 						? llvmValueToResultID(builder, component)
@@ -8343,6 +8557,17 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					auto index = DynamicLLVM::LLVMGetOperand(inst, 1);
 					auto targetType = DynamicLLVM::LLVMTypeOf(inst);
 					auto type = llvmTypeToSPIRVType(builder, targetType);
+
+					// a simdgroup matrix's elements are read by a store (see lowerSimdgroupMatrixMemory), at a constant index
+					if (isSimdgroupMatrixType(DynamicLLVM::LLVMTypeOf(vector))) {
+						if (!DynamicLLVM::LLVMIsAConstantInt(index)) {
+							throw ImpossibleResultID("an element of a simdgroup matrix is read at an index only known at run time");
+						}
+						auto resID = builder.encodeCompositeExtract(type, llvmValueToResultID(builder, vector), { static_cast<uint32_t>(DynamicLLVM::LLVMConstIntGetZExtValue(index)) });
+						builder.associateExistingResultID(resID, reinterpret_cast<uintptr_t>(inst));
+						builder.setResultType(resID, type);
+						break;
+					}
 
 					auto resID = isWideVectorBitcast(vector)
 						? encodeWideVectorElement(builder, vector, index, type)
