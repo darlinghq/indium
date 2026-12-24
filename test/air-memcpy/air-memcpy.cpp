@@ -237,7 +237,7 @@ int main(int argc, char** argv) {
 				mb.emitMemcpyCall(fn, slot, LLVMGetParam(k, 0), 128);
 				return mb.finishKernelContainer(1);
 			},
-			false, "Unsupported llvm.memcpy storage class or size", 0
+			false, "llvm.memcpy copies more than a local or constant array holds", 0
 		},
 		{
 			// Vulkan does not take an access of an i64 that is declared less than 8-aligned
