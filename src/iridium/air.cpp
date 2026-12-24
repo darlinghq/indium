@@ -3364,10 +3364,20 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 	auto operation = parts[0];
 	bool isSigned = parts.size() == 3 && parts[1] == "s";
 	auto typeName = parts.size() > 1 ? parts.back() : std::string_view();
+	// a vector type is v<count><element type> (v4f32); the operations work on each component
+	unsigned componentCount = 1;
+	if (typeName.size() > 2 && typeName[0] == 'v' && typeName[1] >= '2' && typeName[1] <= '4') {
+		componentCount = typeName[1] - '0';
+		typeName = typeName.substr(2);
+	}
 	bool isFloat = typeName == "f32";
 	// broadcasts and shuffles only move values, so narrower ones are moved as 32-bit integers, which every
 	// device can shuffle (8 and 16-bit types need shaderSubgroupExtendedTypes)
 	bool narrow = typeName == "i8" || typeName == "i16" || typeName == "f16";
+	// the same shape as the call's type, with components of `type`
+	auto shaped = [&](ResultID type) {
+		return componentCount == 1 ? type : builder.declareType(Type(Type::VectorTag {}, componentCount, type));
+	};
 
 	// the last operand of a call is the callee
 	unsigned arguments = DynamicLLVM::LLVMGetNumOperands(inst) - 1;
@@ -3381,14 +3391,14 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 	auto u32Type = builder.declareType(Type(Type::IntegerTag {}, 32, false));
 	// the type the group operation works on, and the value operand in it (integers have no sign in LLVM, and SPIR-V
 	// wants both the same)
-	auto operationType = narrow ? u32Type : resultType;
+	auto operationType = narrow ? shaped(u32Type) : resultType;
 	auto typed = [&](unsigned i) {
 		auto id = argument(i);
 		if (narrow) {
 			if (typeName == "f16") {
-				id = builder.encodeBitcast(builder.declareType(Type(Type::IntegerTag {}, 16, false)), id);
+				id = builder.encodeBitcast(shaped(builder.declareType(Type(Type::IntegerTag {}, 16, false))), id);
 			}
-			return builder.encodeUConvert(u32Type, id);
+			return builder.encodeUConvert(operationType, id);
 		}
 		return builder.lookupResultType(id) == resultType ? id : builder.encodeBitcast(resultType, id);
 	};
@@ -3398,7 +3408,7 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 			return id;
 		}
 		auto width = typeName == "i8" ? 8 : 16;
-		return builder.encodeBitcast(resultType, builder.encodeUConvert(builder.declareType(Type(Type::IntegerTag {}, width, false)), id));
+		return builder.encodeBitcast(resultType, builder.encodeUConvert(shaped(builder.declareType(Type(Type::IntegerTag {}, width, false))), id));
 	};
 	// the lane operand is a 16-bit integer
 	auto lane = [&](unsigned i) {
@@ -3475,6 +3485,13 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 		auto high = builder.encodeUConvert(resultType, builder.encodeCompositeExtract(u32Type, ballot, { 1 }));
 		high = builder.encodeArithBinop(Opcode::ShiftLeftLogical, resultType, high, builder.declareConstantScalar<uint32_t>(32));
 		resID = builder.encodeArithBinop(Opcode::BitwiseOr, resultType, low, high);
+		return true;
+	}
+
+	if (operation == "is_first" && !quad) {
+		// whether the thread is the first active one of the simdgroup, the one OpGroupNonUniformElect elects
+		builder.requireCapability(Capability::GroupNonUniform);
+		resID = builder.encodeOp(Opcode::GroupNonUniformElect, resultType, { scopeID });
 		return true;
 	}
 
