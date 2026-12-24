@@ -2302,6 +2302,74 @@ static bool translateFusedMultiplyAdd(Iridium::SPIRV::Builder& builder, LLVMValu
 	return true;
 }
 
+// The LLVM minimum, maximum and absolute value intrinsics, on scalars or vectors of any width:
+//   llvm.minnum, llvm.maxnum: IEEE minNum and maxNum (a NaN operand gives the other operand; either zero of two
+//     zeros), which GLSL.std.450 NMin and NMax are
+//   llvm.minimumnum, llvm.maximumnum: the same, with -0 below +0
+//   llvm.minimum, llvm.maximum: a NaN operand gives NaN, and -0 is below +0
+//   llvm.smin, llvm.smax, llvm.umin, llvm.umax, llvm.abs: signed and unsigned integer minimum and maximum, and the
+//     absolute value (whose second operand only says whether the minimum value gives poison)
+static bool translateMinMaxIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID type, Iridium::SPIRV::ResultID& resID) {
+	using namespace Iridium::SPIRV;
+	if (name.substr(0, 5) != "llvm.") {
+		return false;
+	}
+	auto parts = splitAirName(name);
+	if (parts.size() < 3) {
+		return false;
+	}
+	auto fn = parts[1];
+	auto operand = [&](unsigned index) {
+		return llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, index));
+	};
+
+	static const std::pair<std::string_view, GLSLOpcode> integerOps[] = {
+		{ "smin", GLSLOpcode::SMin }, { "smax", GLSLOpcode::SMax }, { "umin", GLSLOpcode::UMin }, { "umax", GLSLOpcode::UMax },
+	};
+	for (auto& [opName, opcode]: integerOps) {
+		if (fn == opName) {
+			resID = builder.encodeGLSLOp(opcode, type, { operand(0), operand(1) });
+			return true;
+		}
+	}
+	if (fn == "abs") {
+		resID = builder.encodeGLSLOp(GLSLOpcode::SAbs, type, { operand(0) });
+		return true;
+	}
+	if (fn == "minnum" || fn == "maxnum") {
+		resID = builder.encodeGLSLOp(fn == "minnum" ? GLSLOpcode::NMin : GLSLOpcode::NMax, type, { operand(0), operand(1) });
+		return true;
+	}
+
+	bool minimum = fn == "minimum" || fn == "minimumnum";
+	bool propagateNaN = fn == "minimum" || fn == "maximum";
+	if (!minimum && fn != "maximum" && fn != "maximumnum") {
+		return false;
+	}
+	auto info = *builder.reverseLookupType(type);
+	bool vector = info.backingType == Type::BackingType::Vector;
+	auto width = (vector ? *builder.reverseLookupType(info.targetType) : info).scalarWidth;
+	auto bitsScalar = builder.declareType(Type(Type::IntegerTag {}, width, false));
+	auto bitsType = vector ? builder.declareType(Type(Type::VectorTag {}, info.entryCount, bitsScalar)) : bitsScalar;
+	auto boolScalar = builder.declareType(Type(Type::BooleanTag {}));
+	auto boolType = vector ? builder.declareType(Type(Type::VectorTag {}, info.entryCount, boolScalar)) : boolScalar;
+	auto a = operand(0);
+	auto b = operand(1);
+	auto result = builder.encodeGLSLOp(minimum ? GLSLOpcode::FMin : GLSLOpcode::FMax, type, { a, b });
+	// equal operands differ at most in the sign of a zero: the minimum has the sign bit of either, the maximum
+	// that of both
+	auto bitsA = builder.encodeBitcast(bitsType, a);
+	auto bitsB = builder.encodeBitcast(bitsType, b);
+	auto sameValue = builder.encodeBitcast(type, builder.encodeArithBinop(minimum ? Opcode::BitwiseOr : Opcode::BitwiseAnd, bitsType, bitsA, bitsB));
+	result = builder.encodeOp(Opcode::Select, type, { builder.encodeOp(Opcode::FOrdEqual, boolType, { a, b }), sameValue, result });
+	// FMin and FMax leave the result of a NaN operand undefined
+	auto aIsNaN = builder.encodeOp(Opcode::IsNan, boolType, { a });
+	auto bIsNaN = builder.encodeOp(Opcode::IsNan, boolType, { b });
+	result = builder.encodeOp(Opcode::Select, type, { bIsNaN, propagateNaN ? b : a, result });
+	resID = builder.encodeOp(Opcode::Select, type, { aIsNaN, propagateNaN ? a : b, result });
+	return true;
+}
+
 // "f32", "f16", "v3f32", ...
 static bool airTypeTokenIsFloat(std::string_view token) {
 	if (!token.empty() && token[0] == 'v') {
@@ -6140,6 +6208,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					} else if (translateCopysign(builder, inst, name, type, resID)) {
 						// handled
 					} else if (translateFusedMultiplyAdd(builder, inst, name, type, resID)) {
+						// handled
+					} else if (translateMinMaxIntrinsic(builder, inst, name, type, resID)) {
 						// handled
 					} else if (isFloatWidthConversion(name)) {
 						auto arg = DynamicLLVM::LLVMGetOperand(inst, 0);
