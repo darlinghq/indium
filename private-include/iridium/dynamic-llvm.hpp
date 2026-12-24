@@ -121,6 +121,7 @@ namespace Iridium {
 			_macro(LLVMGetFirstFunction) \
 			_macro(LLVMGetNextFunction) \
 			_macro(LLVMGetSection) \
+			_macro(LLVMGetLinkage) \
 			_macro(LLVMGetFirstInstruction) \
 			_macro(LLVMGetFirstNamedMetadata) \
 			_macro(LLVMGetFirstUse) \
