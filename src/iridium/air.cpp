@@ -4313,13 +4313,13 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	if (!pointerType || pointerType->backingType != Type::BackingType::Pointer) {
 		throw ImpossibleResultID("texture operand is not a texture argument");
 	}
-	// A storage texture that is written at a level only known at run time is bound as an array with an image per
-	// level (see storageLevelArraySize): the level picks the element. Only a write names the level.
+	// A storage texture that is read or written at a level only known at run time is bound as an array with an image
+	// per level (see storageLevelArraySize): the level picks the element.
 	bool levelArray = builder.reverseLookupType(pointerType->targetType)->backingType == Type::BackingType::Array;
 	if (levelArray) {
 		auto arrayType = *builder.reverseLookupType(pointerType->targetType);
-		if (!write || builder.reverseLookupType(arrayType.targetType)->backingType != Type::BackingType::Image) {
-			throw ImpossibleResultID("texture operand is not a texture argument");
+		if ((!write && !read && !query) || builder.reverseLookupType(arrayType.targetType)->backingType != Type::BackingType::Image) {
+			throw ImpossibleResultID("texture bound per level is used by an intrinsic other than a read, a write or a size query");
 		}
 		pointerType = builder.reverseLookupType(builder.declareType(Type(Type::PointerTag {}, pointerType->pointerStorageClass, arrayType.targetType, 8)));
 	}
@@ -4328,8 +4328,28 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	}
 	auto imageTypeID = pointerType->targetType;
 	auto imageType = *builder.reverseLookupType(imageTypeID);
-	// the image to access: for an array of levels it is chosen by the write below
+	// the image to access: for an array of levels it is chosen by the level, below
 	auto image = levelArray ? ResultIDInvalid : builder.encodeLoad(imageTypeID, texturePointer);
+	// the image of a level of an array of levels, by a 32-bit index
+	auto levelImageAt = [&](ResultID index) {
+		auto elementPointerType = builder.declareType(Type(Type::PointerTag {}, pointerType->pointerStorageClass, imageTypeID, 8));
+		auto elementPointer = builder.encodeAccessChain(elementPointerType, texturePointer, { index });
+		builder.setResultType(elementPointer, elementPointerType);
+		return builder.encodeLoad(imageTypeID, elementPointer);
+	};
+	// the same by an AIR level, which is unsigned and any width
+	auto levelImage = [&](LLVMValueRef level) {
+		auto levelLLVMType = DynamicLLVM::LLVMTypeOf(level);
+		if (DynamicLLVM::LLVMGetTypeKind(levelLLVMType) != LLVMIntegerTypeKind) {
+			throw ImpossibleResultID("texture level is not an integer");
+		}
+		auto levelValue = llvmValueToResultID(builder, level);
+		if (DynamicLLVM::LLVMGetIntTypeWidth(levelLLVMType) != 32) {
+			levelValue = builder.encodeUConvert(builder.declareType(Type(Type::IntegerTag {}, 32, false)), levelValue);
+		}
+		builder.requireCapability(Capability::StorageImageArrayDynamicIndexing);
+		return levelImageAt(levelValue);
+	};
 	bool texelBuffer = imageType.imageDimensionality == Dim::eBuffer;
 	unsigned dims = (imageType.imageDimensionality == Dim::e1D || texelBuffer) ? 1 : (imageType.imageDimensionality == Dim::e2D ? 2 : 3);
 	bool arrayed = imageType.imageIsArrayed;
@@ -4359,6 +4379,36 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		bool multisampled = imageType.imageIsMultisampled;
 		// the size has a component per dimension (two for a cube) and one more for the layers
 		unsigned sizeDims = cube ? 2 : dims;
+		if (levelArray && numLevels) {
+			// The array's elements past the texture's last level are bound to the last level again. Each level of a
+			// texture is smaller than the one before in some dimension, so the levels are the elements whose size
+			// differs from the one before.
+			unsigned components = sizeDims + (arrayed ? 1 : 0);
+			auto sizeType = components == 1 ? int32Type : builder.declareType(Type(Type::VectorTag {}, components, int32Type));
+			auto boolType = builder.declareType(Type(Type::BooleanTag {}));
+			auto boolsType = components == 1 ? boolType : builder.declareType(Type(Type::VectorTag {}, components, boolType));
+			auto levelSize = [&](uint32_t level) {
+				return builder.encodeOp(Opcode::ImageQuerySize, sizeType, { levelImageAt(builder.declareConstantScalar<uint32_t>(level)) });
+			};
+			ResultID count = builder.declareConstantScalar<int32_t>(1);
+			auto previous = levelSize(0);
+			for (uint32_t level = 1; level < storageLevelArraySize; ++level) {
+				auto size = levelSize(level);
+				auto differs = builder.encodeOp(Opcode::INotEqual, boolsType, { size, previous });
+				if (components > 1) {
+					differs = builder.encodeOp(Opcode::Any, boolType, { differs });
+				}
+				count = builder.encodeArithBinop(Opcode::IAdd, int32Type, count,
+					builder.encodeOp(Opcode::Select, int32Type, { differs, builder.declareConstantScalar<int32_t>(1), builder.declareConstantScalar<int32_t>(0) }));
+				previous = size;
+			}
+			resID = count;
+			return true;
+		}
+		if (levelArray) {
+			// a size of a level names the level; the number of layers is the same at every level
+			image = (width || height || depthQuery) ? levelImage(argument(1)) : levelImageAt(builder.declareConstantScalar<uint32_t>(0));
+		}
 		if (numSamples) {
 			// a texture that is not multisampled has one sample
 			resID = multisampled ? builder.encodeOp(Opcode::ImageQuerySamples, resultType, { image }) : builder.declareConstantScalar<int32_t>(1);
@@ -4509,20 +4559,7 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		// (a texture buffer has no levels: its last operand is a flag)
 		auto level = argument(3 + layerOperands);
 		if (levelArray) {
-			auto levelValue = operand(3 + layerOperands);
-			auto levelLLVMType = DynamicLLVM::LLVMTypeOf(level);
-			if (DynamicLLVM::LLVMGetTypeKind(levelLLVMType) != LLVMIntegerTypeKind) {
-				throw ImpossibleResultID("texture write level is not an integer");
-			}
-			// the level is unsigned and any width; the index is a 32-bit one
-			if (DynamicLLVM::LLVMGetIntTypeWidth(levelLLVMType) != 32) {
-				levelValue = builder.encodeUConvert(builder.declareType(Type(Type::IntegerTag {}, 32, false)), levelValue);
-			}
-			builder.requireCapability(Capability::StorageImageArrayDynamicIndexing);
-			auto elementPointerType = builder.declareType(Type(Type::PointerTag {}, pointerType->pointerStorageClass, imageTypeID, 8));
-			auto elementPointer = builder.encodeAccessChain(elementPointerType, texturePointer, { levelValue });
-			builder.setResultType(elementPointer, elementPointerType);
-			image = builder.encodeLoad(imageTypeID, elementPointer);
+			image = levelImage(level);
 		} else if (!texelBuffer && (!DynamicLLVM::LLVMIsAConstantInt(level) || DynamicLLVM::LLVMConstIntGetZExtValue(level) != 0)) {
 			throw ImpossibleResultID("texture write to a level other than 0 is unsupported");
 		}
@@ -4700,6 +4737,10 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		}
 		if (storage) {
 			builder.requireCapability(Capability::StorageImageReadWithoutFormat);
+			if (levelArray) {
+				// read(texture, coordinates, [layer,] level)
+				arguments[0] = levelImage(argument(coordinatesIndex + layerOperands + 1));
+			}
 		}
 		value = builder.encodeOp(storage ? Opcode::ImageRead : Opcode::ImageFetch, texelType, arguments);
 	}
@@ -5855,7 +5896,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		funcInfo.stageInterface.clear();
 	}
 
-	// A texture parameter that a write names a level other than 0 of, which may only be known when the kernel runs. Vulkan
+	// A texture parameter that a write or a read names a level other than 0 of, which may only be known when the kernel runs. Vulkan
 	// binds one level per storage image, so such a texture is declared as an array of images, one per level.
 	std::unordered_set<LLVMValueRef> dynamicLevelTextures;
 	if (_function) {
@@ -5870,13 +5911,23 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				}
 				size_t calleeNameLength = 0;
 				auto calleeName = DynamicLLVM::LLVMGetValueName2(callee, &calleeNameLength);
-				std::string_view writeName(calleeName ? calleeName : "", calleeNameLength);
-				if (writeName.substr(0, 18) != "air.write_texture_") {
+				std::string_view accessName(calleeName ? calleeName : "", calleeNameLength);
+				bool isWrite = accessName.substr(0, 18) == "air.write_texture_";
+				if (!isWrite && accessName.substr(0, 17) != "air.read_texture_") {
 					continue;
 				}
-				// write(texture, coordinates, [face,] [layer,] color, level, ...): a cube has a face operand, an array a layer
-				unsigned layerOperands = (writeName.find("_cube") != writeName.npos ? 1 : 0) + (writeName.find("_array") != writeName.npos ? 1 : 0);
-				unsigned levelIndex = 3 + layerOperands;
+				// a read of a texture that is only read names a read sampler (a pointer), and takes the level as a
+				// sampled image does
+				if (!isWrite && DynamicLLVM::LLVMGetNumOperands(inst) > 2) {
+					auto second = DynamicLLVM::LLVMGetOperand(inst, 1);
+					if (DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(second)) == LLVMPointerTypeKind) {
+						continue;
+					}
+				}
+				// write(texture, coordinates, [face,] [layer,] color, level, ...) and read(texture, coordinates, [face,]
+				// [layer,] level, ...): a cube has a face operand, an array a layer
+				unsigned layerOperands = (accessName.find("_cube") != accessName.npos ? 1 : 0) + (accessName.find("_array") != accessName.npos ? 1 : 0);
+				unsigned levelIndex = (isWrite ? 3 : 2) + layerOperands;
 				if (levelIndex >= static_cast<unsigned>(DynamicLLVM::LLVMGetNumOperands(inst)) - 1) {
 					continue;
 				}
@@ -5956,7 +6007,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			// a texture_buffer is a range of a buffer bound as a texel buffer, not an image
 			bool texelBuffer = textureClassName == "texture_buffer";
-			bool levelArray = !texelBuffer && accessType != TextureAccessType::Sample && dynamicLevelTextures.count(DynamicLLVM::LLVMGetParam(_function, i)) != 0;
+			bool levelArray = !texelBuffer && (accessType == TextureAccessType::Write || accessType == TextureAccessType::ReadWrite) && dynamicLevelTextures.count(DynamicLLVM::LLVMGetParam(_function, i)) != 0;
 			funcInfo.bindings.push_back(BindingInfo { BindingType::Texture, bindingIndex, internalBindingIndex, accessType, 0, texelBuffer, levelArray ? storageLevelArraySize : 1 });
 
 			SPIRV::ResultID fakeSampleType = SPIRV::ResultIDInvalid;
