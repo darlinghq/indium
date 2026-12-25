@@ -703,7 +703,7 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
 			// on a lost device the queue completes the command buffer anyway (see PrivateDevice::deviceLost())
 			_privateDevice->noteVulkanFailure(result, "vkQueueSubmit2");
 			if (!_privateDevice->deviceLost()) {
-				// TODO
+				// any other failure has no way to be reported
 				abort();
 			}
 			recordError({ Error::Code::DeviceLost, result });

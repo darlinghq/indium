@@ -1288,15 +1288,25 @@ void Indium::ConcreteTexture::initializeImageLayout(VkImageLayout initialLayout,
 	submitInfo.commandBufferCount = 1;
 	submitInfo.pCommandBuffers = &cmdBuf;
 
+	VkResult result;
 	{
 		std::lock_guard queueLock(_device->graphicsQueueMutex());
-		DynamicVK::vkQueueSubmit(_device->graphicsQueue(), 1, &submitInfo, theFence);
+		result = DynamicVK::vkQueueSubmit(_device->graphicsQueue(), 1, &submitInfo, theFence);
 	}
 	// The transition runs after every command buffer already submitted on the queue, which can take seconds (a CPU
 	// driver, a long dispatch), and Metal sets no limit on how long creating a texture may wait for the GPU.
-	if (DynamicVK::vkWaitForFences(_device->device(), 1, &theFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-		// TODO
-		abort();
+	const char* call = "vkQueueSubmit";
+	if (result == VK_SUCCESS) {
+		call = "vkWaitForFences";
+		result = DynamicVK::vkWaitForFences(_device->device(), 1, &theFence, VK_TRUE, UINT64_MAX);
+	}
+	if (result != VK_SUCCESS) {
+		// On a lost device the texture is still made without its layout: no command that would use it runs any more,
+		// as command buffers complete with an error (see PrivateDevice::deviceLost()).
+		_device->noteVulkanFailure(result, call);
+		if (!_device->deviceLost()) {
+			abort();
+		}
 	}
 
 	DynamicVK::vkDestroyFence(_device->device(), theFence, nullptr);
