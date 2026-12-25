@@ -20,6 +20,7 @@ namespace Indium {
 		SamplerAddressMode rAddressMode = SamplerAddressMode::ClampToEdge;
 		SamplerBorderColor borderColor = SamplerBorderColor::TransparentBlack;
 		bool normalizedCoordinates = true;
+		float lodBias = 0;
 		float lodMinClamp = 0;
 		float lodMaxClamp = std::numeric_limits<float>::max();
 		bool supportArgumentBuffers = false;
