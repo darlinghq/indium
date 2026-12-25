@@ -257,11 +257,38 @@ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Texture>& sou
 	destinationLevel += privateDest->imageBaseLevel();
 	destinationSlice += privateDest->imageBaseLayer();
 
+	// The extent of each level copied. A level is at least one texel in each dimension, and a 2D or array image has a
+	// depth of one at every level, whatever depth the size gives. Nothing is copied when the size has no texels: Vulkan
+	// allows no empty copy.
+	bool volume = privateSource->textureType() == TextureType::e3D;
+	auto levelExtent = [&](size_t i) {
+		VkExtent3D extent;
+		extent.width = static_cast<uint32_t>(std::max<size_t>(1, size.width >> i));
+		extent.height = static_cast<uint32_t>(std::max<size_t>(1, size.height >> i));
+		extent.depth = volume ? static_cast<uint32_t>(std::max<size_t>(1, size.depth >> i)) : 1;
+		return extent;
+	};
+	if (size.width == 0 || size.height == 0 || (volume && size.depth == 0) || sliceCount == 0 || levelCount == 0) {
+		return;
+	}
+
+	// A copy of a texture's region onto itself changes nothing, and Vulkan allows no copy whose source and destination
+	// overlap.
+	bool sameImage = privateSource->image() == privateDest->image();
+	if (sameImage && sourceLevel == destinationLevel && sourceSlice == destinationSlice
+		&& sourceOrigin.x == destinationOrigin.x && sourceOrigin.y == destinationOrigin.y && sourceOrigin.z == destinationOrigin.z) {
+		return;
+	}
+
 	useTexture(*cmdbuf, privateSource, false);
 	useTexture(*cmdbuf, privateDest, true);
 	flushUses(*cmdbuf);
 
-	// first, transition the images to the optimal layouts for transfers (one as the source, the other as the destination)
+	// first, transition the images to the optimal layouts for transfers (one as the source, the other as the destination).
+	// A copy between parts of one image uses the general layout for both: the parts may share levels and slices, which
+	// can only be in one layout, and Vulkan requires the general layout where they do.
+	VkImageLayout sourceLayout = sameImage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	VkImageLayout destinationLayout = sameImage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
 	VkImageMemoryBarrier barriers[2] = {};
 
@@ -270,7 +297,7 @@ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Texture>& sou
 	barriers[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 	barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 	barriers[0].oldLayout = privateSource->imageLayout();
-	barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	barriers[0].newLayout = sourceLayout;
 	barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[0].image = privateSource->image();
@@ -283,13 +310,25 @@ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Texture>& sou
 	barriers[1] = barriers[0];
 	barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	barriers[1].oldLayout = privateDest->imageLayout();
-	barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	barriers[1].newLayout = destinationLayout;
 	barriers[1].image = privateDest->image();
 	// the levels and slices the copy writes, which need not be those it reads
 	barriers[1].subresourceRange.baseMipLevel = destinationLevel;
 	barriers[1].subresourceRange.baseArrayLayer = destinationSlice;
 
-	DynamicVK::vkCmdPipelineBarrier(cmdbuf->commandBuffer(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, sizeof(barriers) / sizeof(*barriers), barriers);
+	// one image is transitioned once, over the levels and slices both parts span
+	uint32_t barrierCount = 2;
+	if (sameImage) {
+		auto lowLevel = std::min(sourceLevel, destinationLevel), lowSlice = std::min(sourceSlice, destinationSlice);
+		barriers[0].subresourceRange.baseMipLevel = lowLevel;
+		barriers[0].subresourceRange.levelCount = std::max(sourceLevel, destinationLevel) + levelCount - lowLevel;
+		barriers[0].subresourceRange.baseArrayLayer = lowSlice;
+		barriers[0].subresourceRange.layerCount = std::max(sourceSlice, destinationSlice) + sliceCount - lowSlice;
+		barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		barrierCount = 1;
+	}
+
+	DynamicVK::vkCmdPipelineBarrier(cmdbuf->commandBuffer(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, barrierCount, barriers);
 
 	// now encode the copy
 
@@ -311,28 +350,26 @@ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Texture>& sou
 		copyInfo.dstOffset.x = destinationOrigin.x;
 		copyInfo.dstOffset.y = destinationOrigin.y;
 		copyInfo.dstOffset.z = destinationOrigin.z;
-		copyInfo.extent.width = size.width / (1ull << i);
-		copyInfo.extent.height = size.height / (1ull << i);
-		copyInfo.extent.depth = size.depth / (1ull << i);
+		copyInfo.extent = levelExtent(i);
 	}
 
-	DynamicVK::vkCmdCopyImage(cmdbuf->commandBuffer(), privateSource->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, privateDest->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, copyInfos.size(), copyInfos.data());
+	DynamicVK::vkCmdCopyImage(cmdbuf->commandBuffer(), privateSource->image(), sourceLayout, privateDest->image(), destinationLayout, copyInfos.size(), copyInfos.data());
 
 	// finally, transition the images back to their original layouts
 
-	barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	barriers[0].oldLayout = sourceLayout;
 	barriers[0].newLayout = privateSource->imageLayout();
-	barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	barriers[0].srcAccessMask = sameImage ? (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT) : VK_ACCESS_TRANSFER_READ_BIT;
 	// TODO: relax this mask if possible
 	barriers[0].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 
-	barriers[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	barriers[1].oldLayout = destinationLayout;
 	barriers[1].newLayout = privateDest->imageLayout();
 	barriers[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	// TODO: relax this mask if possible
 	barriers[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 
-	DynamicVK::vkCmdPipelineBarrier(cmdbuf->commandBuffer(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, sizeof(barriers) / sizeof(*barriers), barriers);
+	DynamicVK::vkCmdPipelineBarrier(cmdbuf->commandBuffer(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, barrierCount, barriers);
 	releaseTexture(*cmdbuf, privateSource);
 	releaseTexture(*cmdbuf, privateDest);
 };

@@ -132,6 +132,12 @@ namespace Indium {
 		uint32_t arraySize = 1;
 
 		/**
+		 * Only meaningful for BindingType::Texture: the function samples the texture through a constant sampler that
+		 * takes coordinates in texels, so it is bound through a view of its first level and layer.
+		 */
+		bool pixelSampled = false;
+
+		/**
 		 * Only meaningful for BindingType::Buffer: the member of the address block (the uniform buffer at descriptor
 		 * binding 0 that holds the buffer addresses) this buffer's address is written to. When it is not set the
 		 * buffer takes the member after the one the previous Buffer binding has, from 0, so the Buffer bindings

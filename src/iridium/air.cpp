@@ -3489,6 +3489,138 @@ static Iridium::SPIRV::ResultID tryLoadLogicalReinterpreted(Iridium::SPIRV::Buil
 	return ResultIDInvalid;
 }
 
+// Reads a local or constant object of type `declaredType` through `pointer` as a value of type `wantedType`, byte for
+// byte, as C++ code that reinterprets an object's storage sees it: the scalars of the object are laid out at their
+// offsets (struct member offsets, array strides, packed vector lanes), and every scalar of the wanted value is
+// assembled from the bytes at its own offset, as an unsigned integer that is then bitcast. The wanted value may not be
+// larger than the object; padding bytes the object has no scalar in read as zero. A Vulkan logical pointer cannot be re-typed, so this is how a load that reinterprets such an
+// object (a struct read as a vector, an array of bytes read as an integer, two halves read as one int) is translated.
+// Returns ResultIDInvalid for objects or values with members that are not integers, floats or booleans.
+static Iridium::SPIRV::ResultID loadLogicalBytes(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID pointer, Iridium::SPIRV::ResultID declaredType, Iridium::SPIRV::ResultID wantedType) {
+	using namespace Iridium::SPIRV;
+	struct Leaf { ResultID value; size_t offset; size_t bytes; };
+	auto unsignedOf = [&](size_t bits) { return builder.declareType(Type(Type::IntegerTag {}, bits, false)); };
+	auto isScalar = [](const Type& type) {
+		return type.backingType == Type::BackingType::Integer || type.backingType == Type::BackingType::FloatingPoint
+			|| type.backingType == Type::BackingType::Boolean;
+	};
+	auto validWidth = [](size_t bits) { return bits == 8 || bits == 16 || bits == 32 || bits == 64; };
+
+	// checks the types first, so that nothing is emitted for a load this cannot translate
+	std::function<bool(ResultID)> supported = [&](ResultID typeID) {
+		auto type = builder.reverseLookupType(typeID);
+		if (!type) {
+			return false;
+		}
+		if (isScalar(*type)) {
+			return type->backingType == Type::BackingType::Boolean || validWidth(type->scalarWidth);
+		}
+		if (type->backingType == Type::BackingType::Vector || type->backingType == Type::BackingType::Array || type->backingType == Type::BackingType::Matrix) {
+			return type->entryCount > 0 && supported(type->targetType);
+		}
+		if (type->backingType == Type::BackingType::Structure) {
+			return std::all_of(type->structureMembers.begin(), type->structureMembers.end(), [&](const Type::Member& member) { return supported(member.id); });
+		}
+		return false;
+	};
+	if (!supported(declaredType) || !supported(wantedType)) {
+		return ResultIDInvalid;
+	}
+	// the pointer may be to an element of a larger object, whose bytes past the element this cannot read
+	if (builder.reverseLookupType(wantedType)->size > builder.reverseLookupType(declaredType)->size) {
+		return ResultIDInvalid;
+	}
+
+	// the bytes of the object, as unsigned integers at their offsets
+	std::vector<Leaf> leaves;
+	std::function<void(ResultID, ResultID, size_t)> flatten = [&](ResultID value, ResultID typeID, size_t offset) {
+		auto type = *builder.reverseLookupType(typeID);
+		if (type.backingType == Type::BackingType::Boolean) {
+			auto u8 = unsignedOf(8);
+			leaves.push_back({ builder.encodeOp(Opcode::Select, u8, { value, builder.declareConstantScalar<uint8_t>(1), builder.declareConstantScalar<uint8_t>(0) }), offset, 1 });
+		} else if (isScalar(type)) {
+			auto asUnsigned = unsignedOf(type.scalarWidth);
+			leaves.push_back({ typeID == asUnsigned ? value : builder.encodeBitcast(asUnsigned, value), offset, type.scalarWidth / 8 });
+		} else if (type.backingType == Type::BackingType::Structure) {
+			for (uint32_t k = 0; k < type.structureMembers.size(); ++k) {
+				const auto& member = type.structureMembers[k];
+				flatten(builder.encodeCompositeExtract(member.id, value, { k }), member.id, offset + member.offset);
+			}
+		} else {
+			auto element = *builder.reverseLookupType(type.targetType);
+			// the lanes of a vector are packed; array elements and matrix columns are a whole allocation apart
+			size_t stride = type.backingType == Type::BackingType::Vector ? element.size : allocationSize(element);
+			for (uint32_t k = 0; k < type.entryCount; ++k) {
+				flatten(builder.encodeCompositeExtract(type.targetType, value, { k }), type.targetType, offset + k * stride);
+			}
+		}
+	};
+	flatten(builder.encodeLoad(declaredType, pointer, 0), declaredType, 0);
+
+	// one scalar of `bytes` bytes at `offset`, as an unsigned integer of that width
+	auto bytesAt = [&](size_t offset, size_t bytes) {
+		size_t accumulatorBits = bytes == 8 ? 64 : 32;
+		auto accumulatorType = unsignedOf(accumulatorBits);
+		ResultID accumulator = ResultIDInvalid;
+		for (const auto& leaf: leaves) {
+			size_t begin = std::max(offset, leaf.offset), end = std::min(offset + bytes, leaf.offset + leaf.bytes);
+			if (begin >= end) {
+				continue;
+			}
+			ResultID part = leaf.value;
+			auto leafType = unsignedOf(leaf.bytes * 8);
+			size_t dropLow = (begin - leaf.offset) * 8;
+			if (leaf.bytes * 8 > accumulatorBits) {
+				if (dropLow) {
+					part = builder.encodeArithBinop(Opcode::ShiftRightLogical, leafType, part, builder.declareConstantScalar<uint32_t>(dropLow));
+				}
+				part = builder.encodeOp(Opcode::UConvert, accumulatorType, { part });
+			} else {
+				if (leaf.bytes * 8 < accumulatorBits) {
+					part = builder.encodeOp(Opcode::UConvert, accumulatorType, { part });
+				}
+				if (dropLow) {
+					part = builder.encodeArithBinop(Opcode::ShiftRightLogical, accumulatorType, part, builder.declareConstantScalar<uint32_t>(dropLow));
+				}
+			}
+			if (size_t raise = (begin - offset) * 8) {
+				part = builder.encodeArithBinop(Opcode::ShiftLeftLogical, accumulatorType, part, builder.declareConstantScalar<uint32_t>(raise));
+			}
+			accumulator = accumulator == ResultIDInvalid ? part : builder.encodeArithBinop(Opcode::BitwiseOr, accumulatorType, accumulator, part);
+		}
+		if (accumulator == ResultIDInvalid) {
+			accumulator = builder.declareNullValue(accumulatorType);
+		}
+		return bytes * 8 < accumulatorBits ? builder.encodeOp(Opcode::UConvert, unsignedOf(bytes * 8), { accumulator }) : accumulator;
+	};
+
+	std::function<ResultID(ResultID, size_t)> assemble = [&](ResultID typeID, size_t offset) -> ResultID {
+		auto type = *builder.reverseLookupType(typeID);
+		if (type.backingType == Type::BackingType::Boolean) {
+			auto u8 = unsignedOf(8);
+			return builder.encodeOp(Opcode::INotEqual, typeID, { bytesAt(offset, 1), builder.declareNullValue(u8) });
+		}
+		if (isScalar(type)) {
+			auto bits = bytesAt(offset, type.scalarWidth / 8);
+			return typeID == unsignedOf(type.scalarWidth) ? bits : builder.encodeBitcast(typeID, bits);
+		}
+		std::vector<uint32_t> parts;
+		if (type.backingType == Type::BackingType::Structure) {
+			for (const auto& member: type.structureMembers) {
+				parts.push_back(assemble(member.id, offset + member.offset));
+			}
+		} else {
+			auto element = *builder.reverseLookupType(type.targetType);
+			size_t stride = type.backingType == Type::BackingType::Vector ? element.size : allocationSize(element);
+			for (uint32_t k = 0; k < type.entryCount; ++k) {
+				parts.push_back(assemble(type.targetType, offset + k * stride));
+			}
+		}
+		return builder.encodeOp(Opcode::CompositeConstruct, typeID, parts);
+	};
+	return assemble(wantedType, 0);
+}
+
 static bool tryStoreLogicalReinterpreted(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID pointer, Iridium::SPIRV::ResultID declaredType, Iridium::SPIRV::StorageClass storageClass, Iridium::SPIRV::ResultID val, Iridium::SPIRV::ResultID valType) {
 	using namespace Iridium::SPIRV;
 	auto valInfo = builder.reverseLookupType(valType);
@@ -5220,12 +5352,14 @@ static bool translateOverflowIntrinsic(Iridium::SPIRV::Builder& builder, LLVMVal
 	return true;
 }
 
-// The 32-bit float scalar or vector type with as many components as `type` when that is a 16-bit float scalar or
-// vector, else ResultIDInvalid. 16-bit float stage interface variables (a vertex function's varyings, a fragment
-// function's inputs and color outputs) are declared with this type, and their values are converted where they are
-// stored or loaded. Both sides of a varying are widened, so they still match; a color output only has to have the
-// attachment's numeric type, so a 32-bit one writes a 16-bit float attachment just as well; and lavapipe fails to
-// compile some fragment shaders that have 16-bit interface variables.
+// The 32-bit scalar or vector type with as many components as `type` when that is a 16-bit float or integer scalar or
+// vector (an integer keeps its signedness), else ResultIDInvalid. 16-bit stage interface variables (a vertex
+// function's inputs and varyings, a fragment function's inputs and color outputs) are declared with this type, and
+// their values are converted where they are stored or loaded (convertInterfaceValue()): Vulkan allows 16-bit Input
+// and Output variables only with the storageInputOutput16 feature, which many devices lack. Both sides of a varying are
+// widened, so they still match; a vertex attribute and a color output only have to have the numeric type (float,
+// signed or unsigned integer) of their format, which the wider type keeps; and lavapipe fails to compile some
+// fragment shaders that have 16-bit interface variables.
 static Iridium::SPIRV::ResultID widenedInterfaceType(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID type) {
 	using namespace Iridium::SPIRV;
 	auto info = builder.reverseLookupType(type);
@@ -5234,11 +5368,48 @@ static Iridium::SPIRV::ResultID widenedInterfaceType(Iridium::SPIRV::Builder& bu
 	}
 	bool vector = info->backingType == Type::BackingType::Vector;
 	auto component = vector ? builder.reverseLookupType(info->targetType) : info;
-	if (!component || component->backingType != Type::BackingType::FloatingPoint || component->scalarWidth != 16) {
+	if (!component || component->scalarWidth != 16) {
 		return ResultIDInvalid;
 	}
-	auto float32 = builder.declareType(Type(Type::FloatTag {}, 32));
-	return vector ? builder.declareType(Type(Type::VectorTag {}, info->entryCount, float32)) : float32;
+	ResultID wide = ResultIDInvalid;
+	if (component->backingType == Type::BackingType::FloatingPoint) {
+		wide = builder.declareType(Type(Type::FloatTag {}, 32));
+	} else if (component->backingType == Type::BackingType::Integer) {
+		wide = builder.declareType(Type(Type::IntegerTag {}, 32, component->integerIsSigned));
+	} else {
+		return ResultIDInvalid;
+	}
+	return vector ? builder.declareType(Type(Type::VectorTag {}, info->entryCount, wide)) : wide;
+}
+
+// Converts `value` between a stage interface type and its widened form (see widenedInterfaceType()): a float is
+// converted, and an integer is sign-extended or truncated if its type is signed, zero-extended or truncated if not.
+static Iridium::SPIRV::ResultID convertInterfaceValue(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID toType, Iridium::SPIRV::ResultID value) {
+	using namespace Iridium::SPIRV;
+	auto info = *builder.reverseLookupType(toType);
+	auto component = info.backingType == Type::BackingType::Vector ? *builder.reverseLookupType(info.targetType) : info;
+	if (component.backingType == Type::BackingType::FloatingPoint) {
+		return builder.encodeFConvert(toType, value);
+	}
+	return builder.encodeOp(component.integerIsSigned ? Opcode::SConvert : Opcode::UConvert, toType, { value });
+}
+
+// The widened type of an integer stage interface variable takes its signedness from the type the AIR descriptor names
+// (air.arg_type_name), since LLVM integers have none: a ushort color output is zero-extended into a uint, which is
+// also the numeric type a UINT attachment needs.
+static Iridium::SPIRV::ResultID signedForDescriptor(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID wideType, LLVMValueRef descriptor) {
+	using namespace Iridium::SPIRV;
+	auto info = *builder.reverseLookupType(wideType);
+	auto component = info.backingType == Type::BackingType::Vector ? *builder.reverseLookupType(info.targetType) : info;
+	if (component.backingType != Type::BackingType::Integer || !descriptor) {
+		return wideType;
+	}
+	if (auto typeNameNode = findAIMDValue(descriptor, "air.arg_type_name")) {
+		auto typeName = llvmMDStringToStringView(typeNameNode);
+		bool isUnsigned = typeName.substr(0, 1) == "u";
+		return integerTypeWithSign(builder, wideType, !isUnsigned);
+	}
+	return wideType;
 }
 
 // Converts a texel from the type an image is accessed with to the type the shader uses: half textures
@@ -5672,9 +5843,11 @@ static constexpr uint32_t storageLevelArraySize = 16;
 // queries. Returns false when `name` is not one of them. `samplerFor` resolves a sampler operand (a constant sampler has no value of its own).
 // `heapTextureFor` gives the pointer to a texture that comes from the resource heap, or ResultIDInvalid for one that is an
 // argument; `isNonUniform` says whether a pointer to a texture or sampler is an element of the heap chosen by a value that
-// may differ between invocations, so that what is loaded through it is decorated NonUniform.
-template<typename SamplerFor, typename IsReadSampler, typename HeapTextureFor, typename IsNonUniform>
-static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID resultType, Iridium::FunctionType stage, SamplerFor&& samplerFor, IsReadSampler&& isReadSampler, HeapTextureFor&& heapTextureFor, IsNonUniform&& isNonUniform, Iridium::SPIRV::ResultID& resID) {
+// may differ between invocations, so that what is loaded through it is decorated NonUniform. `isPixelSampler` says whether a
+// pointer to a sampler is a constant sampler that takes coordinates in texels (coord::pixel), and `notePixelSampled` is told
+// the pointer to each texture that is sampled through one.
+template<typename SamplerFor, typename IsReadSampler, typename HeapTextureFor, typename IsNonUniform, typename IsPixelSampler, typename NotePixelSampled>
+static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID resultType, Iridium::FunctionType stage, SamplerFor&& samplerFor, IsReadSampler&& isReadSampler, HeapTextureFor&& heapTextureFor, IsNonUniform&& isNonUniform, IsPixelSampler&& isPixelSampler, NotePixelSampled&& notePixelSampled, Iridium::SPIRV::ResultID& resID) {
 	using namespace Iridium::SPIRV;
 
 	bool compare = name.substr(0, 25) == "air.sample_compare_depth_";
@@ -5728,8 +5901,11 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		return value;
 	};
 
+	// set by loadSampler: the sampler it loaded takes coordinates in texels
+	bool pixelSampler = false;
 	auto loadSampler = [&](LLVMValueRef value) {
 		auto samplerPointer = samplerFor(value);
+		pixelSampler = isPixelSampler(samplerPointer);
 		auto samplerType = builder.declareType(Type(Type::SamplerTag {}));
 		auto pointerType = builder.reverseLookupType(builder.lookupResultType(samplerPointer));
 		if (!pointerType || pointerType->backingType != Type::BackingType::Pointer || pointerType->targetType != samplerType) {
@@ -6103,7 +6279,12 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		auto offset = cube ? nullptr : argument(gradientSample ? gradientIndex + 4 : lodFlagIndex - 1);
 		auto lodFlag = !gradientSample && lodFlagIndex < argumentCount ? argument(lodFlagIndex) : nullptr;
 		bool givenLod = (lodFlag && DynamicLLVM::LLVMIsAConstantInt(lodFlag)) ? (DynamicLLVM::LLVMConstIntGetZExtValue(lodFlag) != 0) : false;
-		bool explicitLod = !gradientSample && (givenLod || stage != Iridium::FunctionType::Fragment);
+		// A sampler with coordinates in texels reads the base level, and Vulkan allows it no implicit LOD (nor does Metal any
+		// other level), so its samples take level 0 explicitly.
+		bool explicitLod = !gradientSample && (givenLod || stage != Iridium::FunctionType::Fragment || pixelSampler);
+		if (pixelSampler) {
+			notePixelSampled(texturePointer);
+		}
 		bool hasOffset = offset && !DynamicLLVM::LLVMIsNull(offset);
 		bool constantOffset = true;
 		auto offsetID = hasOffset ? airTexelOffset(builder, offset, constantOffset) : ResultIDInvalid;
@@ -6545,6 +6726,8 @@ static std::vector<BlockSet> solveBlockSets(size_t blockCount, const BlockSet& u
 }
 
 void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& outputInfo) {
+	// the binding (an index into funcInfo.bindings) of each variable that is a texture argument
+	std::unordered_map<SPIRV::ResultID, size_t> textureBindingOfVariable;
 	//auto tmp = DynamicLLVM::LLVMPrintModuleToString(_module.get());
 	//std::cout << "    " << tmp << std::endl;
 	//DynamicLLVM::LLVMDisposeMessage(tmp);
@@ -6813,6 +6996,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			if (!isSpecial) {
 				auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMStructGetTypeAtIndex(funcRetType, i));
 				auto storeType = widenedInterfaceType(builder, type);
+				if (storeType != SPIRV::ResultIDInvalid && funcInfo.type == FunctionType::Fragment) {
+					storeType = signedForDescriptor(builder, storeType, returnValueOperand);
+				}
 				if (storeType != SPIRV::ResultIDInvalid) {
 					type = storeType;
 				}
@@ -6839,6 +7025,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			_outputStoreTypes.push_back(SPIRV::ResultIDInvalid);
 		} else {
 			auto storeType = widenedInterfaceType(builder, type);
+			if (storeType != SPIRV::ResultIDInvalid && funcInfo.type == FunctionType::Fragment && !returnValueOperands.empty()) {
+				storeType = signedForDescriptor(builder, storeType, returnValueOperands[0]);
+			}
 			if (storeType != SPIRV::ResultIDInvalid) {
 				type = storeType;
 			}
@@ -7182,7 +7371,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Input);
 			auto load = builder.encodeLoad(variableType, var);
 			if (wideType != SPIRV::ResultIDInvalid) {
-				load = builder.encodeFConvert(type, load);
+				load = convertInterfaceValue(builder, type, load);
 			}
 
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(parameterOperand, paramLocation) } });
@@ -7227,9 +7416,15 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					inputType = integerTypeWithSign(builder, type, false);
 				}
 			}
-			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, inputType, 8));
+			// a 16-bit attribute is read into a 32-bit input of the same numeric type (see widenedInterfaceType())
+			auto wideInputType = widenedInterfaceType(builder, inputType);
+			auto variableType = wideInputType != SPIRV::ResultIDInvalid ? wideInputType : inputType;
+			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, variableType, 8));
 			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Input);
-			auto load = builder.encodeLoad(inputType, var);
+			auto load = builder.encodeLoad(variableType, var);
+			if (wideInputType != SPIRV::ResultIDInvalid) {
+				load = convertInterfaceValue(builder, inputType, load);
+			}
 			if (inputType != type) {
 				load = builder.encodeBitcast(type, load);
 			}
@@ -7529,6 +7724,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.referenceGlobalVariable(var);
 
 			_parameterIDs.push_back(var);
+			textureBindingOfVariable[var] = funcInfo.bindings.size() - 1;
 
 			builder.associateExistingResultID(var, reinterpret_cast<uintptr_t>(DynamicLLVM::LLVMGetParam(_function, i)));
 			builder.setResultType(var, imagePtrType);
@@ -7669,6 +7865,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 	// declares the Vulkan-side sampler for one embedded (constant) sampler state and returns its variable; when `key` is set, it is the
 	// LLVM value the shader refers to it by
+	// the variables of the constant samplers that take coordinates in texels (coord::pixel)
+	std::unordered_set<SPIRV::ResultID> pixelSamplers;
 	auto declareEmbeddedSampler = [&](uint64_t val, std::optional<uintptr_t> key) {
 		// bit positions of each state component (excluding the end point):
 		//   S address mode = [0, 3]
@@ -7739,6 +7937,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		builder.referenceGlobalVariable(var);
 
 		_parameterIDs.push_back(var);
+		if (!usesNormalizedCoords) {
+			pixelSamplers.insert(var);
+		}
 
 		if (key) {
 			builder.associateExistingResultID(var, *key);
@@ -8555,6 +8756,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 							if (stepped == op) {
 								reinterpretedVal = tryLoadLogicalReinterpreted(builder, op, opType.targetType, type);
 								if (reinterpretedVal == SPIRV::ResultIDInvalid) {
+									reinterpretedVal = loadLogicalBytes(builder, op, opType.targetType, type);
+								}
+								if (reinterpretedVal == SPIRV::ResultIDInvalid) {
 									throw ImpossibleResultID("load reinterprets a local or constant object");
 								}
 							} else {
@@ -8852,6 +9056,13 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						return heapElement(texture, imageType, binding, resourceHeapTextureCount);
 					}, [&](SPIRV::ResultID pointer) {
 						return nonUniformHeapPointers.count(pointer) != 0;
+					}, [&](SPIRV::ResultID pointer) {
+						return pixelSamplers.count(pointer) != 0;
+					}, [&](SPIRV::ResultID texture) {
+						auto binding = textureBindingOfVariable.find(texture);
+						if (binding != textureBindingOfVariable.end()) {
+							funcInfo.bindings[binding->second].pixelSampled = true;
+						}
 					}, resID)) {
 						// handled
 					} else if (translateCopysign(builder, inst, name, type, resID)) {
@@ -9243,7 +9454,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 									builder.encodeStore(ptr, elm);
 								} else {
 									if (_outputStoreTypes[i] != SPIRV::ResultIDInvalid) {
-										elm = builder.encodeFConvert(_outputStoreTypes[i], elm);
+										elm = convertInterfaceValue(builder, _outputStoreTypes[i], elm);
 									}
 									builder.encodeStore(_outputValueIDs[i], elm);
 								}
@@ -9254,7 +9465,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 							builder.encodeStore(ptr, val);
 						} else {
 							if (_outputStoreTypes[0] != SPIRV::ResultIDInvalid) {
-								val = builder.encodeFConvert(_outputStoreTypes[0], val);
+								val = convertInterfaceValue(builder, _outputStoreTypes[0], val);
 							}
 							builder.encodeStore(_outputValueIDs[0], val);
 						}

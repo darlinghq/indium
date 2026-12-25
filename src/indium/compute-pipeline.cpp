@@ -10,6 +10,15 @@
 
 Indium::ComputePipelineState::~ComputePipelineState() {};
 
+Indium::ComputePipelineVariant::ComputePipelineVariant(std::shared_ptr<PrivateDevice> device, VkPipeline pipeline):
+	_privateDevice(device),
+	pipeline(pipeline)
+{};
+
+Indium::ComputePipelineVariant::~ComputePipelineVariant() {
+	DynamicVK::vkDestroyPipeline(_privateDevice->device(), pipeline, nullptr);
+};
+
 // the width of the SIMD-groups of Apple GPUs, which Metal code relies on
 static constexpr uint32_t simdgroupWidth = 32;
 
@@ -111,10 +120,12 @@ Indium::PrivateComputePipelineState::~PrivateComputePipelineState() {
 	}
 };
 
-VkPipeline Indium::PrivateComputePipelineState::createPipeline(Size threadsPerThreadgroup, const std::unordered_map<size_t, size_t>& threadgroupMemoryLengths, const std::optional<Size>& gridSize, const Region& stageInRegion) {
-	// The device's pipeline cache makes repeating a creation cheap, within the process and across runs.
-	// Keeping the most recent pipeline for an unchanged threadgroup size would save even that lookup.
+size_t Indium::PrivateComputePipelineState::keptPipelineCount() {
+	std::lock_guard lock(_variantsMutex);
+	return _variants.size();
+};
 
+std::shared_ptr<Indium::ComputePipelineVariant> Indium::PrivateComputePipelineState::createPipeline(Size threadsPerThreadgroup, const std::unordered_map<size_t, size_t>& threadgroupMemoryLengths, const std::optional<Size>& gridSize, const Region& stageInRegion) {
 	VkPipeline pipeline = VK_NULL_HANDLE;
 
 	auto func = std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction);
@@ -184,6 +195,16 @@ VkPipeline Indium::PrivateComputePipelineState::createPipeline(Size threadsPerTh
 		specializationData.insert(specializationData.end(), words, words + functionSpecialization->dataSize / sizeof(uint32_t));
 	}
 
+	// The constants are the only thing that differs between the pipelines of one pipeline state; whether there are grid
+	// size constants changes their number, so it is part of the key too.
+	auto key = specializationData;
+	key.push_back(gridSize ? 1 : 0);
+	std::unique_lock lock(_variantsMutex);
+	if (auto found = _variantsByKey.find(key); found != _variantsByKey.end()) {
+		_variants.splice(_variants.begin(), _variants, found->second);
+		return found->second->second;
+	}
+
 	VkSpecializationInfo specInfo {};
 	specInfo.mapEntryCount = mapEntries.size();
 	specInfo.pMapEntries = mapEntries.data();
@@ -218,7 +239,15 @@ VkPipeline Indium::PrivateComputePipelineState::createPipeline(Size threadsPerTh
 			_privateDevice->shaderCapabilityFeatures()));
 	}
 
-	return pipeline;
+	auto variant = std::make_shared<ComputePipelineVariant>(_privateDevice, pipeline);
+	_variants.emplace_front(key, variant);
+	_variantsByKey[std::move(key)] = _variants.begin();
+	if (_variants.size() > maxKeptPipelines) {
+		// an encoder that used it still holds it until its commands have run
+		_variantsByKey.erase(_variants.back().first);
+		_variants.pop_back();
+	}
+	return variant;
 };
 
 bool Indium::PrivateComputePipelineState::supportsPartialThreadgroups() const {

@@ -51,6 +51,9 @@ namespace Iridium {
 		// the number of descriptors the binding is: more than one for a storage texture that a kernel writes at a level only
 		// known at run time, which is an array of images with one image per level, starting at level 0
 		uint32_t arraySize = 1;
+		// a texture the function samples through a constant sampler that takes coordinates in texels: Vulkan samples
+		// such a texture only through a view of one level and one layer
+		bool pixelSampled = false;
 	};
 
 	struct EmbeddedSampler {

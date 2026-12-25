@@ -5,6 +5,8 @@
 #include <indium/dynamic-vk.hpp>
 #include <indium/pipeline-timing.private.hpp>
 
+#include <algorithm>
+
 Indium::ComputeCommandEncoder::~ComputeCommandEncoder() {};
 
 Indium::PrivateComputeCommandEncoder::PrivateComputeCommandEncoder(std::shared_ptr<PrivateCommandBuffer> commandBuffer, const ComputePassDescriptor& descriptor):
@@ -23,10 +25,15 @@ Indium::PrivateComputeCommandEncoder::PrivateComputeCommandEncoder(std::shared_p
 	}
 };
 
-Indium::PrivateComputeCommandEncoder::~PrivateComputeCommandEncoder() {
-	for (auto& pipeline: _savedPipelines) {
-		DynamicVK::vkDestroyPipeline(_privateDevice->device(), pipeline, nullptr);
+Indium::PrivateComputeCommandEncoder::~PrivateComputeCommandEncoder() {};
+
+VkPipeline Indium::PrivateComputeCommandEncoder::bindPipeline(VkCommandBuffer commandBuffer, Size threadsPerThreadgroup, const std::optional<Size>& gridSize) {
+	auto variant = _pso->createPipeline(threadsPerThreadgroup, _threadgroupMemoryLengths, gridSize, _stageInRegion);
+	if (std::find(_savedPipelines.begin(), _savedPipelines.end(), variant) == _savedPipelines.end()) {
+		_savedPipelines.push_back(variant);
 	}
+	DynamicVK::vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, variant->pipeline);
+	return variant->pipeline;
 };
 
 void Indium::PrivateComputeCommandEncoder::endEncoding() {
@@ -144,10 +151,7 @@ void Indium::PrivateComputeCommandEncoder::dispatchThreadgroups(Size threadgroup
 void Indium::PrivateComputeCommandEncoder::dispatchThreadgroups(Size threadgroupsPerGrid, Size threadsPerThreadgroup, const std::optional<Size>& gridSize) {
 	auto buf = _privateCommandBuffer.lock();
 
-	auto pipeline = _pso->createPipeline(threadsPerThreadgroup, _threadgroupMemoryLengths, gridSize, _stageInRegion);
-	_savedPipelines.push_back(pipeline);
-
-	DynamicVK::vkCmdBindPipeline(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+	bindPipeline(buf->commandBuffer(), threadsPerThreadgroup, gridSize);
 
 	// TODO: avoid re-binding descriptors on every dispatch
 	updateBindings();
@@ -172,10 +176,7 @@ void Indium::PrivateComputeCommandEncoder::dispatchThreadgroups(const std::share
 
 	auto buf = _privateCommandBuffer.lock();
 
-	auto pipeline = _pso->createPipeline(threadsPerThreadgroup, _threadgroupMemoryLengths, std::nullopt, _stageInRegion);
-	_savedPipelines.push_back(pipeline);
-
-	DynamicVK::vkCmdBindPipeline(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+	bindPipeline(buf->commandBuffer(), threadsPerThreadgroup, std::nullopt);
 
 	updateBindings();
 

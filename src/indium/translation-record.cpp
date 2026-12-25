@@ -227,7 +227,7 @@ void write(Writer& out, const Iridium::FunctionConstantInfo& value) {
 }
 
 void write(Writer& out, const Iridium::BindingInfo& value) {
-	const auto& [type, index, internalIndex, textureAccessType, embeddedSamplerIndex, texelBuffer, arraySize] = value;
+	const auto& [type, index, internalIndex, textureAccessType, embeddedSamplerIndex, texelBuffer, arraySize, pixelSampled] = value;
 	out.enumerator(type);
 	out.u64(index);
 	out.u64(internalIndex);
@@ -235,6 +235,7 @@ void write(Writer& out, const Iridium::BindingInfo& value) {
 	out.u64(embeddedSamplerIndex);
 	out.boolean(texelBuffer);
 	out.u32(arraySize);
+	out.boolean(pixelSampled);
 }
 
 void write(Writer& out, const Iridium::EmbeddedSampler& value) {
@@ -370,6 +371,7 @@ void read(Reader& in, Iridium::BindingInfo& value) {
 	value.embeddedSamplerIndex = in.size();
 	value.texelBuffer = in.boolean();
 	value.arraySize = in.u32();
+	value.pixelSampled = in.boolean();
 }
 
 void read(Reader& in, Iridium::EmbeddedSampler& value) {

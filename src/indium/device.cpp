@@ -195,6 +195,7 @@ namespace {
 				descriptor.embeddedSamplerIndex = binding.embeddedSamplerIndex;
 				descriptor.texelBuffer = binding.texelBuffer;
 				descriptor.arraySize = binding.arraySize;
+				descriptor.pixelSampled = binding.pixelSampled;
 
 				functionInfo.bindings.push_back(descriptor);
 			}
@@ -2322,6 +2323,15 @@ std::vector<std::shared_ptr<Indium::Device>> Indium::copyAllDevices() {
 	return std::vector<std::shared_ptr<Device>>(globalDeviceList.begin(), globalDeviceList.end());
 };
 
+void Indium::PrivateDevice::noteVulkanFailure(VkResult result, const char* call) {
+	if (result != VK_ERROR_DEVICE_LOST || _deviceLost.exchange(true, std::memory_order_acq_rel)) {
+		return;
+	}
+	fprintf(stderr, "indium: the Vulkan device was lost (%s returned VK_ERROR_DEVICE_LOST); command buffers that were not finished complete with an error\n", call);
+	// a poller blocked on a semaphore that will never be signaled sees the loss now
+	wakeupEventLoop();
+};
+
 void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
 	// this is held for the entire duration of the poll so we can
 	// ensure we're the only one polling, which allows us to avoid
@@ -2396,13 +2406,21 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
 		}
 	}
 
-	auto result = DynamicVK::vkWaitSemaphores(_device, &info, timeoutNanoseconds);
+	// On a lost device nothing is waited for: every pending wait counts as reached below. With none pending the poll
+	// still takes a while, so that a caller polling in a loop does not spin.
+	VkResult result = VK_ERROR_DEVICE_LOST;
+	if (!deviceLost()) {
+		result = DynamicVK::vkWaitSemaphores(_device, &info, timeoutNanoseconds);
+	} else if (!waitOnPending && timeoutNanoseconds > 0) {
+		std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<uint64_t>(timeoutNanoseconds, 10ull * 1000 * 1000)));
+	}
 
 	if (mayBlock) {
 		_eventLoopBlockedPollers.fetch_sub(1, std::memory_order_seq_cst);
 	}
 
-	if (result == VK_TIMEOUT && !waitOnPending) {
+	noteVulkanFailure(result, "vkWaitSemaphores");
+	if ((result == VK_TIMEOUT || deviceLost()) && !waitOnPending) {
 		// timed out with no work pending and no wakeup
 		return;
 	}
@@ -2418,14 +2436,20 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
 	// now check which semaphores are ready
 	// (excluding 0 because that's the special event loop wakeup semaphore)
 	for (size_t i = 1; i < semaphores.size(); ++i) {
-		uint64_t count;
+		uint64_t count = 0;
 
-		if (DynamicVK::vkGetSemaphoreCounterValue(_device, semaphores[i], &count) != VK_SUCCESS) {
-			// TODO
-			abort();
+		if (!deviceLost()) {
+			auto counted = DynamicVK::vkGetSemaphoreCounterValue(_device, semaphores[i], &count);
+			if (counted != VK_SUCCESS) {
+				noteVulkanFailure(counted, "vkGetSemaphoreCounterValue");
+				if (!deviceLost()) {
+					// a failure other than a lost device leaves nothing to go on
+					abort();
+				}
+			}
 		}
 
-		if (count >= values[i]) {
+		if (deviceLost() || count >= values[i]) {
 			readyIndices.push_back(i);
 		}
 	}

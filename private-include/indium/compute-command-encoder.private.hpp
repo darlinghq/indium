@@ -25,9 +25,9 @@ namespace Indium {
 		void endTimedDispatch(VkCommandBuffer commandBuffer);
 		DescriptorPoolChain _descriptorPools;
 
-		// XXX: not sure if we actually need to store pipelines until the command buffer finishes executing,
-		//      but let's do it just in case.
-		std::vector<VkPipeline> _savedPipelines;
+		// the pipelines the dispatches were recorded with, kept until the commands have run
+		std::vector<std::shared_ptr<ComputePipelineVariant>> _savedPipelines;
+		VkPipeline bindPipeline(VkCommandBuffer commandBuffer, Size threadsPerThreadgroup, const std::optional<Size>& gridSize);
 		SavedFunctionResources _savedFunctionResources;
 		std::vector<std::shared_ptr<Buffer>> _keepAliveBuffers;
 		ScratchArena _scratch;
