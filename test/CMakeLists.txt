@@ -178,6 +178,9 @@ add_test(NAME float-min-max3
 add_iridium_check(indium-test-half-interface half-interface/half-interface.cpp)
 add_test(NAME half-interface
 	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/half-interface/check.sh" $<TARGET_FILE:indium-test-half-interface> "${CMAKE_CURRENT_BINARY_DIR}/half-interface-out")
+add_iridium_check(indium-test-int16-interface int16-interface/int16-interface.cpp)
+add_test(NAME int16-interface
+	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/int16-interface/check.sh" $<TARGET_FILE:indium-test-int16-interface> "${CMAKE_CURRENT_BINARY_DIR}/int16-interface-out")
 add_iridium_check(indium-test-fused-multiply-add fused-multiply-add/fused-multiply-add.cpp)
 add_test(NAME fused-multiply-add
 	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/fused-multiply-add/check.sh" $<TARGET_FILE:indium-test-fused-multiply-add> "${CMAKE_CURRENT_BINARY_DIR}/fused-multiply-add-out")

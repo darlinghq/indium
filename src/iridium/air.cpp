@@ -5220,12 +5220,14 @@ static bool translateOverflowIntrinsic(Iridium::SPIRV::Builder& builder, LLVMVal
 	return true;
 }
 
-// The 32-bit float scalar or vector type with as many components as `type` when that is a 16-bit float scalar or
-// vector, else ResultIDInvalid. 16-bit float stage interface variables (a vertex function's varyings, a fragment
-// function's inputs and color outputs) are declared with this type, and their values are converted where they are
-// stored or loaded. Both sides of a varying are widened, so they still match; a color output only has to have the
-// attachment's numeric type, so a 32-bit one writes a 16-bit float attachment just as well; and lavapipe fails to
-// compile some fragment shaders that have 16-bit interface variables.
+// The 32-bit scalar or vector type with as many components as `type` when that is a 16-bit float or integer scalar or
+// vector (an integer keeps its signedness), else ResultIDInvalid. 16-bit stage interface variables (a vertex
+// function's inputs and varyings, a fragment function's inputs and color outputs) are declared with this type, and
+// their values are converted where they are stored or loaded (convertInterfaceValue()): Vulkan allows 16-bit Input
+// and Output variables only with the storageInputOutput16 feature, which many devices lack. Both sides of a varying are
+// widened, so they still match; a vertex attribute and a color output only have to have the numeric type (float,
+// signed or unsigned integer) of their format, which the wider type keeps; and lavapipe fails to compile some
+// fragment shaders that have 16-bit interface variables.
 static Iridium::SPIRV::ResultID widenedInterfaceType(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID type) {
 	using namespace Iridium::SPIRV;
 	auto info = builder.reverseLookupType(type);
@@ -5234,11 +5236,48 @@ static Iridium::SPIRV::ResultID widenedInterfaceType(Iridium::SPIRV::Builder& bu
 	}
 	bool vector = info->backingType == Type::BackingType::Vector;
 	auto component = vector ? builder.reverseLookupType(info->targetType) : info;
-	if (!component || component->backingType != Type::BackingType::FloatingPoint || component->scalarWidth != 16) {
+	if (!component || component->scalarWidth != 16) {
 		return ResultIDInvalid;
 	}
-	auto float32 = builder.declareType(Type(Type::FloatTag {}, 32));
-	return vector ? builder.declareType(Type(Type::VectorTag {}, info->entryCount, float32)) : float32;
+	ResultID wide = ResultIDInvalid;
+	if (component->backingType == Type::BackingType::FloatingPoint) {
+		wide = builder.declareType(Type(Type::FloatTag {}, 32));
+	} else if (component->backingType == Type::BackingType::Integer) {
+		wide = builder.declareType(Type(Type::IntegerTag {}, 32, component->integerIsSigned));
+	} else {
+		return ResultIDInvalid;
+	}
+	return vector ? builder.declareType(Type(Type::VectorTag {}, info->entryCount, wide)) : wide;
+}
+
+// Converts `value` between a stage interface type and its widened form (see widenedInterfaceType()): a float is
+// converted, and an integer is sign-extended or truncated if its type is signed, zero-extended or truncated if not.
+static Iridium::SPIRV::ResultID convertInterfaceValue(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID toType, Iridium::SPIRV::ResultID value) {
+	using namespace Iridium::SPIRV;
+	auto info = *builder.reverseLookupType(toType);
+	auto component = info.backingType == Type::BackingType::Vector ? *builder.reverseLookupType(info.targetType) : info;
+	if (component.backingType == Type::BackingType::FloatingPoint) {
+		return builder.encodeFConvert(toType, value);
+	}
+	return builder.encodeOp(component.integerIsSigned ? Opcode::SConvert : Opcode::UConvert, toType, { value });
+}
+
+// The widened type of an integer stage interface variable takes its signedness from the type the AIR descriptor names
+// (air.arg_type_name), since LLVM integers have none: a ushort color output is zero-extended into a uint, which is
+// also the numeric type a UINT attachment needs.
+static Iridium::SPIRV::ResultID signedForDescriptor(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID wideType, LLVMValueRef descriptor) {
+	using namespace Iridium::SPIRV;
+	auto info = *builder.reverseLookupType(wideType);
+	auto component = info.backingType == Type::BackingType::Vector ? *builder.reverseLookupType(info.targetType) : info;
+	if (component.backingType != Type::BackingType::Integer || !descriptor) {
+		return wideType;
+	}
+	if (auto typeNameNode = findAIMDValue(descriptor, "air.arg_type_name")) {
+		auto typeName = llvmMDStringToStringView(typeNameNode);
+		bool isUnsigned = typeName.substr(0, 1) == "u";
+		return integerTypeWithSign(builder, wideType, !isUnsigned);
+	}
+	return wideType;
 }
 
 // Converts a texel from the type an image is accessed with to the type the shader uses: half textures
@@ -6825,6 +6864,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			if (!isSpecial) {
 				auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMStructGetTypeAtIndex(funcRetType, i));
 				auto storeType = widenedInterfaceType(builder, type);
+				if (storeType != SPIRV::ResultIDInvalid && funcInfo.type == FunctionType::Fragment) {
+					storeType = signedForDescriptor(builder, storeType, returnValueOperand);
+				}
 				if (storeType != SPIRV::ResultIDInvalid) {
 					type = storeType;
 				}
@@ -6851,6 +6893,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			_outputStoreTypes.push_back(SPIRV::ResultIDInvalid);
 		} else {
 			auto storeType = widenedInterfaceType(builder, type);
+			if (storeType != SPIRV::ResultIDInvalid && funcInfo.type == FunctionType::Fragment && !returnValueOperands.empty()) {
+				storeType = signedForDescriptor(builder, storeType, returnValueOperands[0]);
+			}
 			if (storeType != SPIRV::ResultIDInvalid) {
 				type = storeType;
 			}
@@ -7194,7 +7239,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Input);
 			auto load = builder.encodeLoad(variableType, var);
 			if (wideType != SPIRV::ResultIDInvalid) {
-				load = builder.encodeFConvert(type, load);
+				load = convertInterfaceValue(builder, type, load);
 			}
 
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(parameterOperand, paramLocation) } });
@@ -7239,9 +7284,15 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					inputType = integerTypeWithSign(builder, type, false);
 				}
 			}
-			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, inputType, 8));
+			// a 16-bit attribute is read into a 32-bit input of the same numeric type (see widenedInterfaceType())
+			auto wideInputType = widenedInterfaceType(builder, inputType);
+			auto variableType = wideInputType != SPIRV::ResultIDInvalid ? wideInputType : inputType;
+			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, variableType, 8));
 			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Input);
-			auto load = builder.encodeLoad(inputType, var);
+			auto load = builder.encodeLoad(variableType, var);
+			if (wideInputType != SPIRV::ResultIDInvalid) {
+				load = convertInterfaceValue(builder, inputType, load);
+			}
 			if (inputType != type) {
 				load = builder.encodeBitcast(type, load);
 			}
@@ -9268,7 +9319,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 									builder.encodeStore(ptr, elm);
 								} else {
 									if (_outputStoreTypes[i] != SPIRV::ResultIDInvalid) {
-										elm = builder.encodeFConvert(_outputStoreTypes[i], elm);
+										elm = convertInterfaceValue(builder, _outputStoreTypes[i], elm);
 									}
 									builder.encodeStore(_outputValueIDs[i], elm);
 								}
@@ -9279,7 +9330,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 							builder.encodeStore(ptr, val);
 						} else {
 							if (_outputStoreTypes[0] != SPIRV::ResultIDInvalid) {
-								val = builder.encodeFConvert(_outputStoreTypes[0], val);
+								val = convertInterfaceValue(builder, _outputStoreTypes[0], val);
 							}
 							builder.encodeStore(_outputValueIDs[0], val);
 						}
