@@ -12,6 +12,11 @@
 //
 // In the second library the varyings have no such key. Those are paired by position as they always were, whatever
 // their names and type names are: the one input reads the one output.
+//
+// In the third library the fragment function also takes an input that the vertex function does not write. Metal leaves
+// its value undefined; Vulkan does not allow such an input at all (VUID-RuntimeSpirv-OpEntryPoint-08743), so it has to
+// read zero without a Location, and the pixel must still hold the texcoord. Run with the validation layer
+// (VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation) to see that the pipeline is valid.
 // Prints SKIP and exits 0 without a Vulkan device.
 
 #include <indium/indium.hpp>
@@ -83,6 +88,21 @@ define %FragmentOut @fragment_main(<4 x float> %uv) {
 !3 = !{!"air.vertex_output", !"air.arg_type_name", !"vector_float4", !"air.arg_name", !"uv"}
 !8 = !{!9}
 !9 = !{i32 0, !"air.fragment_input", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"uv"}
+)AIR";
+
+// an input that no output has: it reads zero (Vulkan does not allow an input the vertex stage does not write, so it
+// cannot keep a Location of its own), and the input next to it still reads its partner
+const char* const unpaired = R"AIR(
+define %FragmentOut @fragment_main(<4 x float> %missing, <4 x float> %texcoord) {
+  %sum = fadd <4 x float> %missing, %texcoord
+  %r = insertvalue %FragmentOut undef, <4 x float> %sum, 0
+  ret %FragmentOut %r
+}
+
+!3 = !{!"air.vertex_output", !"generated(8texcoordDv4_f)", !"air.arg_type_name", !"vector_float4", !"air.arg_name", !"texcoord"}
+!8 = !{!9, !11}
+!9 = !{i32 0, !"air.fragment_input", !"generated(7missingDv4_f)", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"missing"}
+!11 = !{i32 1, !"air.fragment_input", !"generated(8texcoordDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"texcoord"}
 )AIR";
 
 void append(std::vector<uint8_t>& out, const void* data, size_t size) {
@@ -225,6 +245,7 @@ int main() {
 		};
 		draws(byName, "the fragment function reads the texcoord the vertex function wrote, which it declares second");
 		draws(byPosition, "without generated keys the one input reads the one output, whatever the type is called");
+		draws(unpaired, "an input that no output writes reads zero, and the one next to it its partner");
 
 		keepPollingDevice = false;
 		device->wakeupEventLoop();

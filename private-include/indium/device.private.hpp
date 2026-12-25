@@ -70,6 +70,7 @@ namespace Indium {
 		std::mutex _logicalDeviceMutex;
 		std::condition_variable _logicalDeviceCondition;
 		std::atomic<bool> _logicalDeviceCreated { false };
+		std::atomic<bool> _deviceLost { false };
 		bool _wakeupBeforeCreation = false;
 		std::set<uint32_t> _queueFamilyIndices;
 		std::vector<const char*> _enabledExtensions;
@@ -259,6 +260,15 @@ namespace Indium {
 		virtual Size sparseTileSize(TextureType textureType, PixelFormat pixelFormat, uint32_t sampleCount, size_t tileSizeInBytes) const override;
 
 		void waitForSemaphore(VkSemaphore semaphore, uint64_t targetValue, std::function<void()> callback);
+
+		/**
+		 * Whether the Vulkan device has been lost (VK_ERROR_DEVICE_LOST): nothing submitted to it completes any more.
+		 * Once it is, every wait registered with waitForSemaphore() is treated as reached, so that the command buffers
+		 * waiting for work that never finishes complete with an error instead of hanging.
+		 */
+		bool deviceLost() const { return _deviceLost.load(std::memory_order_acquire); }
+		/** Records that a Vulkan call returned `result`; a lost device is reported once on stderr. */
+		void noteVulkanFailure(VkResult result, const char* call);
 
 		/**
 		 * @note This method MAY return a previously-used semaphore, so the count may not

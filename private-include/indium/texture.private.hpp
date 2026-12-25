@@ -38,6 +38,7 @@ namespace Indium {
 
 		std::mutex _storageLevelMutex;
 		std::vector<VkImageView> _storageLevelViews;
+		VkImageView _pixelSampledView = VK_NULL_HANDLE;
 
 	public:
 		explicit PrivateTexture(std::shared_ptr<PrivateDevice> device);
@@ -145,6 +146,13 @@ namespace Indium {
 		 * when first asked for.
 		 */
 		VkImageView storageLevelImageView(size_t level);
+
+		/**
+		 * The view to bind for a texture that a shader samples with coordinates in texels: `sampledImageView()` limited to
+		 * its first level and layer, as Vulkan requires of an image sampled with unnormalized coordinates. Made when first
+		 * asked for; `sampledImageView()` itself when that has one level and one layer, or is not a 1D or 2D view.
+		 */
+		VkImageView pixelSampledImageView();
 
 		virtual size_t vulkanArrayLength() const;
 

@@ -83,6 +83,18 @@ Indium::PrivateRenderCommandEncoder::PrivateRenderCommandEncoder(std::shared_ptr
 	for (size_t i = 0; i < _descriptor.colorAttachments.size(); ++i) {
 		auto& color = _descriptor.colorAttachments[i];
 		attachSubresource(color, color.storeAction == StoreAction::MultisampleResolve || color.storeAction == StoreAction::StoreAndMultisampleResolve, "color attachment " + std::to_string(i));
+		// A resolve texture is attached too, and its level 0 and slice 0 are the only ones a resolve may name (see
+		// below). A framebuffer attachment is a single level, so a texture with more levels or slices is attached as a
+		// view of that one.
+		bool resolves = color.storeAction == StoreAction::MultisampleResolve || color.storeAction == StoreAction::StoreAndMultisampleResolve;
+		if (resolves && color.resolveTexture && color.resolveLevel == 0 && color.resolveSlice == 0 &&
+			color.resolveTexture->textureType() == TextureType::e2D && color.resolveTexture->mipmapLevelCount() > 1) {
+			auto view = color.resolveTexture->newTextureView(color.resolveTexture->pixelFormat(), TextureType::e2D, Range<size_t> { 0, 1 }, Range<size_t> { 0, 1 });
+			if (!view) {
+				throw std::runtime_error("The resolve texture of color attachment " + std::to_string(i) + " has no view of its first level");
+			}
+			color.resolveTexture = view;
+		}
 	}
 	if (_descriptor.depthAttachment) {
 		attachSubresource(*_descriptor.depthAttachment, false, "depth attachment");

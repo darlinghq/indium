@@ -42,7 +42,7 @@ namespace Indium {
 		struct Error {
 			enum class Code {
 				Cancelled, ExpiredPeerTexture, InvalidPeerTextureDevice, PeerTextureBusy,
-				EndRecording, ExportPeerSignal,
+				EndRecording, ExportPeerSignal, DeviceLost,
 			};
 			Code code;
 			VkResult vkResult = VK_SUCCESS;
@@ -111,6 +111,8 @@ namespace Indium {
 
 		/** The GPU has finished the command buffer (called by the queue, from the device's event loop). */
 		void markCompleted();
+		/** Records that the device was lost before the command buffer finished (an error unless it has one). */
+		void recordDeviceLoss();
 		/** The value its queue's completion timeline semaphore reaches when the GPU has finished it. */
 		uint64_t completionValue() const { return _completionValue; }
 

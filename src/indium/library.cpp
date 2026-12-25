@@ -802,6 +802,91 @@ bool Indium::clampFragmentOutputs(std::vector<uint32_t>& words, const std::strin
 		return true;
 }
 
+namespace {
+
+// the Location that fragmentModuleLinkedTo gives an input no vertex output writes
+constexpr uint32_t unpairedInput = UINT32_MAX;
+
+// Turns the fragment inputs `variables` into Private variables initialized to zero, without their Location and
+// interpolation decorations. Each input is loaded whole (Iridium declares one scalar or vector variable per varying).
+// Returns false for a module this cannot rewrite.
+bool makeInputsPrivate(std::vector<uint32_t>& words, const std::set<uint32_t>& variables) {
+	constexpr uint32_t opTypePointer = 32;
+	constexpr uint32_t opConstantNull = 46;
+	constexpr uint32_t storageClassPrivate = 6;
+	constexpr uint32_t version14 = 0x00010400;
+	uint32_t bound = words[3];
+
+	// the Input pointer type of each variable, and the private pointer type and zero made for it
+	std::map<uint32_t, uint32_t> pointerOf;
+	for (size_t at = spirvHeaderWords; at < words.size();) {
+		uint32_t count = words[at] >> 16;
+		if (count == 0 || at + count > words.size()) {
+			return false;
+		}
+		if ((words[at] & 0xffff) == spirvOpVariable && count == 4 && variables.count(words[at + 2]) != 0) {
+			pointerOf[words[at + 2]] = words[at + 1];
+		}
+		at += count;
+	}
+	if (pointerOf.size() != variables.size()) {
+		return false;
+	}
+	struct Replacement { uint32_t privatePointer, zero; };
+	std::map<uint32_t, Replacement> byInputPointer;
+	for (const auto& [variable, pointer]: pointerOf) {
+		if (byInputPointer.count(pointer) == 0) {
+			byInputPointer[pointer] = { bound, bound + 1 };
+			bound += 2;
+		}
+	}
+
+	std::vector<uint32_t> result(words.begin(), words.begin() + spirvHeaderWords);
+	for (size_t at = spirvHeaderWords; at < words.size();) {
+		uint32_t count = words[at] >> 16;
+		uint32_t opcode = words[at] & 0xffff;
+		const uint32_t* inst = &words[at];
+		at += count;
+		if (opcode == spirvOpDecorate && count >= 3 && variables.count(inst[1]) != 0) {
+			continue;
+		}
+		if (opcode == spirvOpEntryPoint && words[1] < version14) {
+			// before SPIR-V 1.4 the interface lists only Input and Output variables
+			size_t nameEnd = 0;
+			spirvLiteralString(words, (inst - words.data()) + 3, (inst - words.data()) + count, nameEnd);
+			size_t first = nameEnd - (inst - words.data());
+			std::vector<uint32_t> kept(inst, inst + first);
+			for (size_t i = first; i < count; ++i) {
+				if (variables.count(inst[i]) == 0) {
+					kept.push_back(inst[i]);
+				}
+			}
+			kept[0] = (static_cast<uint32_t>(kept.size()) << 16) | opcode;
+			result.insert(result.end(), kept.begin(), kept.end());
+			continue;
+		}
+		if (opcode == spirvOpVariable && count == 4 && variables.count(inst[2]) != 0) {
+			const auto& replacement = byInputPointer[inst[1]];
+			result.insert(result.end(), { (5u << 16) | spirvOpVariable, replacement.privatePointer, inst[2], storageClassPrivate, replacement.zero });
+			continue;
+		}
+		result.insert(result.end(), inst, inst + count);
+		if (opcode == opTypePointer && count == 4) {
+			auto replacement = byInputPointer.find(inst[1]);
+			if (replacement != byInputPointer.end()) {
+				uint32_t pointee = inst[3];
+				result.insert(result.end(), { (4u << 16) | opTypePointer, replacement->second.privatePointer, storageClassPrivate, pointee });
+				result.insert(result.end(), { (3u << 16) | opConstantNull, pointee, replacement->second.zero });
+			}
+		}
+	}
+	result[3] = bound;
+	words = std::move(result);
+	return true;
+}
+
+}
+
 VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs, const std::vector<OutputClamp>& clamps) {
 	const auto info = _functionInfos.find(entry);
 	if (info == _functionInfos.end() || (info->second.stageInterface.empty() && clamps.empty()) || _words.empty()) {
@@ -809,8 +894,10 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 	}
 	const auto& inputs = info->second.stageInterface;
 
-	// the Location each input has to have: its partner's, and past all of the outputs' for an input no output
-	// has (what it reads is undefined, as in Metal, but it must not take the place of a paired one)
+	// The Location each input has to have: its partner's. An input that no output has reads an undefined value, as
+	// in Metal, but Vulkan does not allow an input that the vertex stage does not write (VUID-RuntimeSpirv-OpEntryPoint-08743),
+	// so it becomes a private variable that reads as zero (`unpairedInput`). When the vertex function has no named
+	// outputs (it pairs by position), the inputs keep consecutive Locations past those of the outputs, as before.
 	uint32_t nextFree = 0;
 	for (const auto& output: vertexOutputs) {
 		nextFree = std::max(nextFree, output.location + 1);
@@ -822,7 +909,11 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		auto partner = std::find_if(vertexOutputs.begin(), vertexOutputs.end(), [&](const auto& output) {
 			return output.name == input.name && output.type == input.type;
 		});
-		location = partner != vertexOutputs.end() ? partner->location : nextFree++;
+		if (partner != vertexOutputs.end()) {
+			location = partner->location;
+		} else {
+			location = vertexOutputs.empty() ? nextFree++ : unpairedInput;
+		}
 		unchanged = unchanged && location == input.location;
 		wanted.push_back(location);
 	}
@@ -867,6 +958,7 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		at += count;
 	}
 
+	std::set<uint32_t> unpairedVariables;
 	for (size_t at = spirvHeaderWords; at < words.size() && !unchanged;) {
 		uint32_t count = words[at] >> 16;
 		uint32_t opcode = words[at] & 0xffff;
@@ -874,7 +966,11 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 			&& interfaceIDs.count(words[at + 1]) != 0 && inputVariables.count(words[at + 1]) != 0) {
 			for (size_t i = 0; i < inputs.size(); ++i) {
 				if (inputs[i].location == words[at + 3]) {
-					words[at + 3] = wanted[i];
+					if (wanted[i] == unpairedInput) {
+						unpairedVariables.insert(words[at + 1]);
+					} else {
+						words[at + 3] = wanted[i];
+					}
 					break;
 				}
 			}
@@ -882,6 +978,9 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		at += count;
 	}
 
+	if (!unpairedVariables.empty() && !makeInputsPrivate(words, unpairedVariables)) {
+		return VK_NULL_HANDLE;
+	}
 	if (!clamps.empty() && !clampFragmentOutputs(words, entry, clamps)) {
 		return VK_NULL_HANDLE;
 	}

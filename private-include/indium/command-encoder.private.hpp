@@ -655,6 +655,7 @@ namespace Indium {
 							bufferView = privateTexture->bufferView();
 						} else {
 							imageView = bindingInfo.textureAccessType == TextureAccessType::Fetch ? privateTexture->fetchImageView()
+								: bindingInfo.pixelSampled ? privateTexture->pixelSampledImageView()
 								: sampled ? privateTexture->sampledImageView() : privateTexture->storageImageView();
 						}
 						if (bufferView == VK_NULL_HANDLE && imageView == VK_NULL_HANDLE && !privateDevice->nullDescriptorEnabled()) {

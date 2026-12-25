@@ -3,8 +3,31 @@
 #include <indium/compute-pipeline.hpp>
 #include <indium/pipeline.private.hpp>
 
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <vector>
+
 namespace Indium {
 	class PrivateDevice;
+
+	/**
+	 * A Vulkan compute pipeline made for one set of dispatch parameters. It is destroyed when the last owner lets it
+	 * go: the pipeline state that keeps it for later dispatches, or an encoder whose commands may still use it.
+	 */
+	class ComputePipelineVariant {
+	private:
+		std::shared_ptr<PrivateDevice> _privateDevice;
+
+	public:
+		ComputePipelineVariant(std::shared_ptr<PrivateDevice> device, VkPipeline pipeline);
+		~ComputePipelineVariant();
+		ComputePipelineVariant(const ComputePipelineVariant&) = delete;
+		ComputePipelineVariant& operator=(const ComputePipelineVariant&) = delete;
+
+		const VkPipeline pipeline;
+	};
 
 	class PrivateComputePipelineState: public ComputePipelineState {
 	private:
@@ -12,15 +35,19 @@ namespace Indium {
 		ComputePipelineDescriptor _descriptor;
 		bool _requireSimdgroupWidth = false;
 
+		// The pipelines made so far, by their specialization constants (which are all a dispatch changes), the most
+		// recently used first. Only the most recent ones are kept (see createPipeline()).
+		std::mutex _variantsMutex;
+		std::list<std::pair<std::vector<uint32_t>, std::shared_ptr<ComputePipelineVariant>>> _variants;
+		std::map<std::vector<uint32_t>, decltype(_variants)::iterator> _variantsByKey;
+
 	public:
 		PrivateComputePipelineState(std::shared_ptr<PrivateDevice> device, const ComputePipelineDescriptor& descriptor);
 		~PrivateComputePipelineState();
 
-		// the pipeline unfortunately has to be recreated on every dispatch since Metal allows setting the number of threads-per-threadgroup
-		// at dispatch-time in the API while Vulkan only allows setting it within shader code, which usually means it has to be baked-in at
-		// shader compilation time. however, Vulkan *does* allow it to be set with a specialization constant within the shader, which means
-		// that we can set it at pipeline-creation time. thus, we have to create a new pipeline with an updated set of specialization constants
-		// when dispatching the work.
+		// Metal sets the number of threads per threadgroup when work is dispatched, while Vulkan has it in the pipeline, as
+		// specialization constants of the shader. So a dispatch gets the pipeline made with its threadgroup size, and
+		// with the other values it sets as specialization constants:
 		//
 		// The function's threadgroup memory arguments (FunctionReflection::threadgroupArguments) get the lengths in
 		// `threadgroupMemoryLengths`, by index; an argument without one gets a single element.
@@ -28,7 +55,16 @@ namespace Indium {
 		// With `gridSize`, the function's grid size constants (FunctionReflection::gridSizeSpecializationIDs) are
 		// set to it, so the kernel skips the threads beyond it. The function must have them. A function that reads the
 		// stage-in region gets `stageInRegion`.
-		VkPipeline createPipeline(Size threadsPerThreadgroup, const std::unordered_map<size_t, size_t>& threadgroupMemoryLengths, const std::optional<Size>& gridSize = std::nullopt, const Region& stageInRegion = {});
+		//
+		// A pipeline is made once for each such set of values and reused by later dispatches with the same values. The
+		// caller keeps what it returns for as long as commands it recorded with the pipeline may run.
+		std::shared_ptr<ComputePipelineVariant> createPipeline(Size threadsPerThreadgroup, const std::unordered_map<size_t, size_t>& threadgroupMemoryLengths, const std::optional<Size>& gridSize = std::nullopt, const Region& stageInRegion = {});
+
+		/** How many pipelines createPipeline() keeps for later dispatches; the least recently used beyond them are let go. */
+		static constexpr size_t maxKeptPipelines = 32;
+
+		/** The number of pipelines kept for later dispatches now (for tests). */
+		size_t keptPipelineCount();
 
 		/** Whether the function can be dispatched over a grid that is not a multiple of the threadgroup size. */
 		bool supportsPartialThreadgroups() const;
