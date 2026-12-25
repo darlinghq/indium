@@ -3489,6 +3489,138 @@ static Iridium::SPIRV::ResultID tryLoadLogicalReinterpreted(Iridium::SPIRV::Buil
 	return ResultIDInvalid;
 }
 
+// Reads a local or constant object of type `declaredType` through `pointer` as a value of type `wantedType`, byte for
+// byte, as C++ code that reinterprets an object's storage sees it: the scalars of the object are laid out at their
+// offsets (struct member offsets, array strides, packed vector lanes), and every scalar of the wanted value is
+// assembled from the bytes at its own offset, as an unsigned integer that is then bitcast. The wanted value may not be
+// larger than the object; padding bytes the object has no scalar in read as zero. A Vulkan logical pointer cannot be re-typed, so this is how a load that reinterprets such an
+// object (a struct read as a vector, an array of bytes read as an integer, two halves read as one int) is translated.
+// Returns ResultIDInvalid for objects or values with members that are not integers, floats or booleans.
+static Iridium::SPIRV::ResultID loadLogicalBytes(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID pointer, Iridium::SPIRV::ResultID declaredType, Iridium::SPIRV::ResultID wantedType) {
+	using namespace Iridium::SPIRV;
+	struct Leaf { ResultID value; size_t offset; size_t bytes; };
+	auto unsignedOf = [&](size_t bits) { return builder.declareType(Type(Type::IntegerTag {}, bits, false)); };
+	auto isScalar = [](const Type& type) {
+		return type.backingType == Type::BackingType::Integer || type.backingType == Type::BackingType::FloatingPoint
+			|| type.backingType == Type::BackingType::Boolean;
+	};
+	auto validWidth = [](size_t bits) { return bits == 8 || bits == 16 || bits == 32 || bits == 64; };
+
+	// checks the types first, so that nothing is emitted for a load this cannot translate
+	std::function<bool(ResultID)> supported = [&](ResultID typeID) {
+		auto type = builder.reverseLookupType(typeID);
+		if (!type) {
+			return false;
+		}
+		if (isScalar(*type)) {
+			return type->backingType == Type::BackingType::Boolean || validWidth(type->scalarWidth);
+		}
+		if (type->backingType == Type::BackingType::Vector || type->backingType == Type::BackingType::Array || type->backingType == Type::BackingType::Matrix) {
+			return type->entryCount > 0 && supported(type->targetType);
+		}
+		if (type->backingType == Type::BackingType::Structure) {
+			return std::all_of(type->structureMembers.begin(), type->structureMembers.end(), [&](const Type::Member& member) { return supported(member.id); });
+		}
+		return false;
+	};
+	if (!supported(declaredType) || !supported(wantedType)) {
+		return ResultIDInvalid;
+	}
+	// the pointer may be to an element of a larger object, whose bytes past the element this cannot read
+	if (builder.reverseLookupType(wantedType)->size > builder.reverseLookupType(declaredType)->size) {
+		return ResultIDInvalid;
+	}
+
+	// the bytes of the object, as unsigned integers at their offsets
+	std::vector<Leaf> leaves;
+	std::function<void(ResultID, ResultID, size_t)> flatten = [&](ResultID value, ResultID typeID, size_t offset) {
+		auto type = *builder.reverseLookupType(typeID);
+		if (type.backingType == Type::BackingType::Boolean) {
+			auto u8 = unsignedOf(8);
+			leaves.push_back({ builder.encodeOp(Opcode::Select, u8, { value, builder.declareConstantScalar<uint8_t>(1), builder.declareConstantScalar<uint8_t>(0) }), offset, 1 });
+		} else if (isScalar(type)) {
+			auto asUnsigned = unsignedOf(type.scalarWidth);
+			leaves.push_back({ typeID == asUnsigned ? value : builder.encodeBitcast(asUnsigned, value), offset, type.scalarWidth / 8 });
+		} else if (type.backingType == Type::BackingType::Structure) {
+			for (uint32_t k = 0; k < type.structureMembers.size(); ++k) {
+				const auto& member = type.structureMembers[k];
+				flatten(builder.encodeCompositeExtract(member.id, value, { k }), member.id, offset + member.offset);
+			}
+		} else {
+			auto element = *builder.reverseLookupType(type.targetType);
+			// the lanes of a vector are packed; array elements and matrix columns are a whole allocation apart
+			size_t stride = type.backingType == Type::BackingType::Vector ? element.size : allocationSize(element);
+			for (uint32_t k = 0; k < type.entryCount; ++k) {
+				flatten(builder.encodeCompositeExtract(type.targetType, value, { k }), type.targetType, offset + k * stride);
+			}
+		}
+	};
+	flatten(builder.encodeLoad(declaredType, pointer, 0), declaredType, 0);
+
+	// one scalar of `bytes` bytes at `offset`, as an unsigned integer of that width
+	auto bytesAt = [&](size_t offset, size_t bytes) {
+		size_t accumulatorBits = bytes == 8 ? 64 : 32;
+		auto accumulatorType = unsignedOf(accumulatorBits);
+		ResultID accumulator = ResultIDInvalid;
+		for (const auto& leaf: leaves) {
+			size_t begin = std::max(offset, leaf.offset), end = std::min(offset + bytes, leaf.offset + leaf.bytes);
+			if (begin >= end) {
+				continue;
+			}
+			ResultID part = leaf.value;
+			auto leafType = unsignedOf(leaf.bytes * 8);
+			size_t dropLow = (begin - leaf.offset) * 8;
+			if (leaf.bytes * 8 > accumulatorBits) {
+				if (dropLow) {
+					part = builder.encodeArithBinop(Opcode::ShiftRightLogical, leafType, part, builder.declareConstantScalar<uint32_t>(dropLow));
+				}
+				part = builder.encodeOp(Opcode::UConvert, accumulatorType, { part });
+			} else {
+				if (leaf.bytes * 8 < accumulatorBits) {
+					part = builder.encodeOp(Opcode::UConvert, accumulatorType, { part });
+				}
+				if (dropLow) {
+					part = builder.encodeArithBinop(Opcode::ShiftRightLogical, accumulatorType, part, builder.declareConstantScalar<uint32_t>(dropLow));
+				}
+			}
+			if (size_t raise = (begin - offset) * 8) {
+				part = builder.encodeArithBinop(Opcode::ShiftLeftLogical, accumulatorType, part, builder.declareConstantScalar<uint32_t>(raise));
+			}
+			accumulator = accumulator == ResultIDInvalid ? part : builder.encodeArithBinop(Opcode::BitwiseOr, accumulatorType, accumulator, part);
+		}
+		if (accumulator == ResultIDInvalid) {
+			accumulator = builder.declareNullValue(accumulatorType);
+		}
+		return bytes * 8 < accumulatorBits ? builder.encodeOp(Opcode::UConvert, unsignedOf(bytes * 8), { accumulator }) : accumulator;
+	};
+
+	std::function<ResultID(ResultID, size_t)> assemble = [&](ResultID typeID, size_t offset) -> ResultID {
+		auto type = *builder.reverseLookupType(typeID);
+		if (type.backingType == Type::BackingType::Boolean) {
+			auto u8 = unsignedOf(8);
+			return builder.encodeOp(Opcode::INotEqual, typeID, { bytesAt(offset, 1), builder.declareNullValue(u8) });
+		}
+		if (isScalar(type)) {
+			auto bits = bytesAt(offset, type.scalarWidth / 8);
+			return typeID == unsignedOf(type.scalarWidth) ? bits : builder.encodeBitcast(typeID, bits);
+		}
+		std::vector<uint32_t> parts;
+		if (type.backingType == Type::BackingType::Structure) {
+			for (const auto& member: type.structureMembers) {
+				parts.push_back(assemble(member.id, offset + member.offset));
+			}
+		} else {
+			auto element = *builder.reverseLookupType(type.targetType);
+			size_t stride = type.backingType == Type::BackingType::Vector ? element.size : allocationSize(element);
+			for (uint32_t k = 0; k < type.entryCount; ++k) {
+				parts.push_back(assemble(type.targetType, offset + k * stride));
+			}
+		}
+		return builder.encodeOp(Opcode::CompositeConstruct, typeID, parts);
+	};
+	return assemble(wantedType, 0);
+}
+
 static bool tryStoreLogicalReinterpreted(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID pointer, Iridium::SPIRV::ResultID declaredType, Iridium::SPIRV::StorageClass storageClass, Iridium::SPIRV::ResultID val, Iridium::SPIRV::ResultID valType) {
 	using namespace Iridium::SPIRV;
 	auto valInfo = builder.reverseLookupType(valType);
@@ -8623,6 +8755,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 							auto stepped = descendToFirstElement(builder, op, type);
 							if (stepped == op) {
 								reinterpretedVal = tryLoadLogicalReinterpreted(builder, op, opType.targetType, type);
+								if (reinterpretedVal == SPIRV::ResultIDInvalid) {
+									reinterpretedVal = loadLogicalBytes(builder, op, opType.targetType, type);
+								}
 								if (reinterpretedVal == SPIRV::ResultIDInvalid) {
 									throw ImpossibleResultID("load reinterprets a local or constant object");
 								}
