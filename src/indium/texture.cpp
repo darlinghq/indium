@@ -1247,7 +1247,9 @@ void Indium::ConcreteTexture::initializeImageLayout(VkImageLayout initialLayout,
 		std::lock_guard queueLock(_device->graphicsQueueMutex());
 		DynamicVK::vkQueueSubmit(_device->graphicsQueue(), 1, &submitInfo, theFence);
 	}
-	if (DynamicVK::vkWaitForFences(_device->device(), 1, &theFence, VK_TRUE, /* 1s */ 1ull * 1000 * 1000 * 1000) != VK_SUCCESS) {
+	// The transition runs after every command buffer already submitted on the queue, which can take seconds (a CPU
+	// driver, a long dispatch), and Metal sets no limit on how long creating a texture may wait for the GPU.
+	if (DynamicVK::vkWaitForFences(_device->device(), 1, &theFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
 		// TODO
 		abort();
 	}

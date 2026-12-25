@@ -100,6 +100,11 @@ namespace Iridium {
 			_macro(LLVMBuildCall2) \
 			_macro(LLVMAddIncoming) \
 			_macro(LLVMBuildGEP2) \
+			_macro(LLVMBuildInsertElement) \
+			_macro(LLVMBuildExtractElement) \
+			_macro(LLVMBuildStore) \
+			_macro(LLVMBuildAdd) \
+			_macro(LLVMBuildMul) \
 			_macro(LLVMBuildICmp) \
 			_macro(LLVMInt32TypeInContext) \
 			_macro(LLVMBuildLoad2) \
@@ -121,6 +126,7 @@ namespace Iridium {
 			_macro(LLVMGetFirstFunction) \
 			_macro(LLVMGetNextFunction) \
 			_macro(LLVMGetSection) \
+			_macro(LLVMGetLinkage) \
 			_macro(LLVMGetFirstInstruction) \
 			_macro(LLVMGetFirstNamedMetadata) \
 			_macro(LLVMGetFirstUse) \

@@ -11,6 +11,7 @@
 #include <indium/timestamp-convert-kernel.private.hpp>
 #include <indium/render-pass-key.private.hpp>
 #include <indium/memory-pool.private.hpp>
+#include <indium/resource-heap.private.hpp>
 
 #include <vector>
 #include <mutex>
@@ -96,6 +97,8 @@ namespace Indium {
 		std::mutex _fallbackMutex;
 		std::shared_ptr<Buffer> _fallbackBuffer;
 		std::shared_ptr<SamplerState> _fallbackSampler;
+		std::once_flag _resourceHeapOnce;
+		std::unique_ptr<ResourceHeap> _resourceHeap;
 		bool _nullDescriptor = false;
 		bool _fillModeNonSolid = false;
 		bool _depthClamp = false;
@@ -309,6 +312,9 @@ namespace Indium {
 		static constexpr size_t fallbackBufferSize = 64 * 1024;
 		std::shared_ptr<Buffer> fallbackBuffer();
 		std::shared_ptr<SamplerState> fallbackSampler();
+
+		/** The device's resource heap, in which textures and samplers are named by their resource IDs. */
+		ResourceHeap& resourceHeap();
 
 		/**
 		 * Whether VK_EXT_robustness2's nullDescriptor is enabled, which makes VK_NULL_HANDLE a valid

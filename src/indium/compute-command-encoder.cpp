@@ -244,6 +244,10 @@ void Indium::PrivateComputeCommandEncoder::updateBindings() {
 	std::array<VkDescriptorSet, 1> descriptorSets = createDescriptorSets(_pso->descriptorSetLayouts().layouts, _descriptorPools, _privateDevice, { _functionResources }, { _pso->functionInfo() }, _keepAliveBuffers, _scratch);
 
 	DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_COMPUTE, _pso->layout(), 0, descriptorSets.size(), descriptorSets.data(), 0, nullptr);
+	if (_pso->usesResourceHeap()) {
+		auto heap = _privateDevice->resourceHeap().set();
+		DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_COMPUTE, _pso->layout(), Iridium::resourceHeapSet, 1, &heap, 0, nullptr);
+	}
 	pushTextureFlags(buf->commandBuffer(), _pso->layout(), VK_SHADER_STAGE_COMPUTE_BIT, _pso->functionInfo(), _functionResources);
 };
 

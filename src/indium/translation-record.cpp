@@ -283,7 +283,7 @@ void write(Writer& out, const Iridium::FunctionInfo::StageInterfaceField& value)
 }
 
 void write(Writer& out, const Iridium::FunctionInfo& value) {
-	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions, callsThroughAddresses] = value;
+	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions, callsThroughAddresses, usesResourceHeap] = value;
 	out.enumerator(type);
 	out.u32(static_cast<uint32_t>(functionConstants.size()));
 	for (const auto& item: functionConstants) {
@@ -323,6 +323,7 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 		out.string(name);
 	}
 	out.boolean(callsThroughAddresses);
+	out.boolean(usesResourceHeap);
 }
 
 void write(Writer& out, const Iridium::OutputInfo& value) {
@@ -447,6 +448,7 @@ void read(Reader& in, Iridium::FunctionInfo& value) {
 		name = in.string();
 	}
 	value.callsThroughAddresses = in.boolean();
+	value.usesResourceHeap = in.boolean();
 }
 
 void read(Reader& in, Iridium::OutputInfo& value) {

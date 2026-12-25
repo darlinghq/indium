@@ -15,8 +15,11 @@ namespace Indium {
 	class Texture;
 
 	/**
-	 * The MTLResourceID of a texture or sampler: a number that is unique among both and never reused, which an app
-	 * may write to an argument buffer's memory in place of using an ArgumentEncoder. 0 for a null resource.
+	 * The MTLResourceID of a texture or sampler: a number that is unique among the live ones of both, which an app
+	 * may write to an argument buffer's memory in place of using an ArgumentEncoder. 0 for a null resource. The
+	 * first call puts the resource into its device's resource heap, and the low 32 bits of the ID are its element
+	 * there, which a function compiled from AIR reads the resource through (see Iridium::resourceHeapSet). The ID of
+	 * a resource that is gone may be given to a new one, once many others have been released since.
 	 */
 	uint64_t textureResourceID(const std::shared_ptr<Texture>& texture);
 	uint64_t samplerResourceID(const std::shared_ptr<SamplerState>& sampler);
