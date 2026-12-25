@@ -26,7 +26,7 @@ Indium::PrivateSamplerState::PrivateSamplerState(std::shared_ptr<PrivateDevice> 
 	auto maxAnisotropy = std::max<size_t>(1, std::min<size_t>(
 		descriptor.maxAnisotropy, _privateDevice->properties().limits.maxSamplerAnisotropy));
 
-	info.mipLodBias = 0; // not sure where to get this from
+	info.mipLodBias = std::clamp(descriptor.lodBias, -_privateDevice->properties().limits.maxSamplerLodBias, _privateDevice->properties().limits.maxSamplerLodBias);
 	info.anisotropyEnable = (maxAnisotropy > 1) ? VK_TRUE : VK_FALSE;
 	info.maxAnisotropy = maxAnisotropy;
 	// Metal applies the compare function only to comparison sampling (sample_compare and gather_compare on a depth
