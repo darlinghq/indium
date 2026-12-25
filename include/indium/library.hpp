@@ -178,16 +178,20 @@ namespace Indium {
 		 */
 		size_t offset = 0;
 
-		/** Pointer members only: the index of the member of the address block that holds the buffer's address. */
-		size_t addressBlockMember = 0;
+		/**
+		 * Pointer members only: the index of the member of the address block that holds the buffer's address. None
+		 * when the function reads the address from the argument buffer's memory, where the app or the
+		 * ArgumentEncoder writes it.
+		 */
+		std::optional<size_t> addressBlockMember;
 		/** Pointer members only: the function may write through the pointer (it is not `constant` or `const`). */
 		bool writable = false;
 	};
 
 	/**
 	 * An argument buffer a function takes, `constant S& s [[buffer(n)]]` or `device S& s [[buffer(n)]]` with
-	 * members that have an `[[id]]`. It has no buffer binding of its own: the shader does not read its memory, and
-	 * indium binds each member from what the app encoded into the buffer with an ArgumentEncoder.
+	 * members that have an `[[id]]`. Unless readsMemory is set it has no buffer binding of its own: the shader does not
+	 * read its memory, and indium binds each member from what the app encoded into the buffer with an ArgumentEncoder.
 	 */
 	struct ArgumentBufferInfo {
 		/** The Metal buffer index the app binds the argument buffer at. */
@@ -198,6 +202,11 @@ namespace Indium {
 		/** The alignment of the argument buffer's offset in a buffer. A power of two. */
 		size_t alignment = 8;
 		std::vector<ArgumentBufferMember> members;
+		/**
+		 * The function also reads the argument buffer's memory (its data members, or pointer members without an
+		 * address block member): the Buffer binding at the same index is that memory, bound as any other buffer.
+		 */
+		bool readsMemory = false;
 	};
 
 	/**
