@@ -598,8 +598,14 @@ void Indium::PrivateCommandBuffer::submitCompletionOnly()
 	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
 	submit.signalSemaphoreInfoCount = 1;
 	submit.pSignalSemaphoreInfos = &completion;
-	if (DynamicVK::vkQueueSubmit2(_privateDevice->graphicsQueue(), 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS) {
-		abort();
+	auto result = DynamicVK::vkQueueSubmit2(_privateDevice->graphicsQueue(), 1, &submit, VK_NULL_HANDLE);
+	if (result != VK_SUCCESS) {
+		// on a lost device the queue completes it anyway (see PrivateDevice::deviceLost())
+		_privateDevice->noteVulkanFailure(result, "vkQueueSubmit2");
+		if (!_privateDevice->deviceLost()) {
+			abort();
+		}
+		recordError({ Error::Code::DeviceLost, result });
 	}
 }
 
@@ -692,9 +698,15 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
 		//        the Device constructor tries to choose command queues that support as many operations as possible, but it's possible
 		//        that a particular device only supports certain operations on certain queues (e.g. maybe it only supports transfer operations
 		//        on an exclusive queue that doesn't support graphics or compute).
-		if (DynamicVK::vkQueueSubmit2(_privateDevice->graphicsQueue(), infos.size(), infos.data(), VK_NULL_HANDLE) != VK_SUCCESS) {
-			// TODO
-			abort();
+		auto result = DynamicVK::vkQueueSubmit2(_privateDevice->graphicsQueue(), infos.size(), infos.data(), VK_NULL_HANDLE);
+		if (result != VK_SUCCESS) {
+			// on a lost device the queue completes the command buffer anyway (see PrivateDevice::deviceLost())
+			_privateDevice->noteVulkanFailure(result, "vkQueueSubmit2");
+			if (!_privateDevice->deviceLost()) {
+				// TODO
+				abort();
+			}
+			recordError({ Error::Code::DeviceLost, result });
 		}
 		_submittedWork = true;
 		submission.next = end;
@@ -998,6 +1010,11 @@ void Indium::PrivateCommandBuffer::finishSubmission(const std::vector<std::share
 	for (const auto& drawable: drawablesToPresent) {
 		drawable->present();
 	}
+};
+
+void Indium::PrivateCommandBuffer::recordDeviceLoss() {
+	std::scoped_lock lock(_mutex);
+	recordError({ Error::Code::DeviceLost, VK_ERROR_DEVICE_LOST });
 };
 
 void Indium::PrivateCommandBuffer::markCompleted() {

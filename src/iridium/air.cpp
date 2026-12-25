@@ -5672,9 +5672,11 @@ static constexpr uint32_t storageLevelArraySize = 16;
 // queries. Returns false when `name` is not one of them. `samplerFor` resolves a sampler operand (a constant sampler has no value of its own).
 // `heapTextureFor` gives the pointer to a texture that comes from the resource heap, or ResultIDInvalid for one that is an
 // argument; `isNonUniform` says whether a pointer to a texture or sampler is an element of the heap chosen by a value that
-// may differ between invocations, so that what is loaded through it is decorated NonUniform.
-template<typename SamplerFor, typename IsReadSampler, typename HeapTextureFor, typename IsNonUniform>
-static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID resultType, Iridium::FunctionType stage, SamplerFor&& samplerFor, IsReadSampler&& isReadSampler, HeapTextureFor&& heapTextureFor, IsNonUniform&& isNonUniform, Iridium::SPIRV::ResultID& resID) {
+// may differ between invocations, so that what is loaded through it is decorated NonUniform. `isPixelSampler` says whether a
+// pointer to a sampler is a constant sampler that takes coordinates in texels (coord::pixel), and `notePixelSampled` is told
+// the pointer to each texture that is sampled through one.
+template<typename SamplerFor, typename IsReadSampler, typename HeapTextureFor, typename IsNonUniform, typename IsPixelSampler, typename NotePixelSampled>
+static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID resultType, Iridium::FunctionType stage, SamplerFor&& samplerFor, IsReadSampler&& isReadSampler, HeapTextureFor&& heapTextureFor, IsNonUniform&& isNonUniform, IsPixelSampler&& isPixelSampler, NotePixelSampled&& notePixelSampled, Iridium::SPIRV::ResultID& resID) {
 	using namespace Iridium::SPIRV;
 
 	bool compare = name.substr(0, 25) == "air.sample_compare_depth_";
@@ -5728,8 +5730,11 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		return value;
 	};
 
+	// set by loadSampler: the sampler it loaded takes coordinates in texels
+	bool pixelSampler = false;
 	auto loadSampler = [&](LLVMValueRef value) {
 		auto samplerPointer = samplerFor(value);
+		pixelSampler = isPixelSampler(samplerPointer);
 		auto samplerType = builder.declareType(Type(Type::SamplerTag {}));
 		auto pointerType = builder.reverseLookupType(builder.lookupResultType(samplerPointer));
 		if (!pointerType || pointerType->backingType != Type::BackingType::Pointer || pointerType->targetType != samplerType) {
@@ -6103,7 +6108,12 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		auto offset = cube ? nullptr : argument(gradientSample ? gradientIndex + 4 : lodFlagIndex - 1);
 		auto lodFlag = !gradientSample && lodFlagIndex < argumentCount ? argument(lodFlagIndex) : nullptr;
 		bool givenLod = (lodFlag && DynamicLLVM::LLVMIsAConstantInt(lodFlag)) ? (DynamicLLVM::LLVMConstIntGetZExtValue(lodFlag) != 0) : false;
-		bool explicitLod = !gradientSample && (givenLod || stage != Iridium::FunctionType::Fragment);
+		// A sampler with coordinates in texels reads the base level, and Vulkan allows it no implicit LOD (nor does Metal any
+		// other level), so its samples take level 0 explicitly.
+		bool explicitLod = !gradientSample && (givenLod || stage != Iridium::FunctionType::Fragment || pixelSampler);
+		if (pixelSampler) {
+			notePixelSampled(texturePointer);
+		}
 		bool hasOffset = offset && !DynamicLLVM::LLVMIsNull(offset);
 		bool constantOffset = true;
 		auto offsetID = hasOffset ? airTexelOffset(builder, offset, constantOffset) : ResultIDInvalid;
@@ -6545,6 +6555,8 @@ static std::vector<BlockSet> solveBlockSets(size_t blockCount, const BlockSet& u
 }
 
 void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& outputInfo) {
+	// the binding (an index into funcInfo.bindings) of each variable that is a texture argument
+	std::unordered_map<SPIRV::ResultID, size_t> textureBindingOfVariable;
 	//auto tmp = DynamicLLVM::LLVMPrintModuleToString(_module.get());
 	//std::cout << "    " << tmp << std::endl;
 	//DynamicLLVM::LLVMDisposeMessage(tmp);
@@ -7529,6 +7541,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.referenceGlobalVariable(var);
 
 			_parameterIDs.push_back(var);
+			textureBindingOfVariable[var] = funcInfo.bindings.size() - 1;
 
 			builder.associateExistingResultID(var, reinterpret_cast<uintptr_t>(DynamicLLVM::LLVMGetParam(_function, i)));
 			builder.setResultType(var, imagePtrType);
@@ -7669,6 +7682,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 	// declares the Vulkan-side sampler for one embedded (constant) sampler state and returns its variable; when `key` is set, it is the
 	// LLVM value the shader refers to it by
+	// the variables of the constant samplers that take coordinates in texels (coord::pixel)
+	std::unordered_set<SPIRV::ResultID> pixelSamplers;
 	auto declareEmbeddedSampler = [&](uint64_t val, std::optional<uintptr_t> key) {
 		// bit positions of each state component (excluding the end point):
 		//   S address mode = [0, 3]
@@ -7739,6 +7754,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		builder.referenceGlobalVariable(var);
 
 		_parameterIDs.push_back(var);
+		if (!usesNormalizedCoords) {
+			pixelSamplers.insert(var);
+		}
 
 		if (key) {
 			builder.associateExistingResultID(var, *key);
@@ -8852,6 +8870,13 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						return heapElement(texture, imageType, binding, resourceHeapTextureCount);
 					}, [&](SPIRV::ResultID pointer) {
 						return nonUniformHeapPointers.count(pointer) != 0;
+					}, [&](SPIRV::ResultID pointer) {
+						return pixelSamplers.count(pointer) != 0;
+					}, [&](SPIRV::ResultID texture) {
+						auto binding = textureBindingOfVariable.find(texture);
+						if (binding != textureBindingOfVariable.end()) {
+							funcInfo.bindings[binding->second].pixelSampled = true;
+						}
 					}, resID)) {
 						// handled
 					} else if (translateCopysign(builder, inst, name, type, resID)) {

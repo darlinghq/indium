@@ -25,6 +25,51 @@ Indium::PrivateTexture::~PrivateTexture() {
 			DynamicVK::vkDestroyImageView(_device->device(), view, nullptr);
 		}
 	}
+	if (_pixelSampledView != VK_NULL_HANDLE) {
+		DynamicVK::vkDestroyImageView(_device->device(), _pixelSampledView, nullptr);
+	}
+};
+
+VkImageView Indium::PrivateTexture::pixelSampledImageView() {
+	auto type = textureType();
+	bool oneDimensional = type == TextureType::e1D;
+	if ((!oneDimensional && type != TextureType::e2D && type != TextureType::e2DArray && type != TextureType::e1DArray) || (mipmapLevelCount() <= 1 && arrayLength() <= 1)) {
+		return sampledImageView();
+	}
+	std::lock_guard lock(_storageLevelMutex);
+	if (_pixelSampledView == VK_NULL_HANDLE) {
+		VkImageViewCreateInfo info {};
+		info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+		info.image = image();
+		info.viewType = (oneDimensional || type == TextureType::e1DArray) ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D;
+		// as the sampled view: a format stored in another Vulkan format (A8 as R8) is read through the swizzle that gives
+		// the Metal format's channels
+		bool implicitSwizzle = _device->needsImplicitSwizzle(pixelFormat());
+		info.format = implicitSwizzle ? imageFormat() : _device->textureVkFormat(pixelFormat());
+		auto swizzle = implicitSwizzle ? composeTextureSwizzle(pixelFormatImplicitSwizzle(pixelFormat()), this->swizzle()) : this->swizzle();
+		info.components.r = textureSwizzleToVkComponentSwizzle(swizzle.red);
+		info.components.g = textureSwizzleToVkComponentSwizzle(swizzle.green);
+		info.components.b = textureSwizzleToVkComponentSwizzle(swizzle.blue);
+		info.components.a = textureSwizzleToVkComponentSwizzle(swizzle.alpha);
+		// a sampler reads the depth of a combined depth/stencil texture
+		auto aspect = pixelFormatToVkImageAspectFlags(pixelFormat());
+		info.subresourceRange.aspectMask = (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ? VK_IMAGE_ASPECT_DEPTH_BIT : aspect;
+		info.subresourceRange.baseMipLevel = imageBaseLevel();
+		info.subresourceRange.levelCount = 1;
+		info.subresourceRange.baseArrayLayer = imageBaseLayer();
+		info.subresourceRange.layerCount = 1;
+		VkImageViewUsageCreateInfo viewUsage {};
+		if (auto usage = viewUsageWithoutStorage(); usage != 0 && info.format != imageFormat()) {
+			viewUsage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+			viewUsage.usage = usage;
+			info.pNext = &viewUsage;
+		}
+		if (DynamicVK::vkCreateImageView(_device->device(), &info, nullptr, &_pixelSampledView) != VK_SUCCESS) {
+			_pixelSampledView = VK_NULL_HANDLE;
+			return sampledImageView();
+		}
+	}
+	return _pixelSampledView;
 };
 
 VkFormat Indium::PrivateTexture::storageImageFormat() {

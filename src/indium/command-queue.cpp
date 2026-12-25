@@ -289,9 +289,20 @@ void Indium::PrivateCommandQueue::onCompletion() {
 	// still counted when markCompleted() lets a waiting thread go, until the handler thread has been woken
 	QueueActivity activity;
 	uint64_t reached = 0;
-	if (DynamicVK::vkGetSemaphoreCounterValue(_privateDevice->device(), _completionTimeline->semaphore, &reached) != VK_SUCCESS) {
-		// an unrecoverable failure, like the other queue calls that abort
-		abort();
+	if (!_privateDevice->deviceLost()) {
+		auto result = DynamicVK::vkGetSemaphoreCounterValue(_privateDevice->device(), _completionTimeline->semaphore, &reached);
+		if (result != VK_SUCCESS) {
+			_privateDevice->noteVulkanFailure(result, "vkGetSemaphoreCounterValue");
+			if (!_privateDevice->deviceLost()) {
+				// an unrecoverable failure, like the other queue calls that abort
+				abort();
+			}
+		}
+	}
+	// a lost device finishes nothing more: whatever is left is done, with an error
+	bool lost = _privateDevice->deviceLost();
+	if (lost) {
+		reached = UINT64_MAX;
 	}
 
 	std::vector<std::shared_ptr<PrivateCommandBuffer>> finished;
@@ -305,6 +316,9 @@ void Indium::PrivateCommandQueue::onCompletion() {
 		watchCompletion();
 	}
 	for (const auto& commandBuffer: finished) {
+		if (lost) {
+			commandBuffer->recordDeviceLoss();
+		}
 		commandBuffer->markCompleted();
 	}
 	wakeHandlers();
