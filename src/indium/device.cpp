@@ -533,6 +533,7 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		DynamicVK::vkGetPhysicalDeviceFeatures2(_physicalDevice, &supported);
 		_fillModeNonSolid = supported.features.fillModeNonSolid;
 		_depthClamp = supported.features.depthClamp;
+		_sampleRateShading = supported.features.sampleRateShading;
 		_depthBounds = supported.features.depthBounds;
 		_occlusionQueryPrecise = supported.features.occlusionQueryPrecise;
 		_hostQueryReset = supported12.hostQueryReset;

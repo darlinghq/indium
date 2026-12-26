@@ -252,6 +252,14 @@ namespace Indium {
 	bool clampFragmentOutputs(std::vector<uint32_t>& words, const std::string& entry, const std::vector<OutputClamp>& clamps);
 
 	/**
+	 * Makes the fragment function `entry` of a SPIR-V module read its input attachments from a multisampled pass: the
+	 * subpass images become multisampled ones and each read is of the sample the function runs for (SampleId, whose use
+	 * makes the function run for each sample). The other entry points of the module are removed. Returns false for a
+	 * module this cannot rewrite.
+	 */
+	bool multisampleInputAttachments(std::vector<uint32_t>& words, const std::string& entry);
+
+	/**
 	 * Whether `texture` can be what the function reads or writes at the texture binding `binding`. Metal lets several
 	 * arguments of a function take one texture index when function constants leave at most one of them in it (such as a
 	 * texture2d and a texture3d at texture(0), only one of which a specialization has); the module has a binding for each.
@@ -333,7 +341,7 @@ public:
 		 * already are at the Locations of the outputs with their names, and otherwise a copy of the module
 		 * in which they are. Lives as long as the library. Returns VK_NULL_HANDLE if the copy cannot be made.
 		 */
-		VkShaderModule fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs, const std::vector<OutputClamp>& clamps = {});
+		VkShaderModule fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs, const std::vector<OutputClamp>& clamps = {}, bool multisampleInputs = false);
 
 		/**
 		 * The AIR library (the Metal library's bytes) this library was translated from, kept when a pipeline may have to

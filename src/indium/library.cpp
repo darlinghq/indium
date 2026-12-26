@@ -802,6 +802,131 @@ bool Indium::clampFragmentOutputs(std::vector<uint32_t>& words, const std::strin
 		return true;
 }
 
+bool Indium::multisampleInputAttachments(std::vector<uint32_t>& words, const std::string& entry) {
+	constexpr uint32_t opExecutionMode = 16, opCapability = 17, opTypeInt = 21, opTypeImage = 25, opTypePointer = 32, opFunction = 54, opLoad = 61,
+		opImageRead = 98, opExecutionModeId = 331;
+	constexpr uint32_t executionModelFragment = 4, capabilitySampleRateShading = 35, dimSubpassData = 6, decorationBuiltIn = 11, decorationFlat = 14,
+		builtInSampleId = 18, imageOperandSample = 0x40;
+
+	std::set<uint32_t> interfaceIDs, inputImageTypes, inputImages, sampleIDs;
+	std::map<uint32_t, uint32_t> variablePointer, pointerTarget;
+	uint32_t entryFunction = 0, int32 = 0;
+	bool sampleRate = false;
+	size_t firstTypeAt = 0, firstFunctionAt = 0, entryAt = 0, decorationsAt = 0;
+	for (size_t at = spirvHeaderWords; at < words.size();) {
+		uint32_t count = words[at] >> 16;
+		uint32_t opcode = words[at] & 0xffff;
+		if (count == 0 || at + count > words.size()) {
+			return false;
+		}
+		switch (opcode) {
+			case opCapability: sampleRate = sampleRate || (count == 2 && words[at + 1] == capabilitySampleRateShading); break;
+			case spirvOpEntryPoint: {
+				size_t nameEnd = 0;
+				if (count >= 4 && words[at + 1] == executionModelFragment && spirvLiteralString(words, at + 3, at + count, nameEnd) == entry) {
+					entryAt = at;
+					entryFunction = words[at + 2];
+					interfaceIDs.insert(words.begin() + nameEnd, words.begin() + at + count);
+				}
+				break;
+			}
+			case spirvOpDecorate:
+				if (decorationsAt == 0) {
+					decorationsAt = at;
+				}
+				if (count == 4 && words[at + 2] == decorationBuiltIn && words[at + 3] == builtInSampleId) {
+					sampleIDs.insert(words[at + 1]);
+				}
+				break;
+			case opTypeInt: if (count == 4 && words[at + 2] == 32 && (int32 == 0 || words[at + 3] == 1)) { int32 = words[at + 1]; } break;
+			case opTypeImage: if (count >= 9 && words[at + 3] == dimSubpassData) { inputImageTypes.insert(words[at + 1]); } break;
+			case opTypePointer: if (count == 4) { pointerTarget[words[at + 1]] = words[at + 3]; } break;
+			case spirvOpVariable: if (count >= 4) { variablePointer[words[at + 2]] = words[at + 1]; } break;
+			case opFunction: if (firstFunctionAt == 0) { firstFunctionAt = at; } break;
+			case opLoad: if (count >= 4 && inputImageTypes.count(words[at + 1]) != 0) { inputImages.insert(words[at + 2]); } break;
+			default: break;
+		}
+		// the types and what else is global come after the last decoration
+		if (opcode >= 19 && opcode <= 39 && firstTypeAt == 0) {
+			firstTypeAt = at;
+		}
+		at += count;
+	}
+	if (entryFunction == 0 || firstFunctionAt == 0 || firstTypeAt == 0 || inputImageTypes.empty()) {
+		return false;
+	}
+
+	uint32_t bound = words[3];
+	std::vector<uint32_t> decorations, globals;
+	uint32_t sampleID = 0, sampleType = 0;
+	for (auto id: sampleIDs) {
+		if (interfaceIDs.count(id) != 0) {
+			// a function has one variable for a built-in
+			sampleID = id;
+			sampleType = pointerTarget[variablePointer[id]];
+		}
+	}
+	const bool newSampleID = sampleID == 0;
+	if (newSampleID) {
+		if (int32 == 0) {
+			int32 = bound++;
+			globals.insert(globals.end(), { 4u << 16 | opTypeInt, int32, 32, 1 });
+		}
+		const uint32_t pointer = bound++;
+		sampleID = bound++;
+		sampleType = int32;
+		globals.insert(globals.end(), { 4u << 16 | opTypePointer, pointer, spirvStorageClassInput, int32 });
+		globals.insert(globals.end(), { 4u << 16 | spirvOpVariable, pointer, sampleID, spirvStorageClassInput });
+		decorations.insert(decorations.end(), { 4u << 16 | spirvOpDecorate, sampleID, decorationBuiltIn, builtInSampleId });
+		decorations.insert(decorations.end(), { 3u << 16 | spirvOpDecorate, sampleID, decorationFlat });
+	}
+
+	// The module is used for this entry point alone. The others are left out: their functions may read input attachments
+	// too, and their interfaces do not have the sample's variable.
+	std::set<uint32_t> otherFunctions;
+	std::vector<uint32_t> result(words.begin(), words.begin() + spirvHeaderWords);
+	if (!sampleRate) {
+		result.insert(result.end(), { 2u << 16 | opCapability, capabilitySampleRateShading });
+	}
+	for (size_t at = spirvHeaderWords; at < words.size();) {
+		const uint32_t count = words[at] >> 16;
+		const uint32_t opcode = words[at] & 0xffff;
+		const uint32_t* inst = &words[at];
+		if (at == firstTypeAt) {
+			result.insert(result.end(), decorations.begin(), decorations.end());
+		}
+		if (at == firstFunctionAt) {
+			result.insert(result.end(), globals.begin(), globals.end());
+		}
+		if (opcode == spirvOpEntryPoint && at != entryAt) {
+			if (inst[2] != entryFunction) {
+				otherFunctions.insert(inst[2]);
+			}
+		} else if ((opcode == opExecutionMode || opcode == opExecutionModeId) && otherFunctions.count(inst[1]) != 0) {
+			// an execution mode of an entry point that was left out
+		} else if (opcode == spirvOpEntryPoint && newSampleID) {
+			result.push_back((count + 1) << 16 | opcode);
+			result.insert(result.end(), inst + 1, inst + count);
+			result.push_back(sampleID);
+		} else if (opcode == opTypeImage && inputImageTypes.count(inst[1]) != 0) {
+			result.insert(result.end(), inst, inst + count);
+			result[result.size() - count + 6] = 1;
+		} else if (opcode == opImageRead && count == 5 && inputImages.count(inst[3]) != 0) {
+			const uint32_t sample = bound++;
+			result.insert(result.end(), { 4u << 16 | opLoad, sampleType, sample, sampleID });
+			result.push_back((count + 2) << 16 | opcode);
+			result.insert(result.end(), inst + 1, inst + count);
+			result.insert(result.end(), { imageOperandSample, sample });
+		} else {
+			result.insert(result.end(), inst, inst + count);
+		}
+		at += count;
+	}
+	result[3] = bound;
+	words = std::move(result);
+	return true;
+}
+
 namespace {
 
 // the Location that fragmentModuleLinkedTo gives an input no vertex output writes
@@ -887,9 +1012,9 @@ bool makeInputsPrivate(std::vector<uint32_t>& words, const std::set<uint32_t>& v
 
 }
 
-VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs, const std::vector<OutputClamp>& clamps) {
+VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs, const std::vector<OutputClamp>& clamps, bool multisampleInputs) {
 	const auto info = _functionInfos.find(entry);
-	if (info == _functionInfos.end() || (info->second.stageInterface.empty() && clamps.empty()) || _words.empty()) {
+	if (info == _functionInfos.end() || (info->second.stageInterface.empty() && clamps.empty() && !multisampleInputs) || _words.empty()) {
 		return _shaderModule;
 	}
 	const auto& inputs = info->second.stageInterface;
@@ -917,7 +1042,7 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		unchanged = unchanged && location == input.location;
 		wanted.push_back(location);
 	}
-	if (unchanged && clamps.empty()) {
+	if (unchanged && clamps.empty() && !multisampleInputs) {
 		return _shaderModule;
 	}
 	for (const auto& clamp: clamps) {
@@ -927,6 +1052,11 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		wanted.push_back(clamp.alphaToRed ? 1 : 0);
 		for (auto value: clamp.low) { wanted.push_back(floatBits(value)); }
 		for (auto value: clamp.high) { wanted.push_back(floatBits(value)); }
+	}
+
+	if (multisampleInputs) {
+		wanted.push_back(UINT32_MAX);
+		wanted.push_back(UINT32_MAX);
 	}
 
 	std::lock_guard lock(_linkedMutex);
@@ -979,6 +1109,9 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 	}
 
 	if (!unpairedVariables.empty() && !makeInputsPrivate(words, unpairedVariables)) {
+		return VK_NULL_HANDLE;
+	}
+	if (multisampleInputs && !multisampleInputAttachments(words, entry)) {
 		return VK_NULL_HANDLE;
 	}
 	if (!clamps.empty() && !clampFragmentOutputs(words, entry, clamps)) {
