@@ -2,9 +2,11 @@
 // Copyright (C) 2026 Lubos Dolezel
 //
 // Losing the Vulkan device while texture uploads are submitted doesn't end the process: the uploads are dropped, and
-// the command buffers committed after them still complete.
+// the command buffers committed after them complete with an error, which Metal
+// reports as MTLCommandBufferStatusError.
 #include <indium/indium.hpp>
 #include <indium/dynamic-vk.hpp>
+#include <indium/command-buffer.private.hpp>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +27,15 @@ static void expect(bool condition, const char* message) {
 	if (!condition) {
 		++failures;
 	}
+}
+
+static std::optional<Indium::PrivateCommandBuffer::Error> errorOf(const std::shared_ptr<Indium::CommandBuffer>& commandBuffer) {
+	return std::dynamic_pointer_cast<Indium::PrivateCommandBuffer>(commandBuffer)->error();
+}
+
+static bool lost(const std::shared_ptr<Indium::CommandBuffer>& commandBuffer) {
+	const auto error = errorOf(commandBuffer);
+	return error && error->code == Indium::PrivateCommandBuffer::Error::Code::DeviceLost;
 }
 
 int main() {
@@ -58,6 +69,7 @@ int main() {
 		auto before = queue->commandBuffer();
 		before->commit();
 		before->waitUntilCompleted();
+		expect(!errorOf(before), "a command buffer before the loss has no error");
 
 		realSubmit = Indium::DynamicVK::vkQueueSubmit2.pointer;
 		Indium::DynamicVK::vkQueueSubmit2.pointer = reinterpret_cast<void*>(lostSubmit);
@@ -66,14 +78,14 @@ int main() {
 		after->commit();
 		after->waitUntilCompleted();
 		expect(refused > 0, "the device is lost during a submission");
-		std::puts("PASS the command buffer after the upload completes");
+		expect(lost(after), "the command buffer after the upload completes with the device-lost error");
 
 		// later uploads are dropped as well
 		upload();
 		auto later = queue->commandBuffer();
 		later->commit();
 		later->waitUntilCompleted();
-		std::puts("PASS so does one after another upload");
+		expect(lost(later), "so does one after another upload");
 		Indium::DynamicVK::vkQueueSubmit2.pointer = realSubmit;
 
 		polling = false;
