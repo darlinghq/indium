@@ -1736,6 +1736,8 @@ static void lowerSimdgroupMatrixMemory(LLVMModuleRef module, LLVMValueRef functi
 	DynamicLLVM::LLVMDisposeBuilder(builder);
 }
 
+static void keepReinterpretedStorageAsWords(LLVMModuleRef module, LLVMValueRef function);
+
 Iridium::AIR::Function::Function(Type type, const std::string& name, const void* bitcode, size_t bitcodeSize, const LinkContext* link):
 	_name(name),
 	_type(type)
@@ -1814,6 +1816,7 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 	if (!_function) {
 		throw std::runtime_error("Function not found in LLVM module: " + _name);
 	}
+	keepReinterpretedStorageAsWords(_module.get(), _function);
 
 	bindProgramScopeResources();
 	forwardAggregateMembers(_function);
@@ -2911,6 +2914,490 @@ static LLVMTypeRef threeLaneVectorIn(LLVMTypeRef type) {
 		default:
 			return nullptr;
 	}
+}
+
+// Local variables and program-scope constants whose storage is reached in ways their type cannot express: a union of a
+// vector and an array of bytes, a pointer to a variable cast to a pointer to smaller elements, with an index that is only
+// known at run time, or a table that the compiler gave the type of a structure (it does for one that is partly filled)
+// and that is indexed as the array it is. LLVM addresses memory as bytes, but these objects have no address in SPIR-V:
+// only the members and elements of their own type can be selected. Such an object is declared as an array of 32-bit words
+// instead, and each load and store of it becomes loads and stores of the words that hold the bytes, in the
+// little-endian order that Metal's memory has. Only an object that needs it is changed, and only if all uses of it are
+// loads and stores of numbers.
+class StorageAsWords {
+public:
+	explicit StorageAsWords(LLVMModuleRef module):
+		_module(module),
+		_context(DynamicLLVM::LLVMGetModuleContext(module)),
+		_layout(DynamicLLVM::LLVMGetModuleDataLayout(module)),
+		_int32(DynamicLLVM::LLVMInt32TypeInContext(_context)),
+		_int64(DynamicLLVM::LLVMInt64TypeInContext(_context)) {}
+
+	void run(LLVMValueRef function) {
+		std::vector<LLVMValueRef> variables;
+		for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+			for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+				if (isAlloca(inst)) {
+					variables.push_back(inst);
+				}
+			}
+		}
+		_builder = DynamicLLVM::LLVMCreateBuilderInContext(_context);
+		for (auto variable: variables) {
+			auto count = DynamicLLVM::LLVMGetOperand(variable, 0);
+			if (!DynamicLLVM::LLVMIsAConstantInt(count) || DynamicLLVM::LLVMConstIntGetZExtValue(count) != 1) {
+				continue;
+			}
+			if (needsWords(variable, DynamicLLVM::LLVMGetAllocatedType(variable)) && canConvert(variable)) {
+				convert(variable);
+			}
+		}
+		std::vector<LLVMValueRef> constants;
+		for (auto global = DynamicLLVM::LLVMGetFirstGlobal(_module); global; global = DynamicLLVM::LLVMGetNextGlobal(global)) {
+			if (DynamicLLVM::LLVMGetPointerAddressSpace(DynamicLLVM::LLVMTypeOf(global)) == 2 && DynamicLLVM::LLVMIsGlobalConstant(global) && DynamicLLVM::LLVMGetInitializer(global)) {
+				constants.push_back(global);
+			}
+		}
+		for (auto constant: constants) {
+			if (needsWords(constant, DynamicLLVM::LLVMGlobalGetValueType(constant)) && canConvert(constant)) {
+				convertConstant(constant);
+			}
+		}
+		DynamicLLVM::LLVMDisposeBuilder(_builder);
+	}
+
+private:
+	LLVMModuleRef _module;
+	LLVMContextRef _context;
+	LLVMTargetDataRef _layout;
+	LLVMTypeRef _int32;
+	LLVMTypeRef _int64;
+	LLVMBuilderRef _builder = nullptr;
+	LLVMValueRef _words = nullptr;
+	LLVMTypeRef _wordsType = nullptr;
+
+	uint64_t sizeOf(LLVMTypeRef type) {
+		return DynamicLLVM::LLVMABISizeOfType(_layout, type);
+	}
+
+	// The opcode of an instruction or of a constant expression, or 0.
+	static unsigned opcodeOf(LLVMValueRef value) {
+		switch (DynamicLLVM::LLVMGetValueKind(value)) {
+			case LLVMInstructionValueKind:
+				return DynamicLLVM::LLVMGetInstructionOpcode(value);
+			case LLVMConstantExprValueKind:
+				return DynamicLLVM::LLVMGetConstOpcode(value);
+			default:
+				return 0;
+		}
+	}
+
+	// The first member or element of an aggregate, or nullptr for anything else.
+	static LLVMTypeRef firstPart(LLVMTypeRef type) {
+		switch (DynamicLLVM::LLVMGetTypeKind(type)) {
+			case LLVMArrayTypeKind:
+			case LLVMVectorTypeKind:
+				return DynamicLLVM::LLVMGetElementType(type);
+			case LLVMStructTypeKind:
+				return DynamicLLVM::LLVMCountStructElementTypes(type) ? DynamicLLVM::LLVMStructGetTypeAtIndex(type, 0) : nullptr;
+			default:
+				return nullptr;
+		}
+	}
+
+	// The outermost member or element of `type` that starts at byte `offset`, or nullptr when that is inside of a scalar.
+	LLVMTypeRef partAt(LLVMTypeRef type, uint64_t offset) {
+		while (type && offset != 0) {
+			if (DynamicLLVM::LLVMGetTypeKind(type) == LLVMStructTypeKind) {
+				unsigned member = 0;
+				for (unsigned i = 0; i < DynamicLLVM::LLVMCountStructElementTypes(type); ++i) {
+					if (DynamicLLVM::LLVMOffsetOfElement(_layout, type, i) <= offset) {
+						member = i;
+					}
+				}
+				auto inner = firstPart(type) ? DynamicLLVM::LLVMStructGetTypeAtIndex(type, member) : nullptr;
+				offset -= inner ? DynamicLLVM::LLVMOffsetOfElement(_layout, type, member) : 0;
+				type = inner;
+			} else {
+				type = firstPart(type);
+				offset %= type ? sizeOf(type) : 1;
+			}
+		}
+		return type;
+	}
+
+	// Whether something is reached through `address`, which points at a `type` in a variable, that logicalGEPPath and
+	// the loads and stores of reinterpreted objects have no translation for.
+	bool needsWords(LLVMValueRef address, LLVMTypeRef type) {
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(address); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			if (opcodeOf(user) == LLVMBitCast && needsWords(user, type)) {
+				return true;
+			}
+			if (opcodeOf(user) != LLVMGetElementPtr) {
+				continue;
+			}
+			auto sourceType = DynamicLLVM::LLVMGetGEPSourceElementType(user);
+			auto first = DynamicLLVM::LLVMGetOperand(user, 1);
+			int operands = DynamicLLVM::LLVMGetNumOperands(user);
+			bool bytes = DynamicLLVM::LLVMGetTypeKind(sourceType) == LLVMIntegerTypeKind && DynamicLLVM::LLVMGetIntTypeWidth(sourceType) == 8;
+			auto target = type;
+			if (bytes && operands == 2 && type != sourceType) {
+				if (!DynamicLLVM::LLVMIsAConstantInt(first)) {
+					return true;
+				}
+				auto offset = DynamicLLVM::LLVMConstIntGetSExtValue(first);
+				if (offset < 0 || static_cast<uint64_t>(offset) >= sizeOf(type)) {
+					// relative to what encloses the part: left to logicalGEPPath
+					continue;
+				}
+				target = partAt(type, offset);
+				if (!target) {
+					return true;
+				}
+			} else {
+				while (target && target != sourceType) {
+					target = firstPart(target);
+				}
+				if (!target) {
+					return true;
+				}
+				for (int i = 2; i < operands; ++i) {
+					auto index = DynamicLLVM::LLVMGetOperand(user, i);
+					target = DynamicLLVM::LLVMGetTypeKind(target) == LLVMStructTypeKind
+						? DynamicLLVM::LLVMStructGetTypeAtIndex(target, DynamicLLVM::LLVMConstIntGetZExtValue(index))
+						: DynamicLLVM::LLVMGetElementType(target);
+				}
+			}
+			if (needsWords(user, target)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// The width of a number that can be put together from words, or 0.
+	static unsigned numberWidth(LLVMTypeRef type) {
+		switch (DynamicLLVM::LLVMGetTypeKind(type)) {
+			case LLVMHalfTypeKind:
+				return 16;
+			case LLVMFloatTypeKind:
+				return 32;
+			case LLVMIntegerTypeKind: {
+				auto width = DynamicLLVM::LLVMGetIntTypeWidth(type);
+				return width == 8 || width == 16 || width == 32 || width == 64 ? width : 0;
+			}
+			default:
+				return 0;
+		}
+	}
+
+	static bool isNumbers(LLVMTypeRef type) {
+		return numberWidth(DynamicLLVM::LLVMGetTypeKind(type) == LLVMVectorTypeKind ? DynamicLLVM::LLVMGetElementType(type) : type) != 0;
+	}
+
+	static bool isLifetimeMarker(LLVMValueRef inst) {
+		if (opcodeOf(inst) != LLVMCall) {
+			return false;
+		}
+		auto callee = DynamicLLVM::LLVMGetCalledValue(inst);
+		size_t length = 0;
+		auto name = callee && DynamicLLVM::LLVMGetValueKind(callee) == LLVMFunctionValueKind ? DynamicLLVM::LLVMGetValueName2(callee, &length) : nullptr;
+		return name && std::string_view(name, length).substr(0, 14) == "llvm.lifetime.";
+	}
+
+	bool canConvert(LLVMValueRef address) {
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(address); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			switch (opcodeOf(user)) {
+				case LLVMGetElementPtr:
+					if (DynamicLLVM::LLVMGetOperand(user, 0) != address || !canConvert(user)) {
+						return false;
+					}
+					break;
+				case LLVMBitCast:
+					// from a pointer to a pointer: the same address
+					if (!canConvert(user)) {
+						return false;
+					}
+					break;
+				case LLVMLoad:
+					if (DynamicLLVM::LLVMGetVolatile(user) || !isNumbers(DynamicLLVM::LLVMTypeOf(user))) {
+						return false;
+					}
+					break;
+				case LLVMStore: {
+					auto value = DynamicLLVM::LLVMGetOperand(user, 0);
+					if (value == address || DynamicLLVM::LLVMGetVolatile(user) || !isNumbers(DynamicLLVM::LLVMTypeOf(value))) {
+						return false;
+					}
+				} break;
+				default:
+					if (!isLifetimeMarker(user)) {
+						return false;
+					}
+			}
+		}
+		return true;
+	}
+
+	LLVMValueRef number(uint64_t value, LLVMTypeRef type) {
+		return DynamicLLVM::LLVMConstInt(type, value, false);
+	}
+
+	LLVMValueRef add(LLVMValueRef offset, uint64_t bytes) {
+		return bytes ? DynamicLLVM::LLVMBuildAdd(_builder, offset, number(bytes, _int64), "") : offset;
+	}
+
+	LLVMValueRef asOffset(LLVMValueRef index) {
+		auto width = DynamicLLVM::LLVMGetIntTypeWidth(DynamicLLVM::LLVMTypeOf(index));
+		return width < 64 ? DynamicLLVM::LLVMBuildSExt(_builder, index, _int64, "") : index;
+	}
+
+	// The address of the word that holds the byte at `offset`.
+	LLVMValueRef wordAt(LLVMValueRef offset) {
+		LLVMValueRef indices[] = { number(0, _int64), DynamicLLVM::LLVMBuildLShr(_builder, offset, number(2, _int64), "") };
+		return DynamicLLVM::LLVMBuildGEP2(_builder, _wordsType, _words, indices, 2, "");
+	}
+
+	LLVMValueRef loadWord(LLVMValueRef offset) {
+		auto word = DynamicLLVM::LLVMBuildLoad2(_builder, _int32, wordAt(offset), "");
+		DynamicLLVM::LLVMSetAlignment(word, 4);
+		return word;
+	}
+
+	void storeWord(LLVMValueRef offset, LLVMValueRef word) {
+		DynamicLLVM::LLVMSetAlignment(DynamicLLVM::LLVMBuildStore(_builder, word, wordAt(offset)), 4);
+	}
+
+	// How far the byte at `offset` is shifted in its word.
+	LLVMValueRef shiftAt(LLVMValueRef offset) {
+		auto byte = DynamicLLVM::LLVMBuildAnd(_builder, DynamicLLVM::LLVMBuildTrunc(_builder, offset, _int32, ""), number(3, _int32), "");
+		return DynamicLLVM::LLVMBuildShl(_builder, byte, number(3, _int32), "");
+	}
+
+	// The unsigned integer of `bytes` bytes at `offset`, which is a multiple of `alignment`. An integer that may lie across
+	// two words is put together from halves.
+	LLVMValueRef loadInteger(LLVMValueRef offset, unsigned bytes, uint64_t alignment) {
+		auto type = DynamicLLVM::LLVMIntTypeInContext(_context, bytes * 8);
+		if (bytes == 4 && alignment >= 4) {
+			return loadWord(offset);
+		}
+		if (bytes == 1 || (bytes == 2 && alignment >= 2)) {
+			return DynamicLLVM::LLVMBuildTrunc(_builder, DynamicLLVM::LLVMBuildLShr(_builder, loadWord(offset), shiftAt(offset), ""), type, "");
+		}
+		auto half = bytes / 2;
+		auto low = DynamicLLVM::LLVMBuildZExt(_builder, loadInteger(offset, half, alignment), type, "");
+		auto high = DynamicLLVM::LLVMBuildZExt(_builder, loadInteger(add(offset, half), half, std::min<uint64_t>(alignment, half)), type, "");
+		return DynamicLLVM::LLVMBuildOr(_builder, low, DynamicLLVM::LLVMBuildShl(_builder, high, number(half * 8, type), ""), "");
+	}
+
+	void storeInteger(LLVMValueRef offset, LLVMValueRef value, unsigned bytes, uint64_t alignment) {
+		if (bytes == 4 && alignment >= 4) {
+			storeWord(offset, value);
+			return;
+		}
+		if (bytes == 1 || (bytes == 2 && alignment >= 2)) {
+			auto shift = shiftAt(offset);
+			auto taken = DynamicLLVM::LLVMBuildShl(_builder, number(bytes == 1 ? 0xff : 0xffff, _int32), shift, "");
+			auto kept = DynamicLLVM::LLVMBuildAnd(_builder, loadWord(offset), DynamicLLVM::LLVMBuildXor(_builder, taken, number(0xffffffff, _int32), ""), "");
+			auto placed = DynamicLLVM::LLVMBuildShl(_builder, DynamicLLVM::LLVMBuildZExt(_builder, value, _int32, ""), shift, "");
+			storeWord(offset, DynamicLLVM::LLVMBuildOr(_builder, kept, placed, ""));
+			return;
+		}
+		auto half = bytes / 2;
+		auto type = DynamicLLVM::LLVMTypeOf(value);
+		auto halfType = DynamicLLVM::LLVMIntTypeInContext(_context, half * 8);
+		storeInteger(offset, DynamicLLVM::LLVMBuildTrunc(_builder, value, halfType, ""), half, alignment);
+		auto high = DynamicLLVM::LLVMBuildLShr(_builder, value, number(half * 8, type), "");
+		storeInteger(add(offset, half), DynamicLLVM::LLVMBuildTrunc(_builder, high, halfType, ""), half, std::min<uint64_t>(alignment, half));
+	}
+
+	// The alignment that is known `offset` bytes after an address with alignment `alignment`.
+	static uint64_t alignmentAfter(uint64_t alignment, uint64_t offset) {
+		return offset ? std::min(alignment, offset & ~(offset - 1)) : alignment;
+	}
+
+	LLVMValueRef loadNumber(LLVMValueRef offset, LLVMTypeRef type, uint64_t alignment) {
+		auto value = loadInteger(offset, numberWidth(type) / 8, alignment);
+		return DynamicLLVM::LLVMTypeOf(value) == type ? value : DynamicLLVM::LLVMBuildBitCast(_builder, value, type, "");
+	}
+
+	void storeNumber(LLVMValueRef offset, LLVMValueRef value, uint64_t alignment) {
+		auto width = numberWidth(DynamicLLVM::LLVMTypeOf(value));
+		auto integerType = DynamicLLVM::LLVMIntTypeInContext(_context, width);
+		if (DynamicLLVM::LLVMTypeOf(value) != integerType) {
+			value = DynamicLLVM::LLVMBuildBitCast(_builder, value, integerType, "");
+		}
+		storeInteger(offset, value, width / 8, alignment);
+	}
+
+	void convertLoad(LLVMValueRef load, LLVMValueRef offset) {
+		auto type = DynamicLLVM::LLVMTypeOf(load);
+		uint64_t alignment = DynamicLLVM::LLVMGetAlignment(load);
+		LLVMValueRef value = nullptr;
+		if (DynamicLLVM::LLVMGetTypeKind(type) == LLVMVectorTypeKind) {
+			auto element = DynamicLLVM::LLVMGetElementType(type);
+			auto stride = numberWidth(element) / 8;
+			value = DynamicLLVM::LLVMGetUndef(type);
+			for (unsigned i = 0; i < DynamicLLVM::LLVMGetVectorSize(type); ++i) {
+				auto lane = loadNumber(add(offset, i * stride), element, alignmentAfter(alignment, i * stride));
+				value = DynamicLLVM::LLVMBuildInsertElement(_builder, value, lane, number(i, _int32), "");
+			}
+		} else {
+			value = loadNumber(offset, type, alignment);
+		}
+		DynamicLLVM::LLVMReplaceAllUsesWith(load, value);
+	}
+
+	void convertStore(LLVMValueRef store, LLVMValueRef offset) {
+		auto value = DynamicLLVM::LLVMGetOperand(store, 0);
+		auto type = DynamicLLVM::LLVMTypeOf(value);
+		uint64_t alignment = DynamicLLVM::LLVMGetAlignment(store);
+		if (DynamicLLVM::LLVMGetTypeKind(type) == LLVMVectorTypeKind) {
+			auto stride = numberWidth(DynamicLLVM::LLVMGetElementType(type)) / 8;
+			for (unsigned i = 0; i < DynamicLLVM::LLVMGetVectorSize(type); ++i) {
+				auto lane = DynamicLLVM::LLVMBuildExtractElement(_builder, value, number(i, _int32), "");
+				storeNumber(add(offset, i * stride), lane, alignmentAfter(alignment, i * stride));
+			}
+		} else {
+			storeNumber(offset, value, alignment);
+		}
+	}
+
+	// The byte offset in the variable of the address that `element` computes from one at `offset`.
+	LLVMValueRef offsetOf(LLVMValueRef element, LLVMValueRef offset) {
+		auto type = DynamicLLVM::LLVMGetGEPSourceElementType(element);
+		for (int i = 1; i < DynamicLLVM::LLVMGetNumOperands(element); ++i) {
+			auto index = DynamicLLVM::LLVMGetOperand(element, i);
+			if (i > 1 && DynamicLLVM::LLVMGetTypeKind(type) == LLVMStructTypeKind) {
+				auto member = DynamicLLVM::LLVMConstIntGetZExtValue(index);
+				offset = add(offset, DynamicLLVM::LLVMOffsetOfElement(_layout, type, member));
+				type = DynamicLLVM::LLVMStructGetTypeAtIndex(type, member);
+				continue;
+			}
+			if (i > 1) {
+				type = DynamicLLVM::LLVMGetElementType(type);
+			}
+			auto step = DynamicLLVM::LLVMBuildMul(_builder, asOffset(index), number(sizeOf(type), _int64), "");
+			offset = DynamicLLVM::LLVMBuildAdd(_builder, offset, step, "");
+		}
+		return offset;
+	}
+
+	void convertUses(LLVMValueRef address, LLVMValueRef offset) {
+		std::vector<LLVMValueRef> users;
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(address); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			users.push_back(DynamicLLVM::LLVMGetUser(use));
+		}
+		for (auto user: users) {
+			// the offset of a constant expression is a constant, which the builder computes without adding instructions
+			bool instruction = DynamicLLVM::LLVMGetValueKind(user) == LLVMInstructionValueKind;
+			if (instruction) {
+				DynamicLLVM::LLVMPositionBuilderBefore(_builder, user);
+			}
+			switch (opcodeOf(user)) {
+				case LLVMGetElementPtr:
+					convertUses(user, offsetOf(user, offset));
+					break;
+				case LLVMBitCast:
+					convertUses(user, offset);
+					break;
+				case LLVMLoad:
+					convertLoad(user, offset);
+					break;
+				case LLVMStore:
+					convertStore(user, offset);
+					break;
+				default:
+					// a lifetime marker
+					break;
+			}
+			if (instruction) {
+				DynamicLLVM::LLVMInstructionEraseFromParent(user);
+			}
+		}
+	}
+
+	void convert(LLVMValueRef variable) {
+		auto size = sizeOf(DynamicLLVM::LLVMGetAllocatedType(variable));
+		DynamicLLVM::LLVMPositionBuilderBefore(_builder, variable);
+		_wordsType = DynamicLLVM::LLVMArrayType(_int32, static_cast<unsigned>((size + 3) / 4));
+		_words = DynamicLLVM::LLVMBuildAlloca(_builder, _wordsType, "");
+		DynamicLLVM::LLVMSetAlignment(_words, 4);
+		convertUses(variable, number(0, _int64));
+		DynamicLLVM::LLVMInstructionEraseFromParent(variable);
+	}
+
+	// Writes the bytes that a constant has in memory to `bytes` at `offset`; padding and undefined values stay zero. False for
+	// a constant that is not made of numbers.
+	bool writeBytes(LLVMValueRef constant, std::vector<uint8_t>& bytes, uint64_t offset) {
+		auto kind = DynamicLLVM::LLVMGetValueKind(constant);
+		if (kind == LLVMConstantAggregateZeroValueKind || kind == LLVMUndefValueValueKind || kind == LLVMPoisonValueValueKind) {
+			return true;
+		}
+		auto type = DynamicLLVM::LLVMTypeOf(constant);
+		auto typeKind = DynamicLLVM::LLVMGetTypeKind(type);
+		if (firstPart(type)) {
+			unsigned count = typeKind == LLVMStructTypeKind ? DynamicLLVM::LLVMCountStructElementTypes(type)
+				: typeKind == LLVMVectorTypeKind ? DynamicLLVM::LLVMGetVectorSize(type) : DynamicLLVM::LLVMGetArrayLength(type);
+			for (unsigned i = 0; i < count; ++i) {
+				auto part = DynamicLLVM::LLVMGetAggregateElement(constant, i);
+				auto partOffset = typeKind == LLVMStructTypeKind ? DynamicLLVM::LLVMOffsetOfElement(_layout, type, i) : i * sizeOf(firstPart(type));
+				if (!part || !writeBytes(part, bytes, offset + partOffset)) {
+					return false;
+				}
+			}
+			return true;
+		}
+		auto width = numberWidth(type);
+		uint64_t value = 0;
+		if (typeKind == LLVMStructTypeKind || typeKind == LLVMArrayTypeKind) {
+			return true;
+		} else if (!width) {
+			return false;
+		} else if (kind == LLVMConstantIntValueKind) {
+			value = DynamicLLVM::LLVMConstIntGetZExtValue(constant);
+		} else if (kind == LLVMConstantFPValueKind) {
+			LLVMBool losesInfo = false;
+			auto real = DynamicLLVM::LLVMConstRealGetDouble(constant, &losesInfo);
+			if (width == 16) {
+				Iridium::Float16 half = real;
+				std::memcpy(&value, &half, 2);
+			} else {
+				float single = static_cast<float>(real);
+				std::memcpy(&value, &single, 4);
+			}
+		} else {
+			return false;
+		}
+		for (unsigned i = 0; i < width / 8; ++i) {
+			bytes.at(offset + i) = static_cast<uint8_t>(value >> (8 * i));
+		}
+		return true;
+	}
+
+	void convertConstant(LLVMValueRef constant) {
+		auto size = sizeOf(DynamicLLVM::LLVMGlobalGetValueType(constant));
+		std::vector<uint8_t> bytes((size + 3) / 4 * 4);
+		if (!writeBytes(DynamicLLVM::LLVMGetInitializer(constant), bytes, 0)) {
+			return;
+		}
+		std::vector<LLVMValueRef> words;
+		for (size_t i = 0; i < bytes.size(); i += 4) {
+			words.push_back(number(bytes[i] | bytes[i + 1] << 8 | bytes[i + 2] << 16 | static_cast<uint32_t>(bytes[i + 3]) << 24, _int32));
+		}
+		_wordsType = DynamicLLVM::LLVMArrayType(_int32, static_cast<unsigned>(words.size()));
+		_words = DynamicLLVM::LLVMAddGlobalInAddressSpace(_module, _wordsType, "", 2);
+		DynamicLLVM::LLVMSetInitializer(_words, DynamicLLVM::LLVMConstArray(_int32, words.data(), static_cast<unsigned>(words.size())));
+		DynamicLLVM::LLVMSetGlobalConstant(_words, true);
+		DynamicLLVM::LLVMSetAlignment(_words, 4);
+		convertUses(constant, number(0, _int64));
+	}
+};
+
+static void keepReinterpretedStorageAsWords(LLVMModuleRef module, LLVMValueRef function) {
+	StorageAsWords(module).run(function);
 }
 
 // The access chain from a local variable or global constant to what a getelementptr (or a chain of them) points at.

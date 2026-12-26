@@ -105,6 +105,28 @@ namespace Iridium {
 			_macro(LLVMBuildStore) \
 			_macro(LLVMBuildAdd) \
 			_macro(LLVMBuildMul) \
+			_macro(LLVMAddGlobalInAddressSpace) \
+			_macro(LLVMSetInitializer) \
+			_macro(LLVMSetGlobalConstant) \
+			_macro(LLVMConstArray) \
+			_macro(LLVMGetAggregateElement) \
+			_macro(LLVMIsGlobalConstant) \
+			_macro(LLVMGetFirstGlobal) \
+			_macro(LLVMGetNextGlobal) \
+			_macro(LLVMBuildLShr) \
+			_macro(LLVMBuildShl) \
+			_macro(LLVMBuildAnd) \
+			_macro(LLVMBuildOr) \
+			_macro(LLVMBuildXor) \
+			_macro(LLVMBuildTrunc) \
+			_macro(LLVMBuildZExt) \
+			_macro(LLVMBuildSExt) \
+			_macro(LLVMBuildBitCast) \
+			_macro(LLVMIntTypeInContext) \
+			_macro(LLVMGetModuleDataLayout) \
+			_macro(LLVMABISizeOfType) \
+			_macro(LLVMOffsetOfElement) \
+			_macro(LLVMGetVolatile) \
 			_macro(LLVMBuildICmp) \
 			_macro(LLVMInt32TypeInContext) \
 			_macro(LLVMBuildLoad2) \
