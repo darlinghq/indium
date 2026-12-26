@@ -1,6 +1,7 @@
 #pragma once
 
 #include "indium/base.hpp"
+#include <chrono>
 #include <cstdint>
 #include <type_traits>
 #include <vulkan/vulkan.h>
@@ -55,6 +56,12 @@ namespace Indium {
 		// that poll at once, instead of the poll waiting for the wakeup after it.
 		uint64_t _wakeupsSignaled = 0;
 		uint64_t _wakeupsSeen = 0;
+		// pollEvents() has the C library return its free memory to the system once this device has had no work for
+		// heapTrimIdleTime, at most once in heapTrimInterval; guarded by _pollingMutex
+		static constexpr std::chrono::nanoseconds heapTrimIdleTime = std::chrono::seconds(2);
+		static constexpr std::chrono::nanoseconds heapTrimInterval = std::chrono::seconds(30);
+		bool _workSinceHeapTrim = false;
+		std::chrono::steady_clock::time_point _lastHeapTrim {};
 
 		// waitForSemaphore() only needs to wake the event loop when a poller is blocked on a list
 		// that predates the new semaphore. Registrations count additions to the list; a poller

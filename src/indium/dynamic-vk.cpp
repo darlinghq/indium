@@ -11,6 +11,7 @@
 
 static void* libraryHandle = NULL;
 PFN_vkGetInstanceProcAddr Indium::DynamicVK::vkGetInstanceProcAddr = NULL;
+int (*Indium::DynamicVK::mallocTrim)(size_t) = NULL;
 PFN_vkCreateInstance Indium::DynamicVK::vkCreateInstance = NULL;
 PFN_vkEnumerateInstanceLayerProperties Indium::DynamicVK::vkEnumerateInstanceLayerProperties = NULL;
 PFN_vkEnumerateInstanceExtensionProperties Indium::DynamicVK::vkEnumerateInstanceExtensionProperties = NULL;
@@ -73,6 +74,9 @@ bool Indium::DynamicVK::init() {
 		return failMissing("vkGetInstanceProcAddr");
 	}
 
+	// looked up through the loader, which depends on the C library
+	mallocTrim = reinterpret_cast<int (*)(size_t)>(DLSYM(libraryHandle, "malloc_trim"));
+
 	vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(vkGetInstanceProcAddr(NULL, "vkCreateInstance"));
 
 	if (!vkCreateInstance) {
@@ -99,6 +103,7 @@ void Indium::DynamicVK::finit() {
 	vkEnumerateInstanceLayerProperties = NULL;
 	vkCreateInstance = NULL;
 	vkGetInstanceProcAddr = NULL;
+	mallocTrim = NULL;
 	if (libraryHandle) {
 		DLCLOSE(libraryHandle);
 		libraryHandle = NULL;
