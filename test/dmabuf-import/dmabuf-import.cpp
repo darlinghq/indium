@@ -6,9 +6,9 @@
 // any order. Asking whether the device can import creates no Vulkan device. Invalid layouts and
 // descriptors return nullptr.
 //
-// The memory of an imported image is a dedicated allocation of what the image needs (what the driver says it
-// requires, and up to the image's last byte) and not of the whole buffer. No validation layer is needed to see
-// it: the test wraps vkAllocateMemory and asks the driver what the image requires.
+// The memory of an imported image is a dedicated allocation of the whole buffer: at least what the driver says
+// the image requires, and also the bytes after the image, which a GPU may touch (see test/dmabuf-import-resolve).
+// The test wraps vkAllocateMemory to see it.
 //
 // The buffer is made with udmabuf from a sealed memfd (Linux kernel documentation); without
 // /dev/udmabuf, or on a device without the extensions, the import checks are skipped.
@@ -192,8 +192,8 @@ int main() {
 			std::printf("INFO import allocation %llu bytes, image requires %llu, buffer %zu\n",
 				static_cast<unsigned long long>(import.allocationSize), static_cast<unsigned long long>(import.required), bufferSize);
 			size_t lastByte = offset + bytesPerRow * (height - 1) + width * 4;
-			report(import.allocationSize >= import.required && import.allocationSize >= lastByte && import.allocationSize < bufferSize,
-				"the dedicated allocation of an import covers the image and not the whole buffer");
+			report(import.allocationSize >= import.required && import.allocationSize >= lastByte && import.allocationSize == bufferSize,
+				"the dedicated allocation of an import covers the image and the rest of the buffer");
 			report(lastByte < bufferSize, "the buffer is larger than the image, so the check above can tell");
 		}
 		report(privateDevice->logicalDeviceCreated(), "newTextureWithDMABuf() creates the Vulkan device");
