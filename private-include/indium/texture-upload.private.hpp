@@ -112,6 +112,8 @@ namespace Indium {
 		 * for the caller to drop once nothing is locked: a texture or buffer may hold the last reference to the device.
 		 */
 		void reapLocked(bool wait, std::vector<std::shared_ptr<void>>& graveyard);
-		void submitPendingLocked();
+		// on a lost device this drops the uploads instead of submitting them
+		void submitPendingLocked(std::vector<std::shared_ptr<void>>& graveyard);
+		void dropPendingLocked(std::vector<std::shared_ptr<void>>& graveyard);
 	};
 };

@@ -899,6 +899,12 @@ Indium::PrivateDevice::~PrivateDevice() {
 	if (_oneshotCommandPool) {
 		DynamicVK::vkDestroyCommandPool(_device, _oneshotCommandPool, nullptr);
 	}
+	if (_lossCheckFence != VK_NULL_HANDLE) {
+		if (_lossCheckPending) {
+			DynamicVK::vkWaitForFences(_device, 1, &_lossCheckFence, VK_TRUE, UINT64_MAX);
+		}
+		DynamicVK::vkDestroyFence(_device, _lossCheckFence, nullptr);
+	}
 	DynamicVK::vkDestroySemaphore(_device, _eventLoopSemaphores[0], nullptr);
 	DynamicVK::vkDestroyDevice(_device, nullptr);
 };
@@ -1482,7 +1488,9 @@ void Indium::PrivateDevice::clearMemory(const MemoryPool::Allocation& allocation
 		DynamicVK::vkDestroyFence(device(), fence, nullptr);
 	}
 	DynamicVK::vkFreeCommandBuffers(device(), oneshotCommandPool(), 1, &commandBuffer);
-	if (result != VK_SUCCESS) {
+	noteVulkanFailure(result, "clearing new memory");
+	// on a lost device nothing on the GPU reads the memory any more, and the host can't
+	if (result != VK_SUCCESS && !deviceLost()) {
 		throw std::runtime_error("Failed to clear new memory");
 	}
 };
@@ -2391,6 +2399,69 @@ void Indium::PrivateDevice::noteVulkanFailure(VkResult result, const char* call)
 	wakeupEventLoop();
 };
 
+void Indium::PrivateDevice::checkForLoss() {
+	// Never waits for a lock: the caller may hold others that are taken after the queue's, and a check that is left out
+	// is made up for by the next one.
+	std::unique_lock lock(_lossCheckMutex, std::try_to_lock);
+	if (!lock || deviceLost()) {
+		return;
+	}
+	if (_lossCheckFence == VK_NULL_HANDLE) {
+		VkFenceCreateInfo info {};
+		info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+		const auto created = DynamicVK::vkCreateFence(_device, &info, nullptr, &_lossCheckFence);
+		if (created != VK_SUCCESS) {
+			_lossCheckFence = VK_NULL_HANDLE;
+			noteVulkanFailure(created, "vkCreateFence");
+			return;
+		}
+	}
+	if (_lossCheckPending) {
+		const auto waited = DynamicVK::vkWaitForFences(_device, 1, &_lossCheckFence, VK_TRUE, 0);
+		noteVulkanFailure(waited, "vkWaitForFences");
+		if (waited != VK_SUCCESS) {
+			// still behind other work, or lost
+			return;
+		}
+		DynamicVK::vkResetFences(_device, 1, &_lossCheckFence);
+		_lossCheckPending = false;
+	}
+	std::unique_lock queueLock(graphicsQueueMutex(), std::try_to_lock);
+	if (!queueLock) {
+		return;
+	}
+	const auto submitted = DynamicVK::vkQueueSubmit(graphicsQueue(), 0, nullptr, _lossCheckFence);
+	_lossCheckPending = submitted == VK_SUCCESS;
+	queueLock.unlock();
+	noteVulkanFailure(submitted, "vkQueueSubmit");
+};
+
+VkResult Indium::PrivateDevice::waitSemaphore(VkSemaphore semaphore, uint64_t value, uint64_t timeoutNanoseconds) {
+	VkSemaphoreWaitInfo info {};
+	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+	info.semaphoreCount = 1;
+	info.pSemaphores = &semaphore;
+	info.pValues = &value;
+
+	auto interval = firstLossCheck;
+	while (true) {
+		const uint64_t part = std::min<uint64_t>(timeoutNanoseconds, std::chrono::nanoseconds(interval).count());
+		const auto result = DynamicVK::vkWaitSemaphores(_device, &info, part);
+		noteVulkanFailure(result, "vkWaitSemaphores");
+		if (result != VK_TIMEOUT || part == timeoutNanoseconds) {
+			return result;
+		}
+		if (timeoutNanoseconds != UINT64_MAX) {
+			timeoutNanoseconds -= part;
+		}
+		checkForLoss();
+		if (deviceLost()) {
+			return VK_ERROR_DEVICE_LOST;
+		}
+		interval = std::min(interval * 2, longestLossCheckInterval);
+	}
+};
+
 void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
 	// this is held for the entire duration of the poll so we can
 	// ensure we're the only one polling, which allows us to avoid
@@ -2479,9 +2550,23 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
 	}
 
 	noteVulkanFailure(result, "vkWaitSemaphores");
+	if (!waitOnPending) {
+		_nextLossCheck = std::chrono::steady_clock::time_point::max();
+	}
 	if ((result == VK_TIMEOUT || deviceLost()) && !waitOnPending) {
 		// timed out with no work pending and no wakeup
 		return;
+	}
+	if (waitOnPending && result == VK_TIMEOUT) {
+		const auto now = std::chrono::steady_clock::now();
+		if (_nextLossCheck == std::chrono::steady_clock::time_point::max()) {
+			_lossCheckInterval = firstLossCheck;
+			_nextLossCheck = now + _lossCheckInterval;
+		} else if (now >= _nextLossCheck) {
+			checkForLoss();
+			_lossCheckInterval = std::min(_lossCheckInterval * 2, longestLossCheckInterval);
+			_nextLossCheck = now + _lossCheckInterval;
+		}
 	}
 	// otherwise check every pending semaphore: the one waited on may be done, and so may later ones (another queue)
 
@@ -2511,6 +2596,11 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
 		if (deviceLost() || count >= values[i]) {
 			readyIndices.push_back(i);
 		}
+	}
+
+	if (!readyIndices.empty()) {
+		// something finished: the time until a check starts again
+		_nextLossCheck = std::chrono::steady_clock::time_point::max();
 	}
 
 	// note that we're the only ones allowed to remove elements from the vectors
