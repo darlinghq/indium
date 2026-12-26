@@ -1,0 +1,6 @@
+add_executable(indium-test-idle-heap-trim idle-heap-trim.cpp)
+target_link_libraries(indium-test-idle-heap-trim PRIVATE indium)
+target_include_directories(indium-test-idle-heap-trim PRIVATE ${CMAKE_SOURCE_DIR}/private-include)
+set_target_properties(indium-test-idle-heap-trim PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+add_test(NAME idle-heap-trim COMMAND indium-test-idle-heap-trim)
+set_tests_properties(idle-heap-trim PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "indium/base.hpp"
+#include <chrono>
 #include <cstdint>
 #include <type_traits>
 #include <vulkan/vulkan.h>
@@ -56,6 +57,14 @@ namespace Indium {
 		// that poll at once, instead of the poll waiting for the wakeup after it.
 		uint64_t _wakeupsSignaled = 0;
 		uint64_t _wakeupsSeen = 0;
+		// pollEvents() has the C library return its free memory to the system once this device has had no work for
+		// heapTrimIdleTime, at most once in heapTrimInterval; guarded by _pollingMutex
+		static constexpr std::chrono::nanoseconds heapTrimIdleTime = std::chrono::seconds(2);
+		static constexpr std::chrono::nanoseconds heapTrimInterval = std::chrono::seconds(30);
+		bool _workSinceHeapTrim = false;
+		// counts Vulkan command buffers begun; a poll that sees it change doesn't trim, as a frame is on its way
+		std::atomic<uint64_t> _commandBuffersBegun { 0 };
+		std::chrono::steady_clock::time_point _lastHeapTrim {};
 
 		// waitForSemaphore() only needs to wake the event loop when a poller is blocked on a list
 		// that predates the new semaphore. Registrations count additions to the list; a poller
@@ -285,6 +294,11 @@ namespace Indium {
 		 * waiting for work that never finishes complete with an error instead of hanging.
 		 */
 		bool deviceLost() const { return _deviceLost.load(std::memory_order_acquire); }
+		/** Records that a Vulkan command buffer was begun, so that the event loop doesn't take the device for idle. */
+		inline void noteCommandBufferBegun() {
+			_commandBuffersBegun.fetch_add(1, std::memory_order_relaxed);
+		};
+
 		/** Records that a Vulkan call returned `result`; a lost device is reported once on stderr. */
 		void noteVulkanFailure(VkResult result, const char* call);
 		/**

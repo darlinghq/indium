@@ -13,6 +13,9 @@
 namespace Indium {
 	namespace DynamicVK {
 		extern PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
+		// malloc_trim() of the C library the Vulkan driver uses (under Darling the host's, not this library's own);
+		// NULL if it has none
+		extern int (*mallocTrim)(size_t pad);
 		extern PFN_vkCreateInstance vkCreateInstance;
 		extern PFN_vkEnumerateInstanceLayerProperties vkEnumerateInstanceLayerProperties;
 		extern PFN_vkEnumerateInstanceExtensionProperties vkEnumerateInstanceExtensionProperties;
