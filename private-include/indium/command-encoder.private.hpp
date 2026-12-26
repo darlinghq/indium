@@ -38,6 +38,8 @@ namespace Indium {
 	 * allocation, per draw or dispatch. Every chunk goes into the encoder's keep-alive list, so it
 	 * lives until the command buffer has completed; allocations never overlap, so data written for
 	 * one draw is never overwritten by a later one.
+	 *
+	 * The address tables have chunks of their own, in memory that holds nothing else (see MemoryPool::Kind).
 	 */
 	struct ScratchArena {
 		static constexpr size_t chunkSize = 256 * 1024;
@@ -47,29 +49,48 @@ namespace Indium {
 		// larger requests get a buffer of their own
 		static constexpr size_t maxScratchAllocation = chunkSize / 8;
 
-		std::shared_ptr<Buffer> chunk;
-		size_t used = 0;
+		struct Chunk {
+			std::shared_ptr<Buffer> buffer;
+			size_t used = 0;
+		};
+		Chunk constants;
+		Chunk addressTables;
 
 		// the resources of the argument buffers the draws and dispatches used, which stay alive with the encoder
 		ArgumentRetention arguments;
 
-		std::pair<std::shared_ptr<Buffer>, size_t> allocate(const std::shared_ptr<Device>& device, const void* bytes, size_t length, std::vector<std::shared_ptr<Buffer>>& keepAlive) {
+		std::pair<std::shared_ptr<Buffer>, size_t> allocateConstants(const std::shared_ptr<Device>& device, const void* bytes, size_t length, std::vector<std::shared_ptr<Buffer>>& keepAlive) {
+			return allocate(constants, [&](size_t size) {
+				return device->newBuffer(size, ResourceOptions::StorageModeShared);
+			}, bytes, length, keepAlive);
+		};
+
+		std::pair<std::shared_ptr<Buffer>, size_t> allocateAddressTable(const std::shared_ptr<PrivateDevice>& device, const void* bytes, size_t length, std::vector<std::shared_ptr<Buffer>>& keepAlive) {
+			return allocate(addressTables, [&](size_t size) -> std::shared_ptr<Buffer> {
+				return std::make_shared<PrivateBuffer>(device, size, ResourceOptions::StorageModeShared, PrivateBuffer::Contents::Zeroed, MemoryPool::Kind::BufferAddresses);
+			}, bytes, length, keepAlive);
+		};
+
+	private:
+		template<typename NewBuffer>
+		static std::pair<std::shared_ptr<Buffer>, size_t> allocate(Chunk& chunk, NewBuffer newBuffer, const void* bytes, size_t length, std::vector<std::shared_ptr<Buffer>>& keepAlive) {
 			if (length > maxScratchAllocation) {
-				auto buffer = device->newBuffer(bytes, length, ResourceOptions::StorageModeShared);
+				auto buffer = newBuffer(length);
 				keepAlive.push_back(buffer);
+				std::memcpy(buffer->contents(), bytes, length);
 				return { buffer, 0 };
 			}
 
-			size_t offset = (used + alignment - 1) & ~(alignment - 1);
-			if (!chunk || offset + length > chunkSize) {
-				chunk = device->newBuffer(chunkSize, ResourceOptions::StorageModeShared);
-				keepAlive.push_back(chunk);
+			size_t offset = (chunk.used + alignment - 1) & ~(alignment - 1);
+			if (!chunk.buffer || offset + length > chunkSize) {
+				chunk.buffer = newBuffer(chunkSize);
+				keepAlive.push_back(chunk.buffer);
 				offset = 0;
 			}
 
-			std::memcpy(static_cast<char*>(chunk->contents()) + offset, bytes, length);
-			used = offset + length;
-			return { chunk, offset };
+			std::memcpy(static_cast<char*>(chunk.buffer->contents()) + offset, bytes, length);
+			chunk.used = offset + length;
+			return { chunk.buffer, offset };
 		};
 	};
 
@@ -98,7 +119,7 @@ namespace Indium {
 
 		void setBytes(const std::shared_ptr<Device>& device, ScratchArena& scratch, std::vector<std::shared_ptr<Buffer>>& keepAlive, const void* bytes, size_t length, size_t index) {
 			// Metal copies the bytes at the time of the call
-			auto allocation = scratch.allocate(device, bytes, length, keepAlive);
+			auto allocation = scratch.allocateConstants(device, bytes, length, keepAlive);
 
 			if (buffers.size() <= index) {
 				buffers.resize(index + 1);
@@ -564,7 +585,7 @@ namespace Indium {
 				}
 
 				// the arena keeps the table alive until the operation is completed
-				auto table = scratch.allocate(privateDevice, addresses.data(), addresses.size() * sizeof(uint64_t), keepAliveBuffers);
+				auto table = scratch.allocateAddressTable(privateDevice, addresses.data(), addresses.size() * sizeof(uint64_t), keepAliveBuffers);
 				auto privateAddrBuf = static_cast<PrivateBuffer*>(table.first.get());
 
 				auto& info = bufInfos.emplace_front();

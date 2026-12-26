@@ -26,7 +26,8 @@ namespace Indium {
 	 * Blocks are kept apart by memory type and by resource kind: buffers need memory allocated
 	 * with VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, and linear and optimally tiled resources may
 	 * not share bufferImageGranularity-sized pages, so optimal images never share a block with
-	 * buffers or linear images.
+	 * buffers or linear images. The buffer addresses Indium hands to shaders have blocks of their own, away
+	 * from the buffers shaders write: a write past the end of a buffer must not become a wild address.
 	 *
 	 * Resources are destroyed only once no command buffer uses them any more (encoders keep them
 	 * alive until their command buffer completes), so a freed range can be reused at once, just
@@ -44,6 +45,7 @@ namespace Indium {
 			Buffer = 0,
 			LinearImage = 1,
 			OptimalImage = 2,
+			BufferAddresses = 3,
 		};
 
 		struct Block;
