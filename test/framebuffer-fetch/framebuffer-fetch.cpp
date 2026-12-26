@@ -13,14 +13,16 @@
 //    integer attachment;
 //  - the state set before the pipeline (a scissor rectangle) still applies after it.
 // And what it costs, by the Vulkan calls the library makes:
-//  - only render targets that a function can read, single-sample color ones, are made with the input attachment
-//    usage (not shader-only, multisample or depth textures);
+//  - only render targets that a function can read, color ones, are made with the input attachment
+//    usage (not shader-only or depth textures);
 //  - a render pass that no pipeline of the fetch kind is set in has no input attachment references and its
 //    self-dependency has no input attachment access; one that is gets them.
 // And that every pipeline bound is one made for a render pass of the class of the pass it is bound in (with or
 // without input attachment references: render pass compatibility counts them): plain and fetching draws in
 // either order in one pass, and in two.
-// And the refusals: reading an attachment the pass does not have, or a multisample one, and reflection that cannot
+// In a multisampled pass the function runs for each sample and reads that sample: a pixel that an earlier draw covered
+// in part is read back as the inverse of the same average.
+// And the refusals: reading an attachment the pass does not have, and reflection that cannot
 // be a fragment function's input attachment. Prints SKIP and exits 0 without a Vulkan device.
 
 #include "fetch-spv.h"
@@ -163,7 +165,7 @@ struct Context {
 	std::shared_ptr<Indium::Library> library;
 };
 
-std::shared_ptr<Indium::RenderPipelineState> pipelineFor(Context& context, const char* fragment, std::vector<Indium::PixelFormat> formats) {
+std::shared_ptr<Indium::RenderPipelineState> pipelineFor(Context& context, const char* fragment, std::vector<Indium::PixelFormat> formats, size_t samples = 1) {
 	Indium::RenderPipelineDescriptor descriptor {};
 	descriptor.vertexFunction = context.library->newFunction("fullscreen_vs");
 	descriptor.fragmentFunction = context.library->newFunction(fragment);
@@ -171,6 +173,7 @@ std::shared_ptr<Indium::RenderPipelineState> pipelineFor(Context& context, const
 		descriptor.colorAttachments.emplace_back();
 		descriptor.colorAttachments.back().pixelFormat = format;
 	}
+	descriptor.rasterSampleCount = samples;
 	return context.device->newRenderPipelineState(descriptor);
 }
 
@@ -276,8 +279,58 @@ void checkModule(Context& context, const Module& module) {
 		report(near(got, 0xff - 0x10, 0xff - 0x20, 0xff - 0x40, 0xff), label + "the function reads the texture the pass loaded, got " + hex(got));
 	}
 
+	{
+		// four samples, resolved: what the pass cleared the samples to is inverted, twice in the second pass
+		auto invertSamples = pipelineFor(context, "invert_fs", { PixelFormat::RGBA8Unorm }, 4);
+		for (unsigned draws = 1; draws <= 2; ++draws) {
+			auto samples = makeTarget(context, PixelFormat::RGBA8Unorm, 4);
+			auto target = makeTarget(context, PixelFormat::RGBA8Unorm);
+			Indium::RenderPassDescriptor pass {};
+			pass.colorAttachments.push_back(clearTo(samples, 0.2, 0.4, 0.6, 0.8));
+			pass.colorAttachments[0].resolveTexture = target;
+			pass.colorAttachments[0].storeAction = Indium::StoreAction::MultisampleResolve;
+			submit(context, pass, [&](auto& encoder) { for (unsigned i = 0; i < draws; ++i) draw(encoder, invertSamples); });
+			auto got = texel(target, 3, 4);
+			report(draws == 1 ? near(got, 204, 153, 102, 204) : near(got, 51, 102, 153, 204),
+				label + std::to_string(draws) + " draw(s) that read a multisample attachment, got " + hex(got));
+		}
+	}
+
 	if (!module.full) {
 		return;
+	}
+
+	{
+		// The triangle starts inside the pixels of column 3: some samples of these pixels are drawn, the others keep the
+		// clear color. The function inverts each sample, so the resolved pixel is the inverse of what it is without it.
+		auto constant = pipelineFor(context, "constant_fs", { PixelFormat::RGBA8Unorm }, 4);
+		auto invertSamples = pipelineFor(context, "invert_fs", { PixelFormat::RGBA8Unorm }, 4);
+		uint32_t got[2];
+		for (int inverted = 0; inverted < 2; ++inverted) {
+			auto samples = makeTarget(context, PixelFormat::RGBA8Unorm, 4);
+			auto target = makeTarget(context, PixelFormat::RGBA8Unorm);
+			Indium::RenderPassDescriptor pass {};
+			pass.colorAttachments.push_back(clearTo(samples, 0, 0, 0, 1));
+			pass.colorAttachments[0].resolveTexture = target;
+			pass.colorAttachments[0].storeAction = Indium::StoreAction::MultisampleResolve;
+			submit(context, pass, [&](auto& encoder) {
+				encoder.setViewport(Indium::Viewport { 3.5, 0, static_cast<double>(size), static_cast<double>(size), 0, 1 });
+				draw(encoder, constant);
+				encoder.setViewport(Indium::Viewport { 0, 0, static_cast<double>(size), static_cast<double>(size), 0, 1 });
+				if (inverted) {
+					draw(encoder, invertSamples);
+				}
+			});
+			got[inverted] = texel(target, 3, 4);
+		}
+		// (0.75 of the blue of the constant, see constant_fs)
+		const uint32_t blue = (got[0] >> 16) & 0xff;
+		if (blue == 0 || blue == 191) {
+			std::printf("SKIP %sthis device does not draw the pixel in part, got %s\n", label.c_str(), hex(got[0]).c_str());
+		} else {
+			report(near(got[1], 255 - (got[0] & 0xff), 255 - ((got[0] >> 8) & 0xff), 255 - blue, 255),
+				label + "each sample of a pixel drawn in part is read, got " + hex(got[0]) + " and inverted " + hex(got[1]));
+		}
 	}
 
 	{
@@ -426,7 +479,7 @@ int main() {
 
 			imageUsages.clear();
 			makeTarget(context, PixelFormat::RGBA8Unorm, 4);
-			bool multisampleHasIt = imageUsages.size() != 1 || (imageUsages[0] & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+			bool multisampleHasIt = imageUsages.size() == 1 && (imageUsages[0] & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
 
 			imageUsages.clear();
 			auto depth = Indium::TextureDescriptor::texture2DDescriptor(PixelFormat::Depth32Float, size, size, false);
@@ -436,7 +489,7 @@ int main() {
 
 			report(renderTarget, "a single-sample color render target is made with the input attachment usage");
 			report(!shaderOnlyHasIt, "a texture that is not a render target is made without it");
-			report(!multisampleHasIt, "a multisample render target is made without it");
+			report(multisampleHasIt, "a multisample color render target is made with it");
 			report(!depthHasIt, "a depth render target is made without it");
 		}
 
@@ -523,19 +576,6 @@ int main() {
 				}
 				encoder->endEncoding();
 				report(refused, "reading a color attachment that the pass does not have is refused");
-			}
-			{
-				Indium::RenderPassDescriptor pass {};
-				pass.colorAttachments.push_back(clearTo(makeTarget(context, PixelFormat::RGBA8Unorm, 4), 0, 0, 0, 0));
-				auto encoder = commandBuffer->renderCommandEncoder(pass);
-				bool refused = false;
-				try {
-					encoder->setRenderPipelineState(invert);
-				} catch (const std::runtime_error& error) {
-					refused = std::string(error.what()).find("multisampled") != std::string::npos;
-				}
-				encoder->endEncoding();
-				report(refused, "reading a multisample color attachment is refused");
 			}
 			commandBuffer->commit();
 			commandBuffer->waitUntilCompleted();

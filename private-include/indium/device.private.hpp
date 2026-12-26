@@ -104,6 +104,7 @@ namespace Indium {
 		bool _nullDescriptor = false;
 		bool _fillModeNonSolid = false;
 		bool _depthClamp = false;
+		bool _sampleRateShading = false;
 		bool _depthBounds = false;
 		bool _occlusionQueryPrecise = false;
 		bool _hostQueryReset = false;
@@ -346,6 +347,12 @@ namespace Indium {
 		 * depthClamp, which is enabled when the device has it).
 		 */
 		bool depthClampEnabled() const { return _depthClamp; }
+
+		/**
+		 * Whether a fragment function can run for each sample of a multisampled pass (Vulkan's sampleRateShading,
+		 * which is enabled when the device has it).
+		 */
+		bool sampleRateShadingEnabled() const { return _sampleRateShading; }
 
 		/** Whether the depth bounds test is available (Vulkan's depthBounds, enabled when the device has it). */
 		bool depthBoundsEnabled() const { return _depthBounds; }

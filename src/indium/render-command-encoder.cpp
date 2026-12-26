@@ -293,7 +293,7 @@ void Indium::PrivateRenderCommandEncoder::beginRenderPass(bool withInputAttachme
 		colorAttachments.push_back(ref);
 
 		VkAttachmentReference inputRef { VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL };
-		if (withInputAttachments && color.texture && color.texture->sampleCount() == 1 &&
+		if (withInputAttachments && color.texture &&
 			std::dynamic_pointer_cast<PrivateTexture>(color.texture)->canBeInputAttachment()) {
 			inputRef.attachment = ref.attachment;
 		}
@@ -531,7 +531,7 @@ void Indium::PrivateRenderCommandEncoder::enableInputAttachments(const FunctionI
 		if (binding.type != BindingType::InputAttachment) {
 			continue;
 		}
-		// the pass has to hold what the function reads, in a form Vulkan can read back: a single-sample image made with the usage
+		// the pass has to hold what the function reads, in a form Vulkan can read back: an image made with the usage
 		if (binding.index >= _descriptor.colorAttachments.size() || !_descriptor.colorAttachments[binding.index].texture) {
 			throw std::runtime_error("The fragment function reads color attachment " + std::to_string(binding.index) + ", which the render pass does not have");
 		}
@@ -541,8 +541,8 @@ void Indium::PrivateRenderCommandEncoder::enableInputAttachments(const FunctionI
 			// is an input attachment cannot be swizzled
 			throw std::runtime_error("The fragment function reads color attachment " + std::to_string(binding.index) + ", an A8Unorm texture, which this device stores as R8: framebuffer fetch of it is not supported");
 		}
-		if (texture->sampleCount() != 1) {
-			throw std::runtime_error("The fragment function reads color attachment " + std::to_string(binding.index) + ", which is multisampled; framebuffer fetch needs a single-sample attachment");
+		if (texture->sampleCount() != 1 && !_privateDevice->sampleRateShadingEnabled()) {
+			throw std::runtime_error("The fragment function reads color attachment " + std::to_string(binding.index) + ", which is multisampled; this device cannot run fragment functions for each sample");
 		}
 		if (!std::dynamic_pointer_cast<PrivateTexture>(texture)->canBeInputAttachment()) {
 			throw std::runtime_error("The fragment function reads color attachment " + std::to_string(binding.index) + ", which cannot be read as an input attachment: it is not a color render target texture of this device");
