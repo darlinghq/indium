@@ -204,7 +204,10 @@ namespace Indium {
 		/**
 		 * Whether a render pass that has a linear color attachment (a texture whose image shares the memory of a
 		 * buffer or a DMA-BUF) besides other attachments renders to an optimally tiled copy of it instead. NVIDIA's
-		 * proprietary driver faults the GPU channel (Xid 69) at the first draw of such a pass.
+		 * proprietary driver faults the GPU channel (Xid 69) at the first draw of such a pass. The same goes for a
+		 * linear texture that a pass resolves several samples into. With driver 620.73.04 on a GeForce RTX 3060,
+		 * test/dmabuf-import-resolve without copies reads past the end of a 1206x2622 image (Xid 31) or, with memory
+		 * there, leaves pixels of it unwritten, and a 1206x21 image is refused (Xid 69).
 		 */
 		bool rendersLinearAttachmentsThroughCopies() const { return _rendersLinearAttachmentsThroughCopies; }
 		// for the tests, which check both ways on any device

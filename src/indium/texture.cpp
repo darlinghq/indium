@@ -1363,12 +1363,12 @@ bool Indium::ConcreteTexture::importMemory(const DMABufImport& import, const VkM
 	VkMemoryAllocateInfo allocateInfo {};
 	allocateInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	allocateInfo.pNext = &importInfo;
-	// The image's requirements, not the whole buffer: the Vulkan spec asks a dedicated allocation to be at least
-	// what the image requires, and older versions of it to be exactly that. A driver may report less than the
-	// image's last byte when the plane layout puts it at an offset (lavapipe does), so the allocation also covers
-	// the last row. Both are within the buffer, which the check above made sure of.
-	allocateInfo.allocationSize = std::max<VkDeviceSize>(reqs.size,
-		import.offset + import.bytesPerRow * (_descriptor.height - 1) + _descriptor.width * pixelFormatToByteCount(_descriptor.pixelFormat));
+	// The whole buffer, not only the image: GPUs work on blocks of rows and touch the rest of the last block, for
+	// which the buffer's maker leaves room after the image. A driver doesn't count those rows in the image's
+	// requirements, and if they aren't mapped, the access is a page fault that loses the device (NVIDIA's driver
+	// with a multisample resolve). The Vulkan spec asks a dedicated allocation for at least the image's
+	// requirements (VUID-VkMemoryDedicatedAllocateInfo-image-02964).
+	allocateInfo.allocationSize = static_cast<VkDeviceSize>(bufferSize);
 	allocateInfo.memoryTypeIndex = __builtin_ctz(typeBits);
 
 	if (DynamicVK::vkAllocateMemory(_device->device(), &allocateInfo, nullptr, &_memory) != VK_SUCCESS) {
