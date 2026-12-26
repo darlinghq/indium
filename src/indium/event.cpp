@@ -70,12 +70,7 @@ bool Indium::EventCore::reserveDeviceSignal(uint64_t value) {
 };
 
 bool Indium::EventCore::wait(uint64_t value, uint64_t timeoutNanoseconds) const {
-	VkSemaphoreWaitInfo info {};
-	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-	info.semaphoreCount = 1;
-	info.pSemaphores = &_semaphore;
-	info.pValues = &value;
-	return DynamicVK::vkWaitSemaphores(_device->device(), &info, timeoutNanoseconds) == VK_SUCCESS;
+	return _device->waitSemaphore(_semaphore, value, timeoutNanoseconds) == VK_SUCCESS;
 };
 
 void Indium::EventCore::notify(uint64_t value, SharedEvent::NotificationBlock block) {

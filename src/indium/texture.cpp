@@ -18,6 +18,42 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+// Submits a one-time command buffer to the graphics queue and waits until it is done. Returns false if the device is lost,
+// on which nothing runs any more; any other failure has no way to be reported. The caller holds the mutex of the
+// command buffer's pool.
+static bool submitAndWait(Indium::PrivateDevice& device, VkCommandBuffer commandBuffer) {
+	VkFenceCreateInfo fenceInfo {};
+	fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	VkFence fence = VK_NULL_HANDLE;
+	if (Indium::DynamicVK::vkCreateFence(device.device(), &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
+		// TODO
+		abort();
+	}
+
+	VkSubmitInfo submitInfo {};
+	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submitInfo.commandBufferCount = 1;
+	submitInfo.pCommandBuffers = &commandBuffer;
+	const char* call = "vkQueueSubmit";
+	VkResult result;
+	{
+		std::lock_guard queueLock(device.graphicsQueueMutex());
+		result = Indium::DynamicVK::vkQueueSubmit(device.graphicsQueue(), 1, &submitInfo, fence);
+	}
+	if (result == VK_SUCCESS) {
+		call = "vkWaitForFences";
+		result = Indium::DynamicVK::vkWaitForFences(device.device(), 1, &fence, VK_TRUE, UINT64_MAX);
+	}
+	if (result != VK_SUCCESS) {
+		device.noteVulkanFailure(result, call);
+		if (!device.deviceLost()) {
+			abort();
+		}
+	}
+	Indium::DynamicVK::vkDestroyFence(device.device(), fence, nullptr);
+	return result == VK_SUCCESS;
+}
+
 Indium::Texture::~Texture() {};
 Indium::PrivateTexture::~PrivateTexture() {
 	for (auto view: _storageLevelViews) {
@@ -1274,43 +1310,11 @@ void Indium::ConcreteTexture::initializeImageLayout(VkImageLayout initialLayout,
 
 	DynamicVK::vkEndCommandBuffer(cmdBuf);
 
-	VkFenceCreateInfo fenceCreateInfo {};
-	fenceCreateInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-
-	VkFence theFence = VK_NULL_HANDLE;
-
-	if (DynamicVK::vkCreateFence(_device->device(), &fenceCreateInfo, nullptr, &theFence) != VK_SUCCESS) {
-		// TODO
-		abort();
-	}
-
-	VkSubmitInfo submitInfo {};
-	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	submitInfo.commandBufferCount = 1;
-	submitInfo.pCommandBuffers = &cmdBuf;
-
-	VkResult result;
-	{
-		std::lock_guard queueLock(_device->graphicsQueueMutex());
-		result = DynamicVK::vkQueueSubmit(_device->graphicsQueue(), 1, &submitInfo, theFence);
-	}
 	// The transition runs after every command buffer already submitted on the queue, which can take seconds (a CPU
 	// driver, a long dispatch), and Metal sets no limit on how long creating a texture may wait for the GPU.
-	const char* call = "vkQueueSubmit";
-	if (result == VK_SUCCESS) {
-		call = "vkWaitForFences";
-		result = DynamicVK::vkWaitForFences(_device->device(), 1, &theFence, VK_TRUE, UINT64_MAX);
-	}
-	if (result != VK_SUCCESS) {
-		// On a lost device the texture is still made without its layout: no command that would use it runs any more,
-		// as command buffers complete with an error (see PrivateDevice::deviceLost()).
-		_device->noteVulkanFailure(result, call);
-		if (!_device->deviceLost()) {
-			abort();
-		}
-	}
-
-	DynamicVK::vkDestroyFence(_device->device(), theFence, nullptr);
+	// On a lost device the texture is still made without its layout: no command that would use it runs any more,
+	// as command buffers complete with an error (see PrivateDevice::deviceLost()).
+	submitAndWait(*_device, cmdBuf);
 
 	DynamicVK::vkFreeCommandBuffers(_device->device(), _device->oneshotCommandPool(), 1, &cmdBuf);
 	oneshotLock.unlock();
@@ -1359,12 +1363,12 @@ bool Indium::ConcreteTexture::importMemory(const DMABufImport& import, const VkM
 	VkMemoryAllocateInfo allocateInfo {};
 	allocateInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	allocateInfo.pNext = &importInfo;
-	// The image's requirements, not the whole buffer: the Vulkan spec asks a dedicated allocation to be at least
-	// what the image requires, and older versions of it to be exactly that. A driver may report less than the
-	// image's last byte when the plane layout puts it at an offset (lavapipe does), so the allocation also covers
-	// the last row. Both are within the buffer, which the check above made sure of.
-	allocateInfo.allocationSize = std::max<VkDeviceSize>(reqs.size,
-		import.offset + import.bytesPerRow * (_descriptor.height - 1) + _descriptor.width * pixelFormatToByteCount(_descriptor.pixelFormat));
+	// The whole buffer, not only the image: GPUs work on blocks of rows and touch the rest of the last block, for
+	// which the buffer's maker leaves room after the image. A driver doesn't count those rows in the image's
+	// requirements, and if they aren't mapped, the access is a page fault that loses the device (NVIDIA's driver
+	// with a multisample resolve). The Vulkan spec asks a dedicated allocation for at least the image's
+	// requirements (VUID-VkMemoryDedicatedAllocateInfo-image-02964).
+	allocateInfo.allocationSize = static_cast<VkDeviceSize>(bufferSize);
 	allocateInfo.memoryTypeIndex = __builtin_ctz(typeBits);
 
 	if (DynamicVK::vkAllocateMemory(_device->device(), &allocateInfo, nullptr, &_memory) != VK_SUCCESS) {
@@ -1896,32 +1900,11 @@ void Indium::ConcreteTexture::downloadRegion(Indium::Region region, size_t mipma
 
 	DynamicVK::vkEndCommandBuffer(cmdBuf);
 
-	VkFenceCreateInfo fenceCreateInfo {};
-	fenceCreateInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-
-	VkFence theFence = VK_NULL_HANDLE;
-
-	if (DynamicVK::vkCreateFence(_device->device(), &fenceCreateInfo, nullptr, &theFence) != VK_SUCCESS) {
-		// TODO
-		abort();
-	}
-
-	VkSubmitInfo submitInfo {};
-	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	submitInfo.commandBufferCount = 1;
-	submitInfo.pCommandBuffers = &cmdBuf;
-
-	{
-		std::lock_guard queueLock(_device->graphicsQueueMutex());
-		DynamicVK::vkQueueSubmit(_device->graphicsQueue(), 1, &submitInfo, theFence);
-	}
 	// the copy comes after the work already submitted on the queue, which may take longer than a second
-	if (DynamicVK::vkWaitForFences(_device->device(), 1, &theFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-		// an unrecoverable failure (device loss), like the other calls that abort
-		abort();
+	if (!submitAndWait(*_device, cmdBuf)) {
+		// the texture's contents are gone; the caller gets zeros rather than what the staging memory held
+		std::memset(tmpBuf->contents(), 0, tmpBuf->length());
 	}
-
-	DynamicVK::vkDestroyFence(_device->device(), theFence, nullptr);
 
 	DynamicVK::vkFreeCommandBuffers(_device->device(), _device->oneshotCommandPool(), 1, &cmdBuf);
 	oneshotLock.unlock();
@@ -2057,33 +2040,13 @@ void Indium::ConcreteTexture::downloadMultisample(Indium::Region region, size_t 
 	DynamicVK::vkCmdPipelineBarrier(cmdBuf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
 	DynamicVK::vkEndCommandBuffer(cmdBuf);
 
-	VkFenceCreateInfo fenceCreateInfo {};
-	fenceCreateInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-	VkFence theFence = VK_NULL_HANDLE;
-	if (DynamicVK::vkCreateFence(device, &fenceCreateInfo, nullptr, &theFence) != VK_SUCCESS) {
-		abort();
-	}
-
-	VkSubmitInfo submitInfo {};
-	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	submitInfo.commandBufferCount = 1;
-	submitInfo.pCommandBuffers = &cmdBuf;
-	VkResult submitted;
-	{
-		std::lock_guard queueLock(_device->graphicsQueueMutex());
-		submitted = DynamicVK::vkQueueSubmit(_device->graphicsQueue(), 1, &submitInfo, theFence);
-	}
 	// the pass comes after the work already submitted on the queue, which may take longer than a second
-	if (submitted == VK_SUCCESS && DynamicVK::vkWaitForFences(device, 1, &theFence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-		abort();
+	if (!submitAndWait(*_device, cmdBuf)) {
+		std::memset(tmpBuf->contents(), 0, tmpBuf->length());
 	}
-	DynamicVK::vkDestroyFence(device, theFence, nullptr);
 	DynamicVK::vkFreeCommandBuffers(device, _device->oneshotCommandPool(), 1, &cmdBuf);
 	oneshotLock.unlock();
 	DynamicVK::vkDestroyDescriptorPool(device, pool, nullptr);
-	if (submitted != VK_SUCCESS) {
-		throw std::runtime_error("Cannot submit the pass that reads a multisample texture");
-	}
 
 	const auto* tmpBytes = static_cast<const uint8_t*>(tmpBuf->contents());
 	for (size_t row = 0; row < height; ++row) {

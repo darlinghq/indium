@@ -66,12 +66,14 @@ namespace Indium {
 
 	public:
 		// A color attachment that the pass renders to an optimally tiled copy of (see
-		// PrivateDevice::rendersLinearAttachmentsThroughCopies()): the copy is written back to the texture after the
-		// pass unless the final store action discards it.
+		// PrivateDevice::rendersLinearAttachmentsThroughCopies()), or resolves into one: the copy is written back to
+		// the texture after the pass unless the final store action discards it.
 		struct LinearAttachmentCopy {
 			size_t index;
 			std::shared_ptr<Texture> texture;
 			std::shared_ptr<Texture> copy;
+			// `texture` is the resolve target of the attachment and not the attachment itself
+			bool resolve = false;
 		};
 		void setLinearAttachmentCopies(std::vector<LinearAttachmentCopy> copies) { _linearAttachmentCopies = std::move(copies); }
 

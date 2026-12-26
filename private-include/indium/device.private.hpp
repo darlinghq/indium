@@ -20,6 +20,7 @@
 #include <set>
 #include <functional>
 #include <atomic>
+#include <chrono>
 #include <optional>
 #include <unordered_map>
 #include <indium/texture-upload.private.hpp>
@@ -81,6 +82,16 @@ namespace Indium {
 		std::condition_variable _logicalDeviceCondition;
 		std::atomic<bool> _logicalDeviceCreated { false };
 		std::atomic<bool> _deviceLost { false };
+
+		// for checkForLoss(): the fence of its empty submission, and whether that has been submitted and not seen done
+		std::mutex _lossCheckMutex;
+		VkFence _lossCheckFence = VK_NULL_HANDLE;
+		bool _lossCheckPending = false;
+		// when the poller does the next check, and how long it waits after that one; under _pollingMutex
+		static constexpr std::chrono::milliseconds firstLossCheck { 100 };
+		static constexpr std::chrono::milliseconds longestLossCheckInterval { 2000 };
+		std::chrono::steady_clock::time_point _nextLossCheck = std::chrono::steady_clock::time_point::max();
+		std::chrono::milliseconds _lossCheckInterval = firstLossCheck;
 		bool _wakeupBeforeCreation = false;
 		std::set<uint32_t> _queueFamilyIndices;
 		std::vector<const char*> _enabledExtensions;
@@ -202,7 +213,10 @@ namespace Indium {
 		/**
 		 * Whether a render pass that has a linear color attachment (a texture whose image shares the memory of a
 		 * buffer or a DMA-BUF) besides other attachments renders to an optimally tiled copy of it instead. NVIDIA's
-		 * proprietary driver faults the GPU channel (Xid 69) at the first draw of such a pass.
+		 * proprietary driver faults the GPU channel (Xid 69) at the first draw of such a pass. The same goes for a
+		 * linear texture that a pass resolves several samples into. With driver 620.73.04 on a GeForce RTX 3060,
+		 * test/dmabuf-import-resolve without copies reads past the end of a 1206x2622 image (Xid 31) or, with memory
+		 * there, leaves pixels of it unwritten, and a 1206x21 image is refused (Xid 69).
 		 */
 		bool rendersLinearAttachmentsThroughCopies() const { return _rendersLinearAttachmentsThroughCopies; }
 		// for the tests, which check both ways on any device
@@ -287,6 +301,15 @@ namespace Indium {
 
 		/** Records that a Vulkan call returned `result`; a lost device is reported once on stderr. */
 		void noteVulkanFailure(VkResult result, const char* call);
+		/**
+		 * Finds out whether the device has been lost. For whoever has waited on a timeline semaphore in vain for a while:
+		 * after a GPU fault, NVIDIA's proprietary driver (seen with 620.73.04) answers semaphore waits with VK_TIMEOUT and
+		 * queries with the old value for good, until a submission or a wait for a submitted fence reports the loss. This
+		 * makes an empty submission with a fence and looks at the fence; it doesn't wait.
+		 */
+		void checkForLoss();
+		/** vkWaitSemaphores() for one semaphore, which also ends with VK_ERROR_DEVICE_LOST where the driver doesn't say so. */
+		VkResult waitSemaphore(VkSemaphore semaphore, uint64_t value, uint64_t timeoutNanoseconds);
 
 		/**
 		 * @note This method MAY return a previously-used semaphore, so the count may not
