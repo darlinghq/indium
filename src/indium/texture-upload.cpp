@@ -330,12 +330,7 @@ void Indium::TextureUploader::reapLocked(bool wait, std::vector<std::shared_ptr<
 	VkDevice device = _device.device();
 
 	if (wait) {
-		VkSemaphoreWaitInfo waitInfo {};
-		waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-		waitInfo.semaphoreCount = 1;
-		waitInfo.pSemaphores = &_timeline;
-		waitInfo.pValues = &_lastValue;
-		_device.noteVulkanFailure(DynamicVK::vkWaitSemaphores(device, &waitInfo, UINT64_MAX), "vkWaitSemaphores");
+		_device.waitSemaphore(_timeline, _lastValue, UINT64_MAX);
 	}
 
 	uint64_t reached = 0;
