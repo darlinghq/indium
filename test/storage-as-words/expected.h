@@ -75,6 +75,16 @@ static Block expectedTables(size_t thread) {
 	return block;
 }
 
+static Block expectedBefore(size_t thread) {
+	auto in = inputOf(thread);
+	auto next = in.bytes + (1 + indexOf(thread) % 3) * 4;
+	uint16_t half;
+	uint32_t word;
+	std::memcpy(&half, next - 2, 2);
+	std::memcpy(&word, next - 4, 4);
+	return fromWords(next[-1], next[-3], half, word);
+}
+
 struct Case {
 	const char* kernel;
 	Block (*expected)(size_t thread);
@@ -85,4 +95,5 @@ static const Case cases[] = {
 	{ "write_parts", expectedWrites },
 	{ "swap_longs", expectedSwap },
 	{ "read_tables", expectedTables },
+	{ "read_before", expectedBefore },
 };

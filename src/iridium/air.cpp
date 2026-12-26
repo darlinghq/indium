@@ -3026,12 +3026,18 @@ private:
 		return type;
 	}
 
+	static bool hasElements(LLVMTypeRef type) {
+		auto kind = DynamicLLVM::LLVMGetTypeKind(type);
+		return kind == LLVMArrayTypeKind || kind == LLVMVectorTypeKind;
+	}
+
 	// Whether something is reached through `address`, which points at a `type` in a variable, that logicalGEPPath and
-	// the loads and stores of reinterpreted objects have no translation for.
-	bool needsWords(LLVMValueRef address, LLVMTypeRef type) {
+	// the loads and stores of reinterpreted objects have no translation for. `element` says whether the `type` is an
+	// element of an array or a vector, so that a step past it leads to another one.
+	bool needsWords(LLVMValueRef address, LLVMTypeRef type, bool element = false) {
 		for (auto use = DynamicLLVM::LLVMGetFirstUse(address); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
 			auto user = DynamicLLVM::LLVMGetUser(use);
-			if (opcodeOf(user) == LLVMBitCast && needsWords(user, type)) {
+			if (opcodeOf(user) == LLVMBitCast && needsWords(user, type, element)) {
 				return true;
 			}
 			if (opcodeOf(user) != LLVMGetElementPtr) {
@@ -3042,34 +3048,46 @@ private:
 			int operands = DynamicLLVM::LLVMGetNumOperands(user);
 			bool bytes = DynamicLLVM::LLVMGetTypeKind(sourceType) == LLVMIntegerTypeKind && DynamicLLVM::LLVMGetIntTypeWidth(sourceType) == 8;
 			auto target = type;
+			bool targetIsElement = element;
 			if (bytes && operands == 2 && type != sourceType) {
 				if (!DynamicLLVM::LLVMIsAConstantInt(first)) {
 					return true;
 				}
 				auto offset = DynamicLLVM::LLVMConstIntGetSExtValue(first);
-				if (offset < 0 || static_cast<uint64_t>(offset) >= sizeOf(type)) {
-					// relative to what encloses the part: left to logicalGEPPath
-					continue;
+				auto size = static_cast<int64_t>(sizeOf(type));
+				if (offset < 0 || offset >= size) {
+					if (!element || size == 0) {
+						return true;
+					}
+					// the same place in another element
+					offset = (offset % size + size) % size;
 				}
 				target = partAt(type, offset);
 				if (!target) {
 					return true;
 				}
+				targetIsElement = target == type && element;
 			} else {
 				while (target && target != sourceType) {
+					targetIsElement = hasElements(target);
 					target = firstPart(target);
 				}
 				if (!target) {
 					return true;
 				}
+				bool steps = !DynamicLLVM::LLVMIsAConstantInt(first) || DynamicLLVM::LLVMConstIntGetSExtValue(first) != 0;
+				if (steps && !targetIsElement) {
+					return true;
+				}
 				for (int i = 2; i < operands; ++i) {
 					auto index = DynamicLLVM::LLVMGetOperand(user, i);
+					targetIsElement = hasElements(target);
 					target = DynamicLLVM::LLVMGetTypeKind(target) == LLVMStructTypeKind
 						? DynamicLLVM::LLVMStructGetTypeAtIndex(target, DynamicLLVM::LLVMConstIntGetZExtValue(index))
 						: DynamicLLVM::LLVMGetElementType(target);
 				}
 			}
-			if (needsWords(user, target)) {
+			if (needsWords(user, target, targetIsElement)) {
 				return true;
 			}
 		}

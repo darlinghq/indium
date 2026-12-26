@@ -53,3 +53,11 @@ kernel void read_tables(device float4* out [[buffer(0)]], constant uint* index [
 	uint i = index[tid];
 	out[tid] = float4(byteTable[i % 4][tid % 8], numberTable[i % 3][tid % 4], shortTable[i % 3][tid % 4], 1.0f);
 }
+
+// Reads bytes in front of an element whose index is only known at run time: the offsets from it are negative.
+kernel void read_before(device uint4* out [[buffer(0)]], constant uint4* in [[buffer(1)]],
+	constant uint* index [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+	uint words[4] = { in[tid].x, in[tid].y, in[tid].z, in[tid].w };
+	thread uchar* next = reinterpret_cast<thread uchar*>(&words[1 + index[tid] % 3]);
+	out[tid] = uint4(next[-1], next[-3], *reinterpret_cast<thread ushort*>(next - 2), *reinterpret_cast<thread uint*>(next - 4));
+}
