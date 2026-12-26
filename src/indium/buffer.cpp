@@ -17,6 +17,18 @@ namespace {
 	size_t alignUp4(size_t length) {
 		return (length + 3) & ~static_cast<size_t>(3);
 	}
+
+	// QUIRK: a buffer longer than 16 KiB takes a multiple of 16 KiB, so a kernel that writes a little past its end
+	// (say, because the grid was rounded up to whole threadgroups) does not reach another buffer. Metal leaves such
+	// writes undefined, but there are programs that make them and only work with that room.
+	// Evidence: black-box observation of -[MTLBuffer allocatedSize] and gpuAddress on macOS 27.3 with an Apple M2 (tier
+	// 2): 20000 bytes take 32768, 43224 take 49152 and 100000 take 114688, in shared and in private storage, and no
+	// other buffer starts inside them. Buffers of up to 16000 bytes take their length there, as they do here.
+	// Test: "a long buffer takes a multiple of 16 KiB" in test/memory-pool.
+	VkDeviceSize allocationSizeForBuffer(VkDeviceSize size) {
+		constexpr VkDeviceSize pageSize = 16 * 1024;
+		return size > pageSize ? (size + pageSize - 1) / pageSize * pageSize : size;
+	}
 }
 
 VkBufferCreateInfo Indium::bufferCreateInfo(VkDeviceSize size) {
@@ -42,7 +54,7 @@ VkBufferCreateInfo Indium::bufferCreateInfo(VkDeviceSize size) {
 	return info;
 };
 
-Indium::PrivateBuffer::PrivateBuffer(std::shared_ptr<PrivateDevice> device, size_t length, ResourceOptions options, Contents contents):
+Indium::PrivateBuffer::PrivateBuffer(std::shared_ptr<PrivateDevice> device, size_t length, ResourceOptions options, Contents contents, MemoryPool::Kind kind):
 	_privateDevice(device),
 	_length(length)
 {
@@ -60,6 +72,7 @@ Indium::PrivateBuffer::PrivateBuffer(std::shared_ptr<PrivateDevice> device, size
 	VkMemoryRequirements requirements;
 
 	DynamicVK::vkGetBufferMemoryRequirements(_privateDevice->device(), _buffer, &requirements);
+	requirements.size = allocationSizeForBuffer(requirements.size);
 	_requiredSize = requirements.size;
 
 	size_t targetIndex = _privateDevice->findMemoryType(requirements.memoryTypeBits, _storageMode, static_cast<CPUCacheMode>(static_cast<size_t>(options) & 0xf));
@@ -71,7 +84,7 @@ Indium::PrivateBuffer::PrivateBuffer(std::shared_ptr<PrivateDevice> device, size
 	_memoryTypeIndex = static_cast<uint32_t>(targetIndex);
 
 	try {
-		_allocation = _privateDevice->memoryPool().allocate(_privateDevice->device(), targetIndex, requirements, MemoryPool::Kind::Buffer);
+		_allocation = _privateDevice->memoryPool().allocate(_privateDevice->device(), targetIndex, requirements, kind);
 	} catch (...) {
 		DynamicVK::vkDestroyBuffer(_privateDevice->device(), _buffer, nullptr);
 		throw;

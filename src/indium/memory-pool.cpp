@@ -41,6 +41,10 @@ namespace {
 		return memory;
 	}
 
+	bool holdsBuffers(Indium::MemoryPool::Kind kind) {
+		return kind == Indium::MemoryPool::Kind::Buffer || kind == Indium::MemoryPool::Kind::BufferAddresses;
+	}
+
 	bool isEmpty(const Indium::MemoryPool::Block& block) {
 		return block.live == 0 && block.ranges.isEmpty();
 	}
@@ -50,7 +54,7 @@ Indium::MemoryPool::Allocation Indium::MemoryPool::allocateDedicated(VkDevice de
 	auto block = std::make_shared<Block>();
 	block->dedicated = true;
 	block->size = size;
-	block->memory = allocateMemory(device, typeIndex, size, kind == Kind::Buffer);
+	block->memory = allocateMemory(device, typeIndex, size, holdsBuffers(kind));
 
 	Allocation result;
 	result.memory = block->memory;
@@ -68,7 +72,7 @@ Indium::MemoryPool::Allocation Indium::MemoryPool::allocate(VkDevice device, uin
 		return allocateDedicated(device, typeIndex, requirements.size, kind);
 	}
 
-	const bool deviceAddress = kind == Kind::Buffer;
+	const bool deviceAddress = holdsBuffers(kind);
 	Allocation result;
 
 	const VkDeviceSize size = alignUp(requirements.size, granule);

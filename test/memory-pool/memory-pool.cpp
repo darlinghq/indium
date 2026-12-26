@@ -6,7 +6,9 @@
 //    a render pass clear and a kernel reading and writing through buffer device addresses);
 //  - freed ranges are reused without disturbing the resources still alive;
 //  - didModifyRange on a Managed buffer flushes only whole multiples of nonCoherentAtomSize, as
-//    vkFlushMappedMemoryRanges requires, covering at least the modified bytes.
+//    vkFlushMappedMemoryRanges requires, covering at least the modified bytes;
+//  - a kernel that writes a little past the end of a buffer does not change the addresses later dispatches use, and
+//    past the end of a long buffer it does not reach the next buffer.
 
 #include "air-ops.h"
 
@@ -205,6 +207,93 @@ void testKernel(Indium::Device* device) {
 	report(ok, "kernels read and write pooled buffers at their own addresses");
 }
 
+// air-ops.metal's control_flow writes 16 bytes per thread; more threads than the output has room for write past its end.
+void testOverrun(Indium::Device* device) {
+	constexpr size_t bytesPerThread = 4 * sizeof(int32_t);
+	auto library = device->newLibrary(air_ops_metallib, air_ops_metallib_len);
+	auto pipeline = device->newComputePipelineState(library->newFunction("control_flow"));
+	auto queue = device->newCommandQueue();
+
+	auto dispatch = [&](const std::shared_ptr<Indium::ComputeCommandEncoder>& encoder, const std::shared_ptr<Indium::Buffer>& output, const std::shared_ptr<Indium::Buffer>& input, size_t threads) {
+		encoder->setBuffer(output, 0, 0);
+		encoder->setBuffer(input, 0, 1);
+		encoder->dispatchThreads(Indium::Size { threads, 1, 1 }, Indium::Size { 8, 1, 1 });
+	};
+
+	{
+		constexpr size_t threads = 16, extraThreads = 64, dispatches = 8;
+		std::vector<int32_t> ns(threads + extraThreads, 3);
+		auto input = device->newBuffer(ns.data(), ns.size() * sizeof(int32_t), Indium::ResourceOptions::StorageModeShared);
+		std::vector<std::shared_ptr<Indium::Buffer>> outputs;
+		for (size_t i = 0; i < dispatches; ++i) {
+			outputs.push_back(device->newBuffer(threads * bytesPerThread, Indium::ResourceOptions::StorageModeShared));
+		}
+		// the last buffer made, so what the encoder allocates for itself comes after it
+		auto overrun = device->newBuffer(threads * bytesPerThread, Indium::ResourceOptions::StorageModeShared);
+
+		auto commandBuffer = queue->commandBuffer();
+		auto encoder = commandBuffer->computeCommandEncoder();
+		encoder->setComputePipelineState(pipeline);
+		dispatch(encoder, overrun, input, threads + extraThreads);
+		encoder->memoryBarrier(Indium::BarrierScope::Buffers);
+		for (auto& output: outputs) {
+			dispatch(encoder, output, input, threads);
+		}
+		encoder->endEncoding();
+		commandBuffer->commit();
+		commandBuffer->waitUntilCompleted();
+
+		bool ok = true;
+		for (auto& output: outputs) {
+			auto out = static_cast<const int32_t*>(output->contents());
+			for (size_t id = 0; id < threads; ++id) {
+				ok = ok && out[id * 4] == 0 + 1 + 4 && out[id * 4 + 1] == 3 * 3 + 1;
+			}
+		}
+		report(ok, "writes past the end of a buffer leave the buffer addresses of later dispatches alone");
+	}
+
+	{
+		constexpr size_t length = 43224, threads = 2712;
+		static_assert(threads * bytesPerThread > length + Indium::MemoryPool::granule - length % Indium::MemoryPool::granule, "the last threads write past the granule the buffer ends in");
+		std::vector<int32_t> ns(threads, 3);
+		auto input = device->newBuffer(ns.data(), ns.size() * sizeof(int32_t), Indium::ResourceOptions::StorageModeShared);
+		std::vector<std::shared_ptr<Indium::Buffer>> buffers;
+		for (size_t i = 0; i < 8; ++i) {
+			buffers.push_back(device->newBuffer(length, Indium::ResourceOptions::StorageModeShared));
+			fillPattern(buffers.back().get(), static_cast<uint8_t>(i));
+		}
+		bool ok = true;
+		for (size_t i = 0; i < buffers.size(); ++i) {
+			auto commandBuffer = queue->commandBuffer();
+			auto encoder = commandBuffer->computeCommandEncoder();
+			encoder->setComputePipelineState(pipeline);
+			dispatch(encoder, buffers[i], input, threads);
+			encoder->endEncoding();
+			commandBuffer->commit();
+			commandBuffer->waitUntilCompleted();
+			for (size_t j = 0; j < buffers.size(); ++j) {
+				ok = ok && (j == i || hasPattern(buffers[j].get(), static_cast<uint8_t>(j)));
+			}
+			fillPattern(buffers[i].get(), static_cast<uint8_t>(i));
+		}
+		report(ok, "writes past the end of a long buffer, up to a multiple of 16 KiB, do not reach another buffer");
+	}
+
+	// lengths and what they take, as observed on macOS (see PrivateBuffer)
+	const struct { size_t length, allocated; } sizes[] {
+		{ 16384, 16384 }, { 20000, 32768 }, { 43224, 49152 }, { 65536, 65536 }, { 100000, 114688 }, { 262144, 262144 }, { 1000000, 1015808 },
+	};
+	bool ok = true;
+	for (auto& size: sizes) {
+		for (auto options: { Indium::ResourceOptions::StorageModeShared, Indium::ResourceOptions::StorageModePrivate }) {
+			auto buffer = device->newBuffer(size.length, options);
+			ok = ok && buffer->length() == size.length && buffer->allocatedSize() == size.allocated;
+		}
+	}
+	report(ok, "a long buffer takes a multiple of 16 KiB");
+}
+
 void testTextures(Indium::Device* device) {
 	auto queue = device->newCommandQueue();
 	unsigned before = memoryAllocations;
@@ -291,6 +380,8 @@ int main() {
 		originalFlush = reinterpret_cast<PFN_vkFlushMappedMemoryRanges>(Indium::DynamicVK::vkFlushMappedMemoryRanges.pointer);
 		Indium::DynamicVK::vkFlushMappedMemoryRanges.pointer = reinterpret_cast<void*>(recordFlush);
 
+		// first, while the buffers it makes lie one after the other
+		testOverrun(device.get());
 		testBuffers(device.get());
 		testKernel(device.get());
 		testTextures(device.get());
