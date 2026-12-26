@@ -1482,7 +1482,9 @@ void Indium::PrivateDevice::clearMemory(const MemoryPool::Allocation& allocation
 		DynamicVK::vkDestroyFence(device(), fence, nullptr);
 	}
 	DynamicVK::vkFreeCommandBuffers(device(), oneshotCommandPool(), 1, &commandBuffer);
-	if (result != VK_SUCCESS) {
+	noteVulkanFailure(result, "clearing new memory");
+	// on a lost device nothing on the GPU reads the memory any more, and the host can't
+	if (result != VK_SUCCESS && !deviceLost()) {
 		throw std::runtime_error("Failed to clear new memory");
 	}
 };

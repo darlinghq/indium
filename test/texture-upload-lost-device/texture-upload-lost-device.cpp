@@ -3,7 +3,7 @@
 //
 // Losing the Vulkan device while texture uploads are submitted doesn't end the process: the uploads are dropped, and
 // the command buffers committed after them complete with an error, which Metal
-// reports as MTLCommandBufferStatusError.
+// reports as MTLCommandBufferStatusError. Reading a texture gives zeros, and textures and buffers can still be made.
 #include <indium/indium.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <indium/command-buffer.private.hpp>
@@ -19,6 +19,14 @@ static unsigned failures = 0;
 
 static VKAPI_ATTR VkResult VKAPI_CALL lostSubmit(VkQueue, uint32_t, const VkSubmitInfo2*, VkFence) {
 	++refused;
+	return VK_ERROR_DEVICE_LOST;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL lostOldSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence) {
+	return VK_ERROR_DEVICE_LOST;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL lostWait(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) {
 	return VK_ERROR_DEVICE_LOST;
 }
 
@@ -86,6 +94,18 @@ int main() {
 		later->commit();
 		later->waitUntilCompleted();
 		expect(lost(later), "so does one after another upload");
+
+		void* const realOldSubmit = Indium::DynamicVK::vkQueueSubmit.pointer;
+		void* const realWait = Indium::DynamicVK::vkWaitForFences.pointer;
+		Indium::DynamicVK::vkQueueSubmit.pointer = reinterpret_cast<void*>(lostOldSubmit);
+		Indium::DynamicVK::vkWaitForFences.pointer = reinterpret_cast<void*>(lostWait);
+		std::vector<uint8_t> read(16 * 16 * 4, 0xa5);
+		texture->getBytes(Indium::Region::make2D(0, 0, 16, 16), 0, 0, read.data(), 16 * 4, 0);
+		expect(read == std::vector<uint8_t>(16 * 16 * 4, 0), "reading a texture gives zeros");
+		expect(device->newTexture(descriptor) != nullptr, "a texture can still be made");
+		expect(device->newBuffer(4096, Indium::ResourceOptions::StorageModePrivate) != nullptr, "and a private buffer");
+		Indium::DynamicVK::vkQueueSubmit.pointer = realOldSubmit;
+		Indium::DynamicVK::vkWaitForFences.pointer = realWait;
 		Indium::DynamicVK::vkQueueSubmit2.pointer = realSubmit;
 
 		polling = false;
