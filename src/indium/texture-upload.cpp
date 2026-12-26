@@ -132,14 +132,43 @@ void Indium::TextureUploader::flushLocked() {
 	std::vector<std::shared_ptr<void>> graveyard;
 	{
 		std::scoped_lock lock(_mutex);
-		submitPendingLocked();
+		submitPendingLocked(graveyard);
 		reapLocked(false, graveyard);
 	}
 	graveyard.clear();
 };
 
-void Indium::TextureUploader::submitPendingLocked() {
+void Indium::TextureUploader::dropPendingLocked(std::vector<std::shared_ptr<void>>& graveyard) {
+	for (auto& pending: _pending) {
+		graveyard.push_back(std::move(pending.chunk));
+	}
+	_pending.clear();
+	_pendingBytes = 0;
+	_pendingCount.store(0, std::memory_order_relaxed);
+	_current.reset();
+};
+
+void Indium::TextureUploader::submitPendingLocked(std::vector<std::shared_ptr<void>>& graveyard) {
 	if (_pending.empty()) {
+		return;
+	}
+
+	// Nothing reaches a texture of a lost device any more; the command buffers that would read it complete with an
+	// error (see PrivateDevice::deviceLost()). Any other failure is unrecoverable, as in the other submission calls.
+	const auto lost = [&](VkResult result, const char* call) {
+		if (result == VK_SUCCESS) {
+			return false;
+		}
+		_device.noteVulkanFailure(result, call);
+		if (!_device.deviceLost()) {
+			abort();
+		}
+		dropPendingLocked(graveyard);
+		return true;
+	};
+
+	if (_device.deviceLost()) {
+		dropPendingLocked(graveyard);
 		return;
 	}
 
@@ -152,9 +181,8 @@ void Indium::TextureUploader::submitPendingLocked() {
 		VkSemaphoreCreateInfo createInfo {};
 		createInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
 		createInfo.pNext = &typeInfo;
-		if (DynamicVK::vkCreateSemaphore(device, &createInfo, nullptr, &_timeline) != VK_SUCCESS) {
-			// an unrecoverable failure, like the other submission calls that abort
-			abort();
+		if (lost(DynamicVK::vkCreateSemaphore(device, &createInfo, nullptr, &_timeline), "vkCreateSemaphore")) {
+			return;
 		}
 	}
 
@@ -164,8 +192,8 @@ void Indium::TextureUploader::submitPendingLocked() {
 		VkCommandPoolCreateInfo poolInfo {};
 		poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
 		poolInfo.queueFamilyIndex = _device.graphicsQueueFamilyIndex() ? *_device.graphicsQueueFamilyIndex() : *_device.computeQueueFamilyIndex();
-		if (DynamicVK::vkCreateCommandPool(device, &poolInfo, nullptr, &_commandPool) != VK_SUCCESS) {
-			abort();
+		if (lost(DynamicVK::vkCreateCommandPool(device, &poolInfo, nullptr, &_commandPool), "vkCreateCommandPool")) {
+			return;
 		}
 	}
 
@@ -176,8 +204,8 @@ void Indium::TextureUploader::submitPendingLocked() {
 		allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 		allocateInfo.commandPool = _commandPool;
 		allocateInfo.commandBufferCount = 1;
-		if (DynamicVK::vkAllocateCommandBuffers(device, &allocateInfo, &commandBuffer) != VK_SUCCESS) {
-			abort();
+		if (lost(DynamicVK::vkAllocateCommandBuffers(device, &allocateInfo, &commandBuffer), "vkAllocateCommandBuffers")) {
+			return;
 		}
 	}
 
@@ -280,8 +308,12 @@ void Indium::TextureUploader::submitPendingLocked() {
 	submitInfo.signalSemaphoreInfoCount = 1;
 	submitInfo.pSignalSemaphoreInfos = &signalInfo;
 	// the caller holds the graphics queue mutex
-	if (DynamicVK::vkQueueSubmit2(_device.graphicsQueue(), 1, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS) {
-		abort();
+	if (lost(DynamicVK::vkQueueSubmit2(_device.graphicsQueue(), 1, &submitInfo, VK_NULL_HANDLE), "vkQueueSubmit2")) {
+		for (auto& texture: record.textures) {
+			graveyard.push_back(std::move(texture));
+		}
+		DynamicVK::vkFreeCommandBuffers(device, _commandPool, 1, &commandBuffer);
+		return;
 	}
 
 	_inFlight.push_back(std::move(record));
@@ -303,11 +335,16 @@ void Indium::TextureUploader::reapLocked(bool wait, std::vector<std::shared_ptr<
 		waitInfo.semaphoreCount = 1;
 		waitInfo.pSemaphores = &_timeline;
 		waitInfo.pValues = &_lastValue;
-		DynamicVK::vkWaitSemaphores(device, &waitInfo, UINT64_MAX);
+		_device.noteVulkanFailure(DynamicVK::vkWaitSemaphores(device, &waitInfo, UINT64_MAX), "vkWaitSemaphores");
 	}
 
 	uint64_t reached = 0;
-	if (DynamicVK::vkGetSemaphoreCounterValue(device, _timeline, &reached) != VK_SUCCESS) {
+	const auto result = DynamicVK::vkGetSemaphoreCounterValue(device, _timeline, &reached);
+	_device.noteVulkanFailure(result, "vkGetSemaphoreCounterValue");
+	if (_device.deviceLost()) {
+		// a lost device executes nothing any more
+		reached = _lastValue;
+	} else if (result != VK_SUCCESS) {
 		return;
 	}
 

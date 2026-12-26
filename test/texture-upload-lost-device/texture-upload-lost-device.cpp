@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (C) 2026 Lubos Dolezel
+//
+// Losing the Vulkan device while texture uploads are submitted doesn't end the process: the uploads are dropped, and
+// the command buffers committed after them still complete.
+#include <indium/indium.hpp>
+#include <indium/dynamic-vk.hpp>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <thread>
+#include <vector>
+
+static void* realSubmit;
+static std::atomic<unsigned> refused { 0 };
+static unsigned failures = 0;
+
+static VKAPI_ATTR VkResult VKAPI_CALL lostSubmit(VkQueue, uint32_t, const VkSubmitInfo2*, VkFence) {
+	++refused;
+	return VK_ERROR_DEVICE_LOST;
+}
+
+static void expect(bool condition, const char* message) {
+	std::printf("%s %s\n", condition ? "PASS" : "FAIL", message);
+	if (!condition) {
+		++failures;
+	}
+}
+
+int main() {
+	std::setbuf(stdout, nullptr);
+	Indium::init();
+	{
+		auto device = Indium::createSystemDefaultDevice();
+		if (!device) {
+			std::puts("SKIP no Vulkan device");
+			Indium::finit();
+			return 77;
+		}
+		std::atomic<bool> polling { true };
+		std::thread poller([&] {
+			while (polling) {
+				device->pollEvents(UINT64_MAX);
+			}
+		});
+
+		auto queue = device->newCommandQueue();
+		auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, 16, 16, false);
+		descriptor.usage = Indium::TextureUsage::ShaderRead;
+		descriptor.resourceOptions = Indium::ResourceOptions::StorageModeShared;
+		auto texture = device->newTexture(descriptor);
+		const std::vector<uint8_t> bytes(16 * 16 * 4, 0x5a);
+		const auto upload = [&] {
+			texture->replaceRegion(Indium::Region::make2D(0, 0, 16, 16), 0, 0, bytes.data(), 16 * 4, 0);
+		};
+
+		upload();
+		auto before = queue->commandBuffer();
+		before->commit();
+		before->waitUntilCompleted();
+
+		realSubmit = Indium::DynamicVK::vkQueueSubmit2.pointer;
+		Indium::DynamicVK::vkQueueSubmit2.pointer = reinterpret_cast<void*>(lostSubmit);
+		upload();
+		auto after = queue->commandBuffer();
+		after->commit();
+		after->waitUntilCompleted();
+		expect(refused > 0, "the device is lost during a submission");
+		std::puts("PASS the command buffer after the upload completes");
+
+		// later uploads are dropped as well
+		upload();
+		auto later = queue->commandBuffer();
+		later->commit();
+		later->waitUntilCompleted();
+		std::puts("PASS so does one after another upload");
+		Indium::DynamicVK::vkQueueSubmit2.pointer = realSubmit;
+
+		polling = false;
+		device->wakeupEventLoop();
+		poller.join();
+	}
+	Indium::finit();
+	return failures ? 1 : 0;
+}
