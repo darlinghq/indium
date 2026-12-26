@@ -58,6 +58,8 @@ VkCommandBuffer Indium::PrivateCommandBuffer::newSegment() {
 	allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 	allocInfo.commandBufferCount = 1;
 
+	_privateDevice->noteCommandBufferBegun();
+
 	VkCommandBuffer segment = VK_NULL_HANDLE;
 	if (DynamicVK::vkAllocateCommandBuffers(_privateDevice->device(), &allocInfo, &segment) != VK_SUCCESS) {
 		// TODO: handle this in a more C++-friendly way

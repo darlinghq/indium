@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Lubos Dolezel
 //
 // Device::pollEvents() has the C library return its free memory once a device that has done work is idle for two
-// seconds, and only once until there is more work.
+// seconds, with no command buffer begun either, and only once until there is more work.
 #include <indium/indium.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <atomic>
@@ -57,7 +57,14 @@ int main() {
 		}
 		expect(trims == 0, "no trim while work keeps coming");
 
-		std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+		// command buffers that are begun but not committed yet
+		for (unsigned i = 0; i < 25; ++i) {
+			auto commandBuffer = queue->commandBuffer();
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
+		expect(trims == 0, "no trim while command buffers are being encoded");
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(5000));
 		expect(trims == 1, "one trim once the device is idle");
 		std::this_thread::sleep_for(std::chrono::milliseconds(2500));
 		expect(trims == 1, "no other trim without more work");

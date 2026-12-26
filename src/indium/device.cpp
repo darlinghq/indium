@@ -2449,6 +2449,7 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
 
 	// Once there has been no work for a while, the poll ends early to give the driver's free heap memory back.
 	bool trimWhenIdle = false;
+	const uint64_t commandBuffersBegun = _commandBuffersBegun.load(std::memory_order_relaxed);
 	if (!waitOnPending && _workSinceHeapTrim && DynamicVK::mallocTrim) {
 		const auto sinceTrim = std::chrono::steady_clock::now() - _lastHeapTrim;
 		const auto wait = std::max<std::chrono::nanoseconds>(heapTrimIdleTime, heapTrimInterval - sinceTrim);
@@ -2492,7 +2493,8 @@ void Indium::PrivateDevice::pollEvents(uint64_t timeoutNanoseconds) {
 	noteVulkanFailure(result, "vkWaitSemaphores");
 	if ((result == VK_TIMEOUT || deviceLost()) && !waitOnPending) {
 		// timed out with no work pending and no wakeup
-		if (trimWhenIdle && result == VK_TIMEOUT) {
+		if (trimWhenIdle && result == VK_TIMEOUT && _commandBuffersBegun.load(std::memory_order_relaxed) == commandBuffersBegun &&
+		    _eventLoopRegistrations.load(std::memory_order_seq_cst) == registrations) {
 			// the driver allocates on many threads, each with a heap of its own; on its own the C library returns free
 			// memory only from the end of a heap
 			DynamicVK::mallocTrim(0);
