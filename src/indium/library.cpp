@@ -204,6 +204,8 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 		return;
 	}
 
+	_moduleDigest = Sha256::of(data, dataLength);
+
 	auto scanned = scanSpirv(data, dataLength);
 	if (scanned) {
 		_capabilities = scanned->capabilities;

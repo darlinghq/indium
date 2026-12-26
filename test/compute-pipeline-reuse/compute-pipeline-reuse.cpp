@@ -5,11 +5,15 @@
 // Checks that many dispatches in one encoder, and in later command buffers, leave one pipeline per threadgroup size,
 // that the number kept stays bounded when many sizes are used, that a pipeline let go while an encoder still uses it
 // stays valid until the commands have run, and that every dispatch still computes the right result.
+//
+// Pipeline states made from the same code, also by way of different libraries, share their Vulkan pipelines, which are
+// destroyed with the last state that uses them.
 
 #include "add.h"
 
 #include <indium/indium.hpp>
 #include <indium/compute-pipeline.private.hpp>
+#include <indium/device.private.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -133,6 +137,56 @@ int main() {
 			commandBuffer->commit();
 			commandBuffer->waitUntilCompleted();
 			check("more threadgroup sizes than are kept", Indium::PrivateComputePipelineState::maxKeptPipelines);
+		}
+
+		{
+			auto& shared = std::dynamic_pointer_cast<Indium::PrivateDevice>(device)->sharedComputePipelines();
+			auto newState = [&]() {
+				auto state = device->newComputePipelineState(device->newLibrary(compute_add, compute_add_len)->newFunction("add_arrays"));
+				return std::dynamic_pointer_cast<Indium::PrivateComputePipelineState>(state);
+			};
+			auto expect = [&](const char* what, bool ok) {
+				std::printf("%s: %s\n", ok ? "PASS" : "FAIL", what);
+				failures += ok ? 0 : 1;
+			};
+			// no other pipeline has this size
+			const Indium::Size size { 48, 1, 1 };
+			auto before = shared.count();
+			auto first = newState();
+			auto second = newState();
+			auto firstPipeline = first->createPipeline(size, {});
+			expect("a pipeline that no other state has is new", shared.count() == before + 1);
+			auto secondPipeline = second->createPipeline(size, {});
+			expect("states made from the same code share it", firstPipeline->pipeline == secondPipeline->pipeline && shared.count() == before + 1);
+			auto other = second->createPipeline(Indium::Size { 56, 1, 1 }, {});
+			expect("another threadgroup size has its own", other->pipeline != secondPipeline->pipeline && shared.count() == before + 2);
+
+			// the state and the library that the shared pipeline was made with are gone, and it still works
+			firstPipeline = nullptr;
+			secondPipeline = nullptr;
+			first = nullptr;
+			std::fill(fr, fr + arrayLength, -1.0f);
+			auto commandBuffer = queue->commandBuffer();
+			auto encoder = commandBuffer->computeCommandEncoder();
+			encoder->setComputePipelineState(second);
+			encoder->setBuffer(a, 0, 0);
+			encoder->setBuffer(b, 0, 1);
+			encoder->setBuffer(result, 0, 2);
+			encoder->dispatchThreadgroups(Indium::Size { 2, 1, 1 }, size);
+			encoder->endEncoding();
+			commandBuffer->commit();
+			commandBuffer->waitUntilCompleted();
+			bool right = shared.count() == before + 2;
+			for (size_t i = 0; i < 2 * size.width; ++i) {
+				right = right && fr[i] == fa[i] + fb[i];
+			}
+			expect("it outlives the state it was made for", right);
+
+			encoder = nullptr;
+			commandBuffer = nullptr;
+			other = nullptr;
+			second = nullptr;
+			expect("it is destroyed with its last user", shared.count() == before);
 		}
 
 		polling = false;
