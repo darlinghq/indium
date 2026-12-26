@@ -2,6 +2,7 @@
 
 #include <indium/compute-pipeline.hpp>
 #include <indium/pipeline.private.hpp>
+#include <indium/sha256.private.hpp>
 
 #include <list>
 #include <map>
@@ -14,14 +15,16 @@ namespace Indium {
 
 	/**
 	 * A Vulkan compute pipeline made for one set of dispatch parameters. It is destroyed when the last owner lets it
-	 * go: the pipeline state that keeps it for later dispatches, or an encoder whose commands may still use it.
+	 * go: a pipeline state that keeps it for later dispatches, or an encoder whose commands may still use it. Pipeline
+	 * states made from the same code share it (see SharedComputePipelines).
 	 */
 	class ComputePipelineVariant {
 	private:
 		std::shared_ptr<PrivateDevice> _privateDevice;
+		Sha256Digest _key;
 
 	public:
-		ComputePipelineVariant(std::shared_ptr<PrivateDevice> device, VkPipeline pipeline);
+		ComputePipelineVariant(std::shared_ptr<PrivateDevice> device, VkPipeline pipeline, const Sha256Digest& key);
 		~ComputePipelineVariant();
 		ComputePipelineVariant(const ComputePipelineVariant&) = delete;
 		ComputePipelineVariant& operator=(const ComputePipelineVariant&) = delete;
@@ -34,6 +37,8 @@ namespace Indium {
 		std::shared_ptr<PrivateDevice> _privateDevice;
 		ComputePipelineDescriptor _descriptor;
 		bool _requireSimdgroupWidth = false;
+		// an empty range when the kernel has no push constants
+		VkPushConstantRange _pushConstantRange {};
 
 		// The pipelines made so far, by their specialization constants (which are all a dispatch changes), the most
 		// recently used first. Only the most recent ones are kept (see createPipeline()).

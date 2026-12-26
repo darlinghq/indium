@@ -24,6 +24,7 @@
 #include <indium/texture-upload.private.hpp>
 #include <indium/pipeline-cache.private.hpp>
 #include <indium/pipeline-timing.private.hpp>
+#include <indium/shared-compute-pipelines.private.hpp>
 #include <indium/shader-capabilities.private.hpp>
 
 namespace Indium {
@@ -115,6 +116,8 @@ namespace Indium {
 		std::atomic<uint64_t> _liveHeaps { 0 };
 		std::atomic<uint64_t> _liveHeapBytes { 0 };
 		std::atomic<uint64_t> _totalHeaps { 0 };
+		SharedComputePipelines _sharedComputePipelines;
+
 		std::mutex _visibilityResolveMutex;
 		std::shared_ptr<ComputePipelineState> _visibilityResolvePipeline;
 		std::atomic<bool> _bufferShadowTextures { false };
@@ -505,6 +508,8 @@ namespace Indium {
 		 */
 		VkResult createGraphicsPipeline(const VkGraphicsPipelineCreateInfo& info, VkPipeline* pipeline);
 		VkResult createComputePipeline(const VkComputePipelineCreateInfo& info, VkPipeline* pipeline);
+
+		SharedComputePipelines& sharedComputePipelines() { return _sharedComputePipelines; }
 
 		const ShaderCapabilityFeatures& shaderCapabilityFeatures() const { return _shaderCapabilityFeatures; }
 

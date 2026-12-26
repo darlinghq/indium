@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <indium/types.hpp>
+#include <indium/sha256.private.hpp>
 
 namespace Indium {
 	/**
@@ -316,6 +317,7 @@ namespace Indium {
 
 	private:
 		FunctionInfoMap _functionInfos;
+		Sha256Digest _moduleDigest {};
 
 	public:
 		/**
@@ -329,6 +331,9 @@ namespace Indium {
 		virtual std::shared_ptr<Function> newFunction(const std::string& name, const FunctionConstantValues& values, std::string* errorMessage = nullptr) override;
 		virtual std::shared_ptr<Device> device() override;
 		virtual std::vector<std::string> functionNames() const override;
+
+		/** The hash of the module's code. */
+		const Sha256Digest& moduleDigest() const { return _moduleDigest; }
 
 		INDIUM_PROPERTY_READONLY_OBJECT(PrivateDevice, p, P,rivateDevice);
 

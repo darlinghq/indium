@@ -10,12 +10,44 @@
 
 Indium::ComputePipelineState::~ComputePipelineState() {};
 
-Indium::ComputePipelineVariant::ComputePipelineVariant(std::shared_ptr<PrivateDevice> device, VkPipeline pipeline):
+std::shared_ptr<Indium::ComputePipelineVariant> Indium::SharedComputePipelines::find(const Sha256Digest& key) {
+	std::lock_guard lock(_mutex);
+	auto found = _pipelines.find(key);
+	return found == _pipelines.end() ? nullptr : found->second.lock();
+};
+
+std::shared_ptr<Indium::ComputePipelineVariant> Indium::SharedComputePipelines::insert(const Sha256Digest& key, std::shared_ptr<ComputePipelineVariant> pipeline) {
+	std::lock_guard lock(_mutex);
+	auto& slot = _pipelines[key];
+	if (auto other = slot.lock()) {
+		return other;
+	}
+	slot = pipeline;
+	return pipeline;
+};
+
+void Indium::SharedComputePipelines::forget(const Sha256Digest& key) {
+	std::lock_guard lock(_mutex);
+	auto found = _pipelines.find(key);
+	// another pipeline may have taken the place already
+	if (found != _pipelines.end() && found->second.expired()) {
+		_pipelines.erase(found);
+	}
+};
+
+size_t Indium::SharedComputePipelines::count() {
+	std::lock_guard lock(_mutex);
+	return _pipelines.size();
+};
+
+Indium::ComputePipelineVariant::ComputePipelineVariant(std::shared_ptr<PrivateDevice> device, VkPipeline pipeline, const Sha256Digest& key):
 	_privateDevice(device),
+	_key(key),
 	pipeline(pipeline)
 {};
 
 Indium::ComputePipelineVariant::~ComputePipelineVariant() {
+	_privateDevice->sharedComputePipelines().forget(_key);
 	DynamicVK::vkDestroyPipeline(_privateDevice->device(), pipeline, nullptr);
 };
 
@@ -101,11 +133,10 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 	layoutInfo.pSetLayouts = setLayouts.data();
 
 	// the per-draw texture flags, when the kernel reads them (see FunctionReflection::textureFlags)
-	VkPushConstantRange pushRange {};
 	if (auto flags = functionInfo().textureFlags) {
-		pushRange = { VK_SHADER_STAGE_COMPUTE_BIT, flags->pushConstantOffset, flags->pushConstantSize };
+		_pushConstantRange = { VK_SHADER_STAGE_COMPUTE_BIT, flags->pushConstantOffset, flags->pushConstantSize };
 		layoutInfo.pushConstantRangeCount = 1;
-		layoutInfo.pPushConstantRanges = &pushRange;
+		layoutInfo.pPushConstantRanges = &_pushConstantRange;
 	}
 
 	if (DynamicVK::vkCreatePipelineLayout(_privateDevice->device(), &layoutInfo, nullptr, &_layout) != VK_SUCCESS) {
@@ -232,14 +263,36 @@ std::shared_ptr<Indium::ComputePipelineVariant> Indium::PrivateComputePipelineSt
 		}
 	}
 
-	if (_privateDevice->createComputePipeline(info, &pipeline) != VK_SUCCESS) {
-		throw std::runtime_error(formatPipelineCreationFailure(
-			"compute pipeline \"" + funcName + "\"",
-			func->library()->capabilities(),
-			_privateDevice->shaderCapabilityFeatures()));
+	// Everything the Vulkan pipeline is made from. The set layouts and the push constants make up
+	// its layout: pipelines of states whose layouts are defined identically can be used with either.
+	Sha256 hash;
+	const auto& code = func->library()->moduleDigest();
+	hash.update(code.data(), code.size());
+	const uint32_t sizes[] = { static_cast<uint32_t>(funcName.size()), static_cast<uint32_t>(mapEntries.size()),
+		static_cast<uint32_t>(specializationData.size()), info.stage.flags, _requireSimdgroupWidth ? simdgroupWidth : 0,
+		_usesResourceHeap ? 1u : 0u, _pushConstantRange.offset, _pushConstantRange.size,
+		static_cast<uint32_t>(_descriptorSetLayouts.description.size()) };
+	hash.update(sizes, sizeof(sizes));
+	hash.update(funcName.data(), funcName.size());
+	for (const auto& entry: mapEntries) {
+		const uint32_t fields[] = { entry.constantID, entry.offset, static_cast<uint32_t>(entry.size) };
+		hash.update(fields, sizeof(fields));
 	}
+	hash.update(specializationData.data(), specializationData.size() * sizeof(uint32_t));
+	hash.update(_descriptorSetLayouts.description.data(), _descriptorSetLayouts.description.size() * sizeof(uint32_t));
+	auto sharedKey = hash.finish();
 
-	auto variant = std::make_shared<ComputePipelineVariant>(_privateDevice, pipeline);
+	auto& shared = _privateDevice->sharedComputePipelines();
+	auto variant = shared.find(sharedKey);
+	if (!variant) {
+		if (_privateDevice->createComputePipeline(info, &pipeline) != VK_SUCCESS) {
+			throw std::runtime_error(formatPipelineCreationFailure(
+				"compute pipeline \"" + funcName + "\"",
+				func->library()->capabilities(),
+				_privateDevice->shaderCapabilityFeatures()));
+		}
+		variant = shared.insert(sharedKey, std::make_shared<ComputePipelineVariant>(_privateDevice, pipeline, sharedKey));
+	}
 	_variants.emplace_front(key, variant);
 	_variantsByKey[std::move(key)] = _variants.begin();
 	if (_variants.size() > maxKeptPipelines) {

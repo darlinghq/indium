@@ -40,6 +40,8 @@ namespace Indium {
 	public:
 		std::array<VkDescriptorSetLayout, count> layouts;
 		std::shared_ptr<PrivateDevice> privateDevice;
+		/** The bindings of the layouts, in a form that is equal for layouts that are defined identically. */
+		std::vector<uint32_t> description;
 
 		DescriptorSetLayouts(std::shared_ptr<PrivateDevice> device):
 			privateDevice(device)
@@ -118,6 +120,13 @@ namespace Indium {
 					binding.descriptorCount = 1;
 					binding.stageFlags = functionTypeToVkShaderStageFlags(function->functionInfo().functionType);
 				}
+			}
+
+			description.push_back(static_cast<uint32_t>(layoutIndex));
+			description.push_back(static_cast<uint32_t>(bindings.size()));
+			for (const auto& binding: bindings) {
+				description.insert(description.end(), { binding.binding, static_cast<uint32_t>(binding.descriptorType),
+					binding.descriptorCount, binding.stageFlags, static_cast<uint32_t>(partiallyBound.count(binding.binding)) });
 			}
 
 			VkDescriptorSetLayoutCreateInfo layoutInfo {};
