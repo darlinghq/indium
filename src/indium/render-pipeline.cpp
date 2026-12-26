@@ -249,8 +249,17 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 				clamps.push_back({ static_cast<uint32_t>(i), { low, low, low, 0.0f }, { high, high, high, 1.0f } });
 			}
 		}
-		shaderStage.module = _fragmentFunction->library()->fragmentModuleLinkedTo(fragmentFunctionName, _vertexFunction->functionInfo().stageInterface, clamps);
+		// A function that reads the color attachments of a multisampled pass runs for each sample and reads that sample, as
+		// observed on macOS 27.3 arm64 (256 runs for 64 pixels of 4 samples). Test: framebuffer-fetch, "each sample of a pixel
+		// drawn in part is read".
+		const auto& fragmentBindings = _fragmentFunction->functionInfo().bindings;
+		const bool multisampleInputs = _rasterSampleCount != VK_SAMPLE_COUNT_1_BIT && _privateDevice->sampleRateShadingEnabled() &&
+			std::any_of(fragmentBindings.begin(), fragmentBindings.end(), [](const auto& binding) { return binding.type == BindingType::InputAttachment; });
+		shaderStage.module = _fragmentFunction->library()->fragmentModuleLinkedTo(fragmentFunctionName, _vertexFunction->functionInfo().stageInterface, clamps, multisampleInputs);
 		if (shaderStage.module == VK_NULL_HANDLE) {
+			if (multisampleInputs) {
+				throw std::runtime_error("The fragment function " + fragmentFunctionName + " reads a color attachment in a way that is not supported for multisampled attachments");
+			}
 			shaderStage.module = _fragmentFunction->library()->shaderModule();
 		}
 		shaderStage.pName = fragmentFunctionName.c_str();

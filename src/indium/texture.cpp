@@ -898,13 +898,14 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		if (isColor && (!unknownUsage || (features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))) {
 			info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 			// A render target that a pass reads while it writes it (framebuffer fetch, [[color(n)]]) is an input
-			// attachment. The bit is given to the single-sample color render targets that can have it, and not to
+			// attachment. The bit is given to the color render targets that can have it (multisample ones when the
+			// device can run fragment functions for each sample), and not to
 			// every texture: a view of an image the device made without it cannot be read that way, which the
 			// render pass reports. It changes neither the size nor the alignment of the image on the drivers
 			// it was measured on (llvmpipe, NVIDIA). Extended-range targets are rounded by a compute pass
 			// after rendering and their codes are not what a function would read; images with a fixed layout
 			// (linear, imported) are left as they are.
-			if (_descriptor.sampleCount == 1 && !extendedRange && !import && !direct && info.tiling == VK_IMAGE_TILING_OPTIMAL) {
+			if ((_descriptor.sampleCount == 1 || _device->sampleRateShadingEnabled()) && !extendedRange && !import && !direct && info.tiling == VK_IMAGE_TILING_OPTIMAL) {
 				VkImageFormatProperties inputProperties {};
 				if (DynamicVK::vkGetPhysicalDeviceImageFormatProperties(_device->physicalDevice(), info.format, info.imageType, info.tiling,
 					info.usage | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, info.flags, &inputProperties) == VK_SUCCESS) {
