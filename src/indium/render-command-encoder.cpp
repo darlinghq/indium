@@ -1194,7 +1194,11 @@ void Indium::PrivateRenderCommandEncoder::endEncoding() {
 void Indium::PrivateRenderCommandEncoder::writeBackLinearAttachments(const std::shared_ptr<PrivateCommandBuffer>& buf) {
 	std::shared_ptr<BlitCommandEncoder> blit;
 	for (const auto& copy: _linearAttachmentCopies) {
-		if (_descriptor.colorAttachments[copy.index].storeAction == StoreAction::DontCare) {
+		const auto& color = _descriptor.colorAttachments[copy.index];
+		// a resolve is part of the pass, or follows from a store action that was set later
+		const bool written = copy.resolve ? _resolvedInPass[copy.index] || color.storeAction == StoreAction::MultisampleResolve ||
+			color.storeAction == StoreAction::StoreAndMultisampleResolve : color.storeAction != StoreAction::DontCare;
+		if (!written) {
 			continue;
 		}
 		if (!blit) {

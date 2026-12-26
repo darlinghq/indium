@@ -221,7 +221,8 @@ Indium::PrivateCommandBuffer::~PrivateCommandBuffer() {
 
 // The linear color attachments of a pass that renders to other attachments too, which the pass renders to optimally
 // tiled copies of instead on a device that faults otherwise (PrivateDevice::rendersLinearAttachmentsThroughCopies()).
-// Only a whole single-sample 2D texture without a resolve is replaced: that is what a linear image can be.
+// A linear image that several samples are resolved into is replaced too, also in a pass without other attachments.
+// Only a whole single-sample 2D texture is replaced: that is what a linear image can be.
 static std::vector<Indium::PrivateRenderCommandEncoder::LinearAttachmentCopy> linearAttachmentCopies(
 	const std::shared_ptr<Indium::PrivateDevice>& device, const Indium::RenderPassDescriptor& descriptor)
 {
@@ -234,9 +235,6 @@ static std::vector<Indium::PrivateRenderCommandEncoder::LinearAttachmentCopy> li
 	for (const auto& color: descriptor.colorAttachments) {
 		attachments += color.texture ? 1 : 0;
 	}
-	if (attachments < 2) {
-		return copies;
-	}
 	auto linear = [](std::shared_ptr<Indium::Texture> texture) {
 		while (auto view = std::dynamic_pointer_cast<Indium::TextureView>(texture)) {
 			texture = view->original();
@@ -246,9 +244,11 @@ static std::vector<Indium::PrivateRenderCommandEncoder::LinearAttachmentCopy> li
 	};
 	for (size_t index = 0; index < descriptor.colorAttachments.size(); ++index) {
 		const auto& color = descriptor.colorAttachments[index];
-		const auto& texture = color.texture;
-		if (!texture || !linear(texture) || color.resolveTexture || texture->textureType() != Indium::TextureType::e2D ||
-			texture->sampleCount() != 1 || color.level != 0 || color.slice != 0 || color.depthPlane != 0) {
+		const bool resolve = !!color.resolveTexture;
+		const auto& texture = resolve ? color.resolveTexture : color.texture;
+		if (!color.texture || (!resolve && attachments < 2) || !linear(texture) || texture->textureType() != Indium::TextureType::e2D ||
+			texture->sampleCount() != 1 || (resolve ? color.resolveLevel != 0 || color.resolveSlice != 0 || color.resolveDepthPlane != 0 :
+			color.level != 0 || color.slice != 0 || color.depthPlane != 0)) {
 			continue;
 		}
 		Indium::TextureDescriptor copyDescriptor = Indium::TextureDescriptor::texture2DDescriptor(texture->pixelFormat(),
@@ -257,7 +257,7 @@ static std::vector<Indium::PrivateRenderCommandEncoder::LinearAttachmentCopy> li
 		copyDescriptor.resourceOptions = Indium::ResourceOptions::StorageModePrivate;
 		auto copy = device->newTexture(copyDescriptor);
 		if (copy) {
-			copies.push_back({ index, texture, copy });
+			copies.push_back({ index, texture, copy, resolve });
 		}
 	}
 	return copies;
@@ -267,17 +267,26 @@ std::shared_ptr<Indium::RenderCommandEncoder> Indium::PrivateCommandBuffer::rend
 	RenderPassDescriptor descriptor = inDescriptor;
 	auto copies = linearAttachmentCopies(privateDevice(), descriptor);
 	std::shared_ptr<BlitCommandEncoder> load;
+	// The pass renders to an area of the size of its first color attachment. A larger texture keeps what is outside of it.
+	std::shared_ptr<Texture> first;
+	for (const auto& color: descriptor.colorAttachments) {
+		if (color.texture) {
+			first = color.texture;
+			break;
+		}
+	}
 	for (const auto& copy: copies) {
 		auto& color = descriptor.colorAttachments[copy.index];
+		const bool whole = first->width() >= copy.texture->width() && first->height() >= copy.texture->height();
 		// What the pass would load from the texture. A color load action left Default is DontCare, which leaves the
-		// contents of the texture itself in place: the copy starts with them too.
-		if (color.loadAction == LoadAction::Load || color.loadAction == LoadAction::Default) {
+		// contents of the texture itself in place: the copy starts with them too. A resolve loads nothing.
+		if (!whole || (!copy.resolve && (color.loadAction == LoadAction::Load || color.loadAction == LoadAction::Default))) {
 			if (!load) {
 				load = blitCommandEncoder();
 			}
 			load->copy(copy.texture, 0, 0, Origin { 0, 0, 0 }, Size { copy.texture->width(), copy.texture->height(), 1 }, copy.copy, 0, 0, Origin { 0, 0, 0 });
 		}
-		color.texture = copy.copy;
+		(copy.resolve ? color.resolveTexture : color.texture) = copy.copy;
 	}
 	if (load) {
 		load->endEncoding();
