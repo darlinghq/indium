@@ -17,6 +17,9 @@
 // its value undefined; Vulkan does not allow such an input at all (VUID-RuntimeSpirv-OpEntryPoint-08743), so it has to
 // read zero without a Location, and the pixel must still hold the texcoord. Run with the validation layer
 // (VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation) to see that the pipeline is valid.
+//
+// In the fourth the vertex function also returns [[point_size]], declared before the texcoord. That is no varying: it
+// takes no location and leaves the pairing by name as it is.
 // Prints SKIP and exits 0 without a Vulkan device.
 
 #include <indium/indium.hpp>
@@ -105,6 +108,51 @@ define %FragmentOut @fragment_main(<4 x float> %missing, <4 x float> %texcoord) 
 !11 = !{i32 1, !"air.fragment_input", !"generated(8texcoordDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"texcoord"}
 )AIR";
 
+const char* const pointSizeVertexFunction = R"AIR(
+target triple = "air64-apple-macosx10.15.0"
+
+%VertexOut = type { <4 x float>, float, <4 x float> }
+%FragmentOut = type { <4 x float> }
+
+define %VertexOut @vertex_main(i32 %vid) {
+  %first = icmp eq i32 %vid, 1
+  %second = icmp eq i32 %vid, 2
+  %x = select i1 %first, float 3.0, float -1.0
+  %y = select i1 %second, float 3.0, float -1.0
+  %p0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %x, i32 0
+  %p1 = insertelement <4 x float> %p0, float %y, i32 1
+  %r0 = insertvalue %VertexOut undef, <4 x float> %p1, 0
+  %r1 = insertvalue %VertexOut %r0, float 1.0, 1
+  %r2 = insertvalue %VertexOut %r1, <4 x float> <float 0.25, float 0.5, float 0.75, float 1.0>, 2
+  ret %VertexOut %r2
+}
+
+!air.vertex = !{!0}
+!air.fragment = !{!5}
+
+!0 = !{ptr @vertex_main, !1, !4}
+!1 = !{!2, !12, !3}
+!2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!12 = !{!"air.point_size", !"air.arg_type_name", !"float", !"air.arg_name", !"size"}
+!4 = !{!10}
+!10 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}
+!5 = !{ptr @fragment_main, !6, !8}
+!6 = !{!7}
+!7 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}
+)AIR";
+
+// the texcoord alone, by name, as the only input
+const char* const byNameOnly = R"AIR(
+define %FragmentOut @fragment_main(<4 x float> %texcoord) {
+  %r = insertvalue %FragmentOut undef, <4 x float> %texcoord, 0
+  ret %FragmentOut %r
+}
+
+!3 = !{!"air.vertex_output", !"generated(8texcoordDv4_f)", !"air.arg_type_name", !"vector_float4", !"air.arg_name", !"texcoord"}
+!8 = !{!9}
+!9 = !{i32 0, !"air.fragment_input", !"generated(8texcoordDv4_f)", !"air.center", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"texcoord"}
+)AIR";
+
 void append(std::vector<uint8_t>& out, const void* data, size_t size) {
 	auto bytes = static_cast<const uint8_t*>(data);
 	out.insert(out.end(), bytes, bytes + size);
@@ -182,8 +230,8 @@ int main() {
 		auto queue = device->newCommandQueue();
 
 		// draws a triangle over the target with the vertex function and this fragment function, and checks the pixel
-		auto draws = [&](const char* fragmentFunction, const char* what) {
-			auto ir = std::string(vertexFunction) + fragmentFunction;
+		auto draws = [&](const char* fragmentFunction, const char* what, const char* vertex = vertexFunction) {
+			auto ir = std::string(vertex) + fragmentFunction;
 			LLVMContextRef context = LLVMContextCreate();
 			LLVMMemoryBufferRef source = LLVMCreateMemoryBufferWithMemoryRangeCopy(ir.data(), ir.size(), "stage-pairing");
 			LLVMModuleRef module = nullptr;
@@ -246,6 +294,7 @@ int main() {
 		draws(byName, "the fragment function reads the texcoord the vertex function wrote, which it declares second");
 		draws(byPosition, "without generated keys the one input reads the one output, whatever the type is called");
 		draws(unpaired, "an input that no output writes reads zero, and the one next to it its partner");
+		draws(byNameOnly, "a point size in front of the texcoord takes no location", pointSizeVertexFunction);
 
 		keepPollingDevice = false;
 		device->wakeupEventLoop();

@@ -7696,6 +7696,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	auto uvec3Type = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 3, u32Type));
 
 	SPIRV::ResultID perVertexVar = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID pointSizeVar = SPIRV::ResultIDInvalid;
 	SPIRV::ResultID vertexIndexVar = SPIRV::ResultIDInvalid;
 	SPIRV::ResultID fragCoordVar = SPIRV::ResultIDInvalid;
 	SPIRV::ResultID uboPointersVar = SPIRV::ResultIDInvalid;
@@ -7789,7 +7790,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		// Indium can draw points with any vertex function, and Vulkan then requires the point size to be
 		// written. Metal's default point size is 1.
 		auto pointSizePtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, floatType, 8));
-		auto pointSizeVar = builder.addGlobalVariable(pointSizePtrType, SPIRV::StorageClass::Output);
+		pointSizeVar = builder.addGlobalVariable(pointSizePtrType, SPIRV::StorageClass::Output);
 		builder.addDecoration(pointSizeVar, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::PointSize) } });
 		builder.referenceGlobalVariable(pointSizeVar);
 		builder.encodeStore(pointSizeVar, builder.declareConstantScalar<float>(1.0f));
@@ -7907,13 +7908,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	std::vector<LLVMValueRef> returnValueOperands(DynamicLLVM::LLVMGetMDNodeNumOperands(rootInfoOperands[1]));
 	DynamicLLVM::LLVMGetMDNodeOperands(rootInfoOperands[1], returnValueOperands.data());
 
-	auto isPositionOutput = [](LLVMValueRef descriptor) {
+	auto isMarked = [](LLVMValueRef descriptor, std::string_view mark) {
 		std::vector<LLVMValueRef> info(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
 		DynamicLLVM::LLVMGetMDNodeOperands(descriptor, info.data());
-		return std::any_of(info.begin(), info.end(), [](LLVMValueRef value) {
-			return DynamicLLVM::LLVMIsAMDString(value) && llvmMDStringToStringView(value) == "air.position";
+		return std::any_of(info.begin(), info.end(), [mark](LLVMValueRef value) {
+			return DynamicLLVM::LLVMIsAMDString(value) && llvmMDStringToStringView(value) == mark;
 		});
 	};
+	auto isPositionOutput = [&](LLVMValueRef descriptor) {
+		return isMarked(descriptor, "air.position");
+	};
+
+	// the member of the return struct that is the point size, or SIZE_MAX
+	size_t pointSizeOutputIndex = SIZE_MAX;
 
 	// the varyings of this function, for pairing it with the other stage (see FunctionInfo::stageInterface)
 	bool stageInterfacePositional = false;
@@ -7935,6 +7942,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			bool isSpecial = isPositionOutput(returnValueOperand);
 			if (isSpecial) {
 				_positionOutputIndex = i;
+				_outputValueIDs.push_back(SPIRV::ResultIDInvalid);
+				_outputStoreTypes.push_back(SPIRV::ResultIDInvalid);
+			}
+
+			// [[point_size]] is the PointSize built-in, not a varying: it takes no Location and pairs with no input
+			if (funcInfo.type == FunctionType::Vertex && isMarked(returnValueOperand, "air.point_size")) {
+				isSpecial = true;
+				pointSizeOutputIndex = i;
 				_outputValueIDs.push_back(SPIRV::ResultIDInvalid);
 				_outputStoreTypes.push_back(SPIRV::ResultIDInvalid);
 			}
@@ -8533,7 +8548,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	}
 
 	// Varyings are paired by name and type only when every one of the function has the generated key that says both.
-	// With any other (a user(...) attribute, a key of another form, an output such as the point size) the function
+	// With any other (a user(...) attribute, a key of another form) the function
 	// keeps the locations it has: relocating only some could put two at one location, and what is not known to be
 	// paired by name stays paired by position, as it was before there was any pairing.
 	if (stageInterfacePositional) {
@@ -10563,7 +10578,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 								auto type = llvmTypeToSPIRVType(builder, memberType);
 								auto elm = builder.encodeCompositeExtract(type, val, { static_cast<uint32_t>(i) });
 
-								if (i == _positionOutputIndex) {
+								if (i == pointSizeOutputIndex) {
+									builder.encodeStore(pointSizeVar, elm);
+								} else if (i == _positionOutputIndex) {
 									auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
 									auto ptr = builder.encodeAccessChain(ptrType, perVertexVar, { builder.declareConstantScalar<int32_t>(0) });
 									builder.encodeStore(ptr, elm);
