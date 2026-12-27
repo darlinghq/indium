@@ -8,9 +8,10 @@
 //    varying (the gopro_* cases are the descriptors of GoPro Player's vertexPassthrough and postRenderFromCube), so
 //    that two spellings of one type are one type;
 //  - nothing at all for a function with any other varying: [[user(locnN)]] or [[user(name)]], no key, a key of
-//    another form, no air.arg_name, a point size output. Such a function keeps its locations and is paired by
+//    another form, no air.arg_name. Such a function keeps its locations and is paired by
 //    position, because relocating only some of its varyings could put two of them at one Location, and because
-//    air.arg_type_name alone is a spelling, not a type.
+//    air.arg_type_name alone is a spelling, not a type;
+//  - a point size output is no varying: it has no Location and does not change how the others are paired.
 // The AIR is written by hand in the form Metal's compiler emits, with only the descriptors a case is about.
 
 #include "../../src/iridium/air.cpp"
@@ -171,7 +172,7 @@ int main() {
 		{ "vertex_user_last", true, { generated(true, "texcoord"), varying(true, "user(locn3)", "tint", true, true) }, none },
 		{ "vertex_unnamed", true, { generated(true, "texcoord"), varying(true, "generated(4tintDv4_f)", "tint", false) }, none },
 		{ "vertex_no_key", true, { generated(true, "texcoord"), varying(true, "", "tint") }, none },
-		{ "vertex_point_size", true, { generated(true, "texcoord"), R"(!"air.point_size", !"air.arg_type_name", !"float", !"air.arg_name", !"size")" }, none },
+		{ "vertex_point_size", true, { generated(true, "texcoord"), R"(!"air.point_size", !"air.arg_type_name", !"float", !"air.arg_name", !"size")" }, { { "texcoord", "Dv4_f", 0 } } },
 		{ "fragment_paired", false, { generated(false, "position"), generated(false, "texcoord") }, { { "position", "Dv4_f", 0 }, { "texcoord", "Dv4_f", 1 } } },
 		{ "fragment_locn", false, { generated(false, "texcoord"), varying(false, "user(locn1)", "tint") }, none },
 		{ "fragment_user_name", false, { generated(false, "texcoord"), varying(false, "user(tint)", "tint") }, none },
