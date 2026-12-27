@@ -1,0 +1,28 @@
+; Copyright (C) 2026 Lubos Dolezel
+OpCapability Shader
+OpCapability SampleRateShading
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %input %output
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %InputBlock Block
+OpMemberDecorate %InputBlock 0 Location 0
+OpMemberDecorate %InputBlock 0 Sample
+OpDecorate %output Location 0
+%void = OpTypeVoid
+%functionType = OpTypeFunction %void
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%zero = OpConstant %uint 0
+%InputBlock = OpTypeStruct %float
+%inputBlockPointer = OpTypePointer Input %InputBlock
+%inputFloatPointer = OpTypePointer Input %float
+%outputFloatPointer = OpTypePointer Output %float
+%input = OpVariable %inputBlockPointer Input
+%output = OpVariable %outputFloatPointer Output
+%main = OpFunction %void None %functionType
+%entry = OpLabel
+%address = OpAccessChain %inputFloatPointer %input %zero
+%value = OpLoad %float %address
+OpStore %output %value
+OpReturn
+OpFunctionEnd

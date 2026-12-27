@@ -54,6 +54,37 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 	if (_fragmentFunction && _fragmentFunction->functionInfo().writesStencilUnsupported) {
 		throw std::runtime_error("The fragment function writes the stencil reference, which this device cannot do (it has no VK_EXT_shader_stencil_export)");
 	}
+	auto checkStageIO = [&](const std::shared_ptr<PrivateFunction>& function) {
+		if (!function) return;
+		auto missing = function->functionInfo().unsupportedStageIOFeatures;
+		auto needs = [&](StageIOFeature feature) { return (missing & stageIOFeatureBit(feature)) != 0; };
+		if (needs(StageIOFeature::Layer)) {
+			throw std::runtime_error("The function " + function->name() + " uses layered output, which this device cannot do (shaderOutputLayer is not supported)");
+		}
+		if (needs(StageIOFeature::ViewportIndex)) {
+			if (!_privateDevice->shaderOutputViewportIndexEnabled()) {
+				throw std::runtime_error("The function " + function->name() + " selects a viewport, which this device cannot do (shaderOutputViewportIndex is not supported)");
+			}
+			throw std::runtime_error("The function " + function->name() + " selects a viewport, which this device cannot do (multiViewport is not supported)");
+		}
+		if (needs(StageIOFeature::ClipDistance)) {
+			throw std::runtime_error("The function " + function->name() + " writes clip distances, which this device cannot do (shaderClipDistance is not supported)");
+		}
+		if (needs(StageIOFeature::SampleRateShading)) {
+			throw std::runtime_error("The function " + function->name() + " needs per-sample shading, which this device cannot do (sampleRateShading is not supported)");
+		}
+		if (needs(StageIOFeature::PrimitiveId)) {
+			throw std::runtime_error("The function " + function->name() + " reads the primitive id, which this device cannot do (geometryShader is not supported)");
+		}
+		if (needs(StageIOFeature::DrawParameters)) {
+			throw std::runtime_error("The function " + function->name() + " reads base vertex or base instance, which this device cannot do (shaderDrawParameters is not supported)");
+		}
+		if (needs(StageIOFeature::PostDepthCoverage)) {
+			throw std::runtime_error("The function " + function->name() + " reads post-depth coverage, which this device cannot do (it has no VK_EXT_post_depth_coverage)");
+		}
+	};
+	checkStageIO(_vertexFunction);
+	checkStageIO(_fragmentFunction);
 
 	// the descriptor set limits apply to the sets of both stages together
 	if (hasResourceArrays(_vertexFunction->functionInfo()) || (_fragmentFunction && hasResourceArrays(_fragmentFunction->functionInfo()))) {
@@ -315,6 +346,10 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 	multisampleState.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
 	multisampleState.rasterizationSamples = _rasterSampleCount;
 	multisampleState.minSampleShading = 1.0f;
+	if (_fragmentFunction && (_fragmentFunction->functionInfo().stageIOFeatures
+		& stageIOFeatureBit(StageIOFeature::SampleRateShading))) {
+		multisampleState.sampleShadingEnable = VK_TRUE;
+	}
 
 	auto& depthStencilState = recipe->depthStencilState;
 	depthStencilState.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;

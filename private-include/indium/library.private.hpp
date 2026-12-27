@@ -22,6 +22,27 @@
 #include <indium/sha256.private.hpp>
 
 namespace Indium {
+	enum class StageIOFeature: uint32_t {
+		StencilExport = 1 << 0,
+		Layer = 1 << 1,
+		ViewportIndex = 1 << 2,
+		ClipDistance = 1 << 3,
+		SampleRateShading = 1 << 4,
+		PrimitiveId = 1 << 5,
+		DrawParameters = 1 << 6,
+		PostDepthCoverage = 1 << 7,
+	};
+
+	inline uint32_t stageIOFeatureBit(StageIOFeature feature) {
+		return static_cast<uint32_t>(feature);
+	}
+
+	bool spirvWithoutStageIOFeature(std::vector<uint32_t>& words, StageIOFeature feature,
+		std::unordered_set<std::string>& functions);
+	uint32_t spirvDeclaredStageIOFeatures(const uint32_t* words, size_t wordCount);
+	bool spirvStageIOFeatureFunctions(const uint32_t* words, size_t wordCount, StageIOFeature feature,
+		std::unordered_set<std::string>& functions);
+
 	/**
 	 * A range a color output of a fragment function is clamped to before it reaches the attachment's blending, per component.
 	 * `location` is the output's Location, which is the index of the color attachment.
@@ -108,6 +129,9 @@ namespace Indium {
 		// The function writes the stencil reference ([[stencil]]) and the device cannot: it has no
 		// VK_EXT_shader_stencil_export. A render pipeline with it as its fragment function is refused.
 		bool writesStencilUnsupported = false;
+		// Stage interface capabilities used by this entry point, and the subset the device cannot enable.
+		uint32_t stageIOFeatures = 0;
+		uint32_t unsupportedStageIOFeatures = 0;
 		// the SpecIds of the stage-in region's origin and size (x, y, z each), for a kernel that reads them
 		std::optional<std::array<uint32_t, 6>> stageInRegionSpecializationIDs;
 		// see Iridium::FunctionInfo::externalFunctions and callsThroughAddresses: what a pipeline of the function has to link

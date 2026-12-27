@@ -269,6 +269,21 @@ void Iridium::SPIRV::Builder::addEntryPoint(const EntryPoint& entryPoint) {
 	_entryPoints.push_back(entryPoint);
 };
 
+void Iridium::SPIRV::Builder::addExecutionMode(ResultID functionID, const ExecutionModeEntry& mode) {
+	for (auto& entryPoint: _entryPoints) {
+		if (entryPoint.functionID == functionID) {
+			if (std::find_if(entryPoint.executionModes.begin(), entryPoint.executionModes.end(), [&](const auto& existing) {
+				return existing.mode == mode.mode && existing.requiresIdOperands == mode.requiresIdOperands
+					&& existing.arguments == mode.arguments;
+			}) == entryPoint.executionModes.end()) {
+				entryPoint.executionModes.push_back(mode);
+			}
+			return;
+		}
+	}
+	throw std::runtime_error("execution mode names no entry point");
+};
+
 Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::addGlobalVariable(ResultID typeID, StorageClass storageClass, ResultID initializer) {
 	auto resultID = reserveResultID();
 	_globalVariables[resultID] = GlobalVariable { storageClass, typeID, initializer };
