@@ -135,6 +135,7 @@ namespace Iridium {
 			_macro(LLVMGetAlignment) \
 			_macro(LLVMGetArrayLength) \
 			_macro(LLVMArrayType) \
+			_macro(LLVMVectorType) \
 			_macro(LLVMGetCalledValue) \
 			_macro(LLVMGetCondition) \
 			_macro(LLVMGetConstOpcode) \
@@ -241,6 +242,8 @@ namespace Iridium {
 			_macro(LLVMBuildAlloca) \
 			_macro(LLVMConstIntToPtr) \
 			_macro(LLVMInt64TypeInContext) \
+			_macro(LLVMFloatTypeInContext) \
+			_macro(LLVMHalfTypeInContext) \
 			_macro(LLVMSetLinkage) \
 			_macro(LLVMCountParams) \
 			_macro(LLVMGetNumArgOperands) \

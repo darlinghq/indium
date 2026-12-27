@@ -71,11 +71,21 @@ namespace Iridium {
 			// the descriptions of the resources bound at program scope that the function uses, which became its
 			// parameters after the declared ones (see bindProgramScopeResources)
 			std::vector<LLVMValueRef> _programScopeBindings;
+			// the threadgroup memory arguments, which became globals (see lowerThreadgroupArguments)
+			struct ThreadgroupArgument {
+				size_t parameter;
+				size_t index;
+				LLVMValueRef global;
+				LLVMTypeRef elementType;
+				size_t elementSize;
+			};
+			std::vector<ThreadgroupArgument> _threadgroupArguments;
 			// see FunctionInfo::externalFunctions and callsThroughAddresses
 			std::vector<std::string> _externalFunctions;
 			bool _callsThroughAddresses = false;
 
 			void bindProgramScopeResources();
+			void lowerThreadgroupArguments();
 
 		public:
 			/**
