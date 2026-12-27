@@ -18,7 +18,7 @@ void Iridium::finit() {
 	Iridium::DynamicLLVM::finit();
 };
 
-void* Iridium::translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo) {
+void* Iridium::translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo, std::string* errorMessage) {
 	// translate() is documented to return nullptr on failure. AIR analysis
 	// signals unsupported input by throwing, which would otherwise abort the
 	// caller (and, inside a Metal app, take down the whole process).
@@ -31,6 +31,9 @@ void* Iridium::translate(const void* inputData, size_t inputSize, size_t& output
 		return builder.finalize(outputSize);
 	} catch (const std::exception& e) {
 		fprintf(stderr, "Iridium: translation failed: %s\n", e.what());
+		if (errorMessage) {
+			*errorMessage = e.what();
+		}
 		outputSize = 0;
 		return nullptr;
 	}

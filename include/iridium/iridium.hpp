@@ -278,9 +278,9 @@ namespace Iridium {
 	uint64_t visibleFunctionAddress(const std::string& name);
 
 	/**
-	 * @returns A pointer allocated with `malloc`, or `nullptr` if translation failed.
+	 * @returns A pointer allocated with `malloc`, or `nullptr` if translation failed, with the reason in `errorMessage`.
 	 */
-	void* translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo);
+	void* translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo, std::string* errorMessage = nullptr);
 
 	/** A visible function a pipeline links: the function `name` of the library in `libraryData`. */
 	struct LinkedFunction {

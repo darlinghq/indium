@@ -2882,6 +2882,10 @@ static Iridium::SPIRV::ResultID llvmValueToResultID(Iridium::SPIRV::Builder& bui
 			}
 		} break;
 
+		case LLVMInstructionValueKind:
+			// an instruction that no case of the function translation gave a result: its value is used where it cannot be
+			throw ImpossibleResultID("the result of an LLVM instruction with opcode " + std::to_string((int)DynamicLLVM::LLVMGetInstructionOpcode(llvmValue)) + " is used in a way that is not supported");
+
 		default:
 			throw ImpossibleResultID("unsupported LLVM value kind " + std::to_string((int)kind));
 	}
