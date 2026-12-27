@@ -62,6 +62,9 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 	if (!_descriptor.computeFunction || _descriptor.computeFunction->functionType() != FunctionType::Kernel) {
 		throw std::invalid_argument("The function of a compute pipeline is not a kernel");
 	}
+	if (!functionInfo().resourceArrayUnavailableReason.empty()) {
+		throw std::invalid_argument(functionInfo().resourceArrayUnavailableReason);
+	}
 	_descriptor.computeFunction = linkPipelineFunction(_privateDevice, _descriptor.computeFunction, _descriptor.linkedFunctions);
 
 	if (_descriptor.stageInputDescriptor) {
