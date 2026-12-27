@@ -1553,14 +1553,14 @@ Indium::PrivateLibrary::FunctionInfoMap Indium::functionInfosFromTranslation(con
 	return functionInfosFromIridium(outputInfo);
 };
 
-std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* data, size_t length) {
+std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* data, size_t length, std::string* errorMessage) {
 	ensureLogicalDevice();
 
 	// The module depends on nothing but the library's bytes (function constants are specialization constants
 	// of the module and are applied per function), so a library seen before, by this process or an earlier
 	// one, is not translated again. nullptr: Iridium could not translate it, which is reported here instead of
 	// as an abort() in vkCreateShaderModule.
-	auto entry = TranslationStore::shared().translate(data, length);
+	auto entry = TranslationStore::shared().translate(data, length, errorMessage);
 	if (!entry) {
 		return nullptr;
 	}

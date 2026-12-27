@@ -214,14 +214,14 @@ std::string Indium::TranslationStore::pathFor(const Sha256Digest& key) const {
 	return _versionDirectory + "/" + hex(key.data(), key.size()) + fileSuffix;
 };
 
-std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore::translate(const void* data, size_t length) {
+std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore::translate(const void* data, size_t length, std::string* errorMessage) {
 	auto memoryKey = Sha256::of(data, length);
 	if (auto found = _memory.find(memoryKey)) {
 		++_memoryHits;
 		return found;
 	}
 
-	if (hasFailed(memoryKey)) {
+	if (hasFailed(memoryKey, errorMessage)) {
 		return nullptr;
 	}
 
@@ -239,7 +239,7 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore:
 		++_memoryHits;
 		return found;
 	}
-	if (hasFailed(memoryKey)) {
+	if (hasFailed(memoryKey, errorMessage)) {
 		return nullptr;
 	}
 	if (auto loaded = load(key)) {
@@ -249,7 +249,8 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore:
 	auto start = std::chrono::steady_clock::now();
 	size_t translatedSize = 0;
 	auto fresh = std::make_shared<TranslationCache::Entry>();
-	void* translatedData = Iridium::translate(data, length, translatedSize, fresh->outputInfo);
+	std::string reason;
+	void* translatedData = Iridium::translate(data, length, translatedSize, fresh->outputInfo, &reason);
 
 	// translate() returns nullptr on failure, and a failed translation reports a zero output size, so
 	// there is no module to hand PrivateLibrary: it would call vkCreateShaderModule with a null pointer
@@ -259,7 +260,10 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore:
 	if (!translatedData) {
 		++_failures;
 		std::scoped_lock lock(_failedMutex);
-		_failed.insert(memoryKey);
+		_failed.emplace(memoryKey, reason);
+		if (errorMessage) {
+			*errorMessage = reason;
+		}
 		return nullptr;
 	}
 	fresh->spirv.assign(static_cast<const uint8_t*>(translatedData), static_cast<const uint8_t*>(translatedData) + translatedSize);
@@ -272,9 +276,16 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore:
 	return _memory.insert(memoryKey, fresh);
 };
 
-bool Indium::TranslationStore::hasFailed(const Sha256Digest& memoryKey) {
+bool Indium::TranslationStore::hasFailed(const Sha256Digest& memoryKey, std::string* errorMessage) {
 	std::scoped_lock lock(_failedMutex);
-	return _failed.count(memoryKey) != 0;
+	auto found = _failed.find(memoryKey);
+	if (found == _failed.end()) {
+		return false;
+	}
+	if (errorMessage) {
+		*errorMessage = found->second;
+	}
+	return true;
 };
 
 Indium::TranslationStore::FileLock Indium::TranslationStore::lockFile(const Sha256Digest& key) {

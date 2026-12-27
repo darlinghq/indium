@@ -248,9 +248,9 @@ namespace Indium {
 		 * Translates Metal Shading Language source and creates a library from
 		 * it.
 		 *
-		 * @returns `nullptr` if the library could not be translated.
+		 * @returns `nullptr` if the library could not be translated, with the reason in `errorMessage` when it is given.
 		 */
-		virtual std::shared_ptr<Library> newLibrary(const void* data, size_t length) = 0;
+		virtual std::shared_ptr<Library> newLibrary(const void* data, size_t length, std::string* errorMessage = nullptr) = 0;
 		/**
 		 * Creates a library from a module some other producer already compiled
 		 * to SPIR-V. The module must target Vulkan and must use the conventions

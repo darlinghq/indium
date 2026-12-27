@@ -5,9 +5,9 @@
 #include <indium/translation-record.private.hpp>
 
 #include <atomic>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -88,9 +88,9 @@ namespace Indium {
 
 		/**
 		 * The SPIR-V and function descriptions for a library's AIR, from memory, from a file or from Iridium (in
-		 * that order). Returns nullptr if Iridium cannot translate it.
+		 * that order). Returns nullptr if Iridium cannot translate it, with its reason in `errorMessage`.
 		 */
-		std::shared_ptr<const TranslationCache::Entry> translate(const void* data, size_t length);
+		std::shared_ptr<const TranslationCache::Entry> translate(const void* data, size_t length, std::string* errorMessage = nullptr);
 
 		/** The key of a library's AIR for a translator. */
 		static Sha256Digest keyFor(const std::string& translatorId, const void* data, size_t length);
@@ -120,7 +120,7 @@ namespace Indium {
 		std::atomic<uint64_t> _translateNanos { 0 }, _loadNanos { 0 }, _savedNanos { 0 };
 
 		std::mutex _failedMutex;
-		std::set<Sha256Digest> _failed;  // libraries Iridium could not translate, by the SHA-256 of their AIR
+		std::map<Sha256Digest, std::string> _failed;  // why Iridium could not translate a library, by the SHA-256 of its AIR
 
 		std::mutex _mutex;  // guards the members below
 		bool _writable = true;  // false once a write failed: files are still read
@@ -137,7 +137,7 @@ namespace Indium {
 		};
 		FileLock lockFile(const Sha256Digest& key);
 		bool ensureVersionDirectory(bool again = false);  // with _mutex held
-		bool hasFailed(const Sha256Digest& memoryKey);
+		bool hasFailed(const Sha256Digest& memoryKey, std::string* errorMessage);
 
 		std::shared_ptr<const TranslationCache::Entry> load(const Sha256Digest& key);
 		void store(const Sha256Digest& key, const TranslationCache::Entry& entry, uint64_t translateNanos);

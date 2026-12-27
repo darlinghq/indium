@@ -588,6 +588,11 @@ void testFailureIsRemembered(const std::string& root) {
 	report(translated == 0 && shared.store.stats().failures == 1, "eight threads asking for a library that cannot be translated try it once");
 	report(countOccurrences(log, "translation failed") <= 1, "and Iridium reports it once");
 	report(recordFiles(dir).empty(), "and nothing is written");
+	std::string first, second;
+	Instance reasons(dir);
+	reasons.store.translate(bad.bytes.data(), bad.bytes.size(), &first);
+	reasons.store.translate(bad.bytes.data(), bad.bytes.size(), &second);
+	report(!first.empty() && first == second && reasons.store.stats().failures == 1, "the reason comes with the failure and with every later request");
 	Instance another(dir);
 	report(another.translate(bad) == nullptr && another.store.stats().failures == 1, "another process tries again: failures are not on disk");
 }
