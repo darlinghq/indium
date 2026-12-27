@@ -250,7 +250,7 @@ namespace Indium {
 		void removeShadowBuffer(PrivateBuffer* buffer);
 		/** For tests: when set, newBufferNoCopy() acts as if the device could not import host memory. */
 		void setBufferNoCopyImportDisabled(bool disabled) { _bufferNoCopyImportDisabled = disabled; }
-		virtual std::shared_ptr<Library> newLibrary(const void* data, size_t length, std::string* errorMessage) override;
+		virtual std::shared_ptr<Library> newLibrary(const void* data, size_t length, std::string* errorMessage = nullptr) override;
 		virtual std::shared_ptr<Library> newLibrary(const void* spirv, size_t length, const LibraryReflection& reflection, std::string* errorMessage = nullptr) override;
 		virtual std::shared_ptr<Texture> newTexture(const TextureDescriptor& descriptor) override;
 		virtual std::shared_ptr<Heap> newHeap(const HeapDescriptor& descriptor) override;
