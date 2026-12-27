@@ -261,6 +261,10 @@ namespace {
 				functionInfo.functionConstants.push_back(std::move(converted));
 			}
 
+			for (const auto& argument: info.threadgroupArguments) {
+				functionInfo.threadgroupArguments.push_back(Indium::ThreadgroupArgumentInfo { argument.index, argument.specializationID, argument.elementSize });
+			}
+
 			functionInfo.maxTotalThreadsPerThreadgroup = info.maxTotalThreadsPerThreadgroup;
 		}
 

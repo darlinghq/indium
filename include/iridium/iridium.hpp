@@ -184,6 +184,20 @@ namespace Iridium {
 		};
 		std::vector<StageInterfaceField> stageInterface;
 
+		/**
+		 * A threadgroup memory argument of a kernel ([[threadgroup(n)]] in MSL), which is a Workgroup array whose
+		 * length is a specialization constant. It is not one of the function's bindings.
+		 */
+		struct ThreadgroupArgumentInfo {
+			/** The Metal threadgroup memory index. */
+			size_t index = 0;
+			/** The SpecId of the array's length: a 32-bit unsigned integer. */
+			uint32_t specializationID = 0;
+			/** The size of one element of the array in bytes, as Metal lays it out. */
+			size_t elementSize = 0;
+		};
+		std::vector<ThreadgroupArgumentInfo> threadgroupArguments;
+
 		/** For a kernel: the most threads a threadgroup may have, as the module declares it, or 0 when it declares none. */
 		size_t maxTotalThreadsPerThreadgroup = 0;
 

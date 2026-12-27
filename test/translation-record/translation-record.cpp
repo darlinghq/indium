@@ -98,6 +98,8 @@ Indium::TranslationCache::Entry handMade() {
 
 	FunctionInfo kernel;
 	kernel.type = FunctionType::Kernel;
+	kernel.threadgroupArguments.push_back(FunctionInfo::ThreadgroupArgumentInfo { 3, 21, 16 });
+	kernel.threadgroupArguments.push_back(FunctionInfo::ThreadgroupArgumentInfo { 0, 18, 4 });
 	entry.outputInfo.functionInfos["a_kernel"] = kernel;
 	return entry;
 }
@@ -133,6 +135,9 @@ void testHandMade() {
 		vertex.arguments[0].alignment == 16 && vertex.arguments[0].members.size() == 2 && vertex.arguments[0].members[1].name == "count" &&
 		vertex.arguments[0].members[1].offset == 48, "arguments and their members");
 	report(vertex.stageInterface.size() == 2 && vertex.stageInterface[1].name == "uv" && vertex.stageInterface[1].type == "Dv2_f" && vertex.stageInterface[1].location == 3 && vertex.stageInterface[0].name == "position", "stage interface");
+	const auto& threadgroupArguments = decoded.outputInfo.functionInfos.at("a_kernel").threadgroupArguments;
+	report(threadgroupArguments.size() == 2 && threadgroupArguments[0].index == 3 && threadgroupArguments[0].specializationID == 21 &&
+		threadgroupArguments[0].elementSize == 16 && threadgroupArguments[1].index == 0 && vertex.threadgroupArguments.empty(), "threadgroup memory arguments");
 	report(vertex.maxTotalThreadsPerThreadgroup == 1024 && vertex.stageInRegionSpecializationIDs && (*vertex.stageInRegionSpecializationIDs)[5] == 6, "thread limit and stage-in region");
 	report(!decoded.outputInfo.functionInfos.at("a_kernel").stageInRegionSpecializationIDs && decoded.outputInfo.functionInfos.size() == 2, "an absent stage-in region stays absent");
 	report(vertex.textureFlags && vertex.textureFlags->pushConstantOffset == 32 && vertex.textureFlags->pushConstantSize == 48 && vertex.textureFlags->nullMaskOffset == 36 &&
