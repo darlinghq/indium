@@ -284,8 +284,15 @@ void write(Writer& out, const Iridium::FunctionInfo::StageInterfaceField& value)
 	out.u32(location);
 }
 
+void write(Writer& out, const Iridium::FunctionInfo::ThreadgroupArgumentInfo& value) {
+	const auto& [index, specializationID, elementSize] = value;
+	out.u64(index);
+	out.u32(specializationID);
+	out.u64(elementSize);
+}
+
 void write(Writer& out, const Iridium::FunctionInfo& value) {
-	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions, callsThroughAddresses, usesResourceHeap, textureFlags] = value;
+	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, threadgroupArguments, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions, callsThroughAddresses, usesResourceHeap, textureFlags] = value;
 	out.enumerator(type);
 	out.u32(static_cast<uint32_t>(functionConstants.size()));
 	for (const auto& item: functionConstants) {
@@ -305,6 +312,10 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 	}
 	out.u32(static_cast<uint32_t>(stageInterface.size()));
 	for (const auto& item: stageInterface) {
+		write(out, item);
+	}
+	out.u32(static_cast<uint32_t>(threadgroupArguments.size()));
+	for (const auto& item: threadgroupArguments) {
 		write(out, item);
 	}
 	out.u64(maxTotalThreadsPerThreadgroup);
@@ -358,7 +369,8 @@ constexpr size_t minEmbeddedSamplerBytes = 3 + 2 + 1 + 1 + 1 + 1 + 1 + 4 + 4;
 constexpr size_t minMemberBytes = 8 + 4 + 4;
 constexpr size_t minStageInterfaceFieldBytes = 4 + 4 + 4;
 constexpr size_t minArgumentBytes = 1 + 8 + 4 + 4 + 8 + 8 + 4;
-constexpr size_t minFunctionBytes = 1 + 5 * 4 + 8 + 1 + 1 + 4 + 1 + 1 + 1;
+constexpr size_t minThreadgroupArgumentBytes = 8 + 4 + 8;
+constexpr size_t minFunctionBytes = 1 + 6 * 4 + 8 + 1 + 1 + 4 + 1 + 1 + 1;
 
 void read(Reader& in, Iridium::FunctionConstantInfo& value) {
 	value.name = in.string();
@@ -412,6 +424,12 @@ void read(Reader& in, Iridium::FunctionInfo::StageInterfaceField& value) {
 	value.location = in.u32();
 }
 
+void read(Reader& in, Iridium::FunctionInfo::ThreadgroupArgumentInfo& value) {
+	value.index = in.size();
+	value.specializationID = in.u32();
+	value.elementSize = in.size();
+}
+
 void read(Reader& in, Iridium::ArgumentInfo& value) {
 	value.type = in.enumerator<Iridium::BindingType>();
 	value.index = in.size();
@@ -440,6 +458,7 @@ void read(Reader& in, Iridium::FunctionInfo& value) {
 	readList(in, value.embeddedSamplers, minEmbeddedSamplerBytes);
 	readList(in, value.arguments, minArgumentBytes);
 	readList(in, value.stageInterface, minStageInterfaceFieldBytes);
+	readList(in, value.threadgroupArguments, minThreadgroupArgumentBytes);
 	value.maxTotalThreadsPerThreadgroup = in.size();
 	if (in.boolean()) {
 		std::array<uint32_t, 6> ids;

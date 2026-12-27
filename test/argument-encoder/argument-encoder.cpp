@@ -251,16 +251,34 @@ int main() {
 			refuses("a member with no elements is refused", "no elements", [](Indium::FunctionReflection& function) {
 				function.argumentBuffers[0].members[0].arrayLength = 0;
 			});
-			refuses("an array of more sampled images than the device has descriptors for is refused, naming the limit", "maxPerStageDescriptorSampledImages", [](Indium::FunctionReflection& function) {
-				auto& members = function.argumentBuffers[0].members;
+			// the device's limits only matter to a pipeline: a library may have functions that are never used
+			{
+				auto large = reflection;
+				auto& argumentBuffer = large.functions.at("sampleThrough").argumentBuffers[0];
+				auto& members = argumentBuffer.members;
 				members[0].arrayLength = 1u << 30;
 				const size_t shift = (size_t(1) << 30) * 8 - 8;
-				function.argumentBuffers[0].encodedLength += shift;
+				argumentBuffer.encodedLength += shift;
 				for (size_t i = 1; i < members.size(); ++i) {
 					members[i].id += (1u << 30);
 					members[i].offset += shift;
 				}
-			});
+				std::string message;
+				auto largeLibrary = device->newLibrary(args_spv, args_spv_len, large, &message);
+				report(largeLibrary != nullptr, "a library with an array of more sampled images than the device has descriptors for is accepted");
+				message.clear();
+				if (largeLibrary) {
+					try {
+						device->newComputePipelineState(largeLibrary->newFunction("sampleThrough"));
+					} catch (const std::exception& exception) {
+						message = exception.what();
+					}
+				}
+				report(message.find("maxPerStageDescriptorSampledImages") != std::string::npos, "a pipeline of its function is refused, naming the limit");
+				if (message.find("maxPerStageDescriptorSampledImages") == std::string::npos) {
+					std::printf("  message: '%s'\n", message.c_str());
+				}
+			}
 			refuses("a buffer without an address block member next to pointer members is refused", "has to say which member of the address block", [](Indium::FunctionReflection& function) {
 				function.bindings[0].addressBlockMember.reset();
 			});

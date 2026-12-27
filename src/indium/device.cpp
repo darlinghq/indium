@@ -62,6 +62,7 @@ namespace {
 			default: result.kind = Indium::ArgumentKind::Buffer; break;
 		}
 		result.index = argument.index;
+		result.arrayLength = 1;
 		result.name = argument.name;
 		result.typeName = argument.typeName;
 		result.size = argument.size;
@@ -99,7 +100,7 @@ namespace {
 
 		bool textureArrays = false;
 		for (const auto& binding: function.bindings) {
-			if (binding.arrayLength > 1) {
+			if (binding.resourceArray || binding.arrayLength > 1) {
 				textureArrays = textureArrays || binding.type == BindingType::Texture;
 				require(Feature::PartiallyBoundDescriptors, "descriptorBindingPartiallyBound",
 					"an array of " + std::to_string(binding.arrayLength) + (binding.type == BindingType::Sampler ? " samplers" : " textures") + " at index " + std::to_string(binding.index));
@@ -205,6 +206,7 @@ namespace {
 				descriptor.arraySize = binding.arraySize;
 				descriptor.pixelSampled = binding.pixelSampled;
 				descriptor.arrayLength = binding.arrayLength;
+				descriptor.resourceArray = binding.arrayLength > 1;
 
 				functionInfo.bindings.push_back(descriptor);
 			}
@@ -259,6 +261,10 @@ namespace {
 				converted.definedSpecializationID = constant.definedSpecializationID;
 				converted.componentSpecializationIDs = constant.componentSpecializationIDs;
 				functionInfo.functionConstants.push_back(std::move(converted));
+			}
+
+			for (const auto& argument: info.threadgroupArguments) {
+				functionInfo.threadgroupArguments.push_back(Indium::ThreadgroupArgumentInfo { argument.index, argument.specializationID, argument.elementSize });
 			}
 
 			functionInfo.maxTotalThreadsPerThreadgroup = info.maxTotalThreadsPerThreadgroup;
@@ -1721,7 +1727,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 			if (binding.arrayLength == 0) {
 				return fail("function '" + name + "' has a binding that is an array of no elements");
 			}
-			if (binding.arrayLength > 1 && ((binding.type != BindingType::Texture && binding.type != BindingType::Sampler)
+			if ((binding.resourceArray || binding.arrayLength > 1) && ((binding.type != BindingType::Texture && binding.type != BindingType::Sampler)
 				|| binding.index > std::numeric_limits<size_t>::max() - binding.arrayLength)) {
 				return fail("function '" + name + "' has an array of " + std::to_string(binding.arrayLength) + " at index " + std::to_string(binding.index) + ", which is not one of textures or samplers");
 			}
@@ -1878,9 +1884,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				}
 			}
 
-			if (auto reason = unsupportedResourceArrays(*this, functionInfo, name, *spirvScan); !reason.empty()) {
-				return fail(reason);
-			}
+			functionInfo.resourceArrayUnavailableReason = unsupportedResourceArrays(*this, functionInfo, name, *spirvScan);
 		}
 
 		functionInfo.embeddedSamplers = functionReflection.embeddedSamplers;
@@ -1914,7 +1918,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 						// not as one of the images a fetch reads it through, so the bindings that do not fetch go first.
 						std::vector<const BindingDescriptor*> candidates;
 						for (const auto& binding: functionReflection.bindings) {
-							if (binding.type == BindingType::Texture && binding.index == resolved.index && binding.arrayLength == 1) {
+							if (binding.type == BindingType::Texture && binding.index == resolved.index) {
 								candidates.push_back(&binding);
 							}
 						}

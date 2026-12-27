@@ -51,6 +51,11 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 	checkRenderLinkedFunctions(descriptor.fragmentFunction, descriptor.fragmentLinkedFunctions);
 	_vertexLinkedFunctions = descriptor.vertexLinkedFunctions;
 	_fragmentLinkedFunctions = descriptor.fragmentLinkedFunctions;
+	for (const auto& function: { _vertexFunction, _fragmentFunction }) {
+		if (function && !function->functionInfo().resourceArrayUnavailableReason.empty()) {
+			throw std::invalid_argument(function->functionInfo().resourceArrayUnavailableReason);
+		}
+	}
 	if (_fragmentFunction && _fragmentFunction->functionInfo().writesStencilUnsupported) {
 		throw std::runtime_error("The fragment function writes the stencil reference, which this device cannot do (it has no VK_EXT_shader_stencil_export)");
 	}

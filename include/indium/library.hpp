@@ -50,6 +50,8 @@ namespace Indium {
 		size_t size = 0;
 		size_t alignment = 0;
 		std::vector<ArgumentMemberInfo> members;
+		/** The number of consecutive argument-table indices of a texture or sampler array. */
+		size_t arrayLength = 1;
 	};
 
 	/**
@@ -139,10 +141,12 @@ namespace Indium {
 
 		/**
 		 * Only meaningful for BindingType::Texture and BindingType::Sampler: the number of consecutive Metal indices the
-		 * argument takes, from `index` on: more than one for an array of textures or samplers. The binding has
+		 * argument takes, from `index` on. The binding has
 		 * `arraySize` descriptors for each, those of the element at `index` first.
 		 */
 		uint32_t arrayLength = 1;
+		/** Whether the source argument is an array, including an array with one element. */
+		bool resourceArray = false;
 
 		/**
 		 * Only meaningful for BindingType::Buffer: the member of the address block (the uniform buffer at descriptor

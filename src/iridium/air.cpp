@@ -1623,6 +1623,9 @@ static bool isSimdgroupMatrixType(LLVMTypeRef type) {
 // The internal function a thread_elements() access of a matrix becomes (see lowerSimdgroupMatrixMemory).
 static constexpr std::string_view simdgroupMatrixThreadElement = "iridium.simdgroup_matrix_thread_element";
 
+// the last index of Metal's threadgroup memory argument table
+static constexpr size_t maxThreadgroupArgumentIndex = 30;
+
 // Rewrites the simdgroup matrix loads and stores of `function` into accesses of each element, which are translated
 // like any other access through their pointer (device, constant, threadgroup or thread memory alike):
 // air.simdgroup_matrix_8x8_load(pointer, size, strides, origin) and ..._store(matrix, pointer, size, strides, origin)
@@ -2099,11 +2102,13 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 	keepReinterpretedStorageAsWords(_module.get(), _function);
 
 	bindProgramScopeResources();
+	// once: it would take the elements its own stores extract for thread_elements()
+	lowerSimdgroupMatrixMemory(_module.get(), _function);
+	lowerThreadgroupArguments();
 	forwardAggregateMembers(_function);
 	choosePointerPhis(_module.get(), _function);
 	selectAtUses(_module.get(), _function);
 	foldNullTextures(_function);
-	lowerSimdgroupMatrixMemory(_module.get(), _function);
 };
 
 
@@ -3250,10 +3255,61 @@ public:
 		DynamicLLVM::LLVMDisposeBuilder(_builder);
 	}
 
+	// Chooses what a kernel's threadgroup memory argument is an array of, and moves its uses to `global`, a variable in
+	// threadgroup memory that stands for it. The argument is a bare address: how the function reaches the memory says what
+	// it holds. An element type that every use agrees with is kept. Otherwise the memory is an array of the narrowest
+	// integers that are accessed, and wider accesses are made of several. (They cannot be the 32-bit words of the other
+	// variables: a part of a word would be stored by reading and writing the whole of it, while another thread of the
+	// threadgroup may store the rest of it.) `declared` is the type the source gives the elements, or nullptr. Returns the
+	// element type.
+	LLVMTypeRef placeThreadgroupArgument(LLVMValueRef argument, LLVMValueRef global, LLVMTypeRef declared) {
+		std::vector<LLVMTypeRef> candidates;
+		collectElementTypes(argument, candidates);
+		if (declared) {
+			candidates.push_back(declared);
+		}
+		_exact = true;
+		LLVMTypeRef element = nullptr;
+		for (auto candidate: candidates) {
+			auto size = sizeOf(candidate);
+			if (size != 0 && !needsWords(argument, DynamicLLVM::LLVMArrayType(candidate, static_cast<unsigned>(threadgroupMemoryBound / size + 1)))) {
+				element = candidate;
+				break;
+			}
+		}
+		_exact = false;
+		_unit = 4;
+		_atomics = false;
+		if (!element && !candidates.empty() && canConvert(argument, true) && (!_atomics || _unit == 4)) {
+			element = DynamicLLVM::LLVMIntTypeInContext(_context, _unit * 8);
+			_words = global;
+			_wordsType = nullptr;
+			_builder = DynamicLLVM::LLVMCreateBuilderInContext(_context);
+			convertUses(argument, number(0, _int64));
+			DynamicLLVM::LLVMDisposeBuilder(_builder);
+			_builder = nullptr;
+			return element;
+		}
+		DynamicLLVM::LLVMReplaceAllUsesWith(argument, global);
+		// a use that the element type has no translation for is reported where it is translated
+		return element ? element : !candidates.empty() ? candidates.front() : _int32;
+	}
+
+	// What the translation takes the threadgroup memory of an argument to hold at most, in bytes: the length is only
+	// known when a dispatch is encoded.
+	static constexpr uint64_t threadgroupMemoryBound = 1 << 20;
+
 private:
 	LLVMModuleRef _module;
 	LLVMContextRef _context;
 	LLVMTargetDataRef _layout;
+	// the size of the integers that words are, in bytes
+	unsigned _unit = 4;
+	// whether canConvert() found atomic functions
+	bool _atomics = false;
+	// whether needsWords() also asks for loads and stores of exactly the types that are there, and for steps of exactly
+	// the elements that are stepped over
+	bool _exact = false;
 	LLVMTypeRef _int32;
 	LLVMTypeRef _int64;
 	LLVMBuilderRef _builder = nullptr;
@@ -3310,6 +3366,77 @@ private:
 		return type;
 	}
 
+	// Whether a value of type `accessed` is the whole of `type` or of its first member or element.
+	static bool startsWith(LLVMTypeRef type, LLVMTypeRef accessed) {
+		while (type && type != accessed) {
+			type = firstPart(type);
+		}
+		return type;
+	}
+
+	// The types that the memory at `address` may be an array of: what is stepped over, then what is loaded and stored.
+	void collectElementTypes(LLVMValueRef address, std::vector<LLVMTypeRef>& types) {
+		std::vector<LLVMTypeRef> accessed;
+		auto add = [](std::vector<LLVMTypeRef>& to, LLVMTypeRef type) {
+			if (std::find(to.begin(), to.end(), type) == to.end()) {
+				to.push_back(type);
+			}
+		};
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(address); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			switch (opcodeOf(user)) {
+				case LLVMBitCast:
+					collectElementTypes(user, types);
+					break;
+				case LLVMGetElementPtr: {
+					auto stepped = DynamicLLVM::LLVMGetGEPSourceElementType(user);
+					// the compiler also writes a constant offset as a number of bytes, whatever is there
+					if (DynamicLLVM::LLVMGetNumOperands(user) == 2 && isByte(stepped) && DynamicLLVM::LLVMIsAConstantInt(DynamicLLVM::LLVMGetOperand(user, 1))) {
+						collectElementTypes(user, accessed);
+					} else {
+						add(types, stepped);
+					}
+				} break;
+				case LLVMLoad:
+					add(accessed, DynamicLLVM::LLVMTypeOf(user));
+					break;
+				case LLVMStore:
+					if (DynamicLLVM::LLVMGetOperand(user, 1) == address) {
+						add(accessed, DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(user, 0)));
+					}
+					break;
+				case LLVMCall:
+					if (auto number = atomicNumber(user)) {
+						add(accessed, number);
+					}
+					break;
+				default:
+					break;
+			}
+		}
+		for (auto type: accessed) {
+			add(types, type);
+		}
+	}
+
+	static bool isByte(LLVMTypeRef type) {
+		return DynamicLLVM::LLVMGetTypeKind(type) == LLVMIntegerTypeKind && DynamicLLVM::LLVMGetIntTypeWidth(type) == 8;
+	}
+
+	// The type of the number in threadgroup memory that a call works on when it is one of the atomic functions
+	// (air.atomic.local.<operation>...<type>), or nullptr.
+	LLVMTypeRef atomicNumber(LLVMValueRef call) {
+		auto callee = DynamicLLVM::LLVMGetCalledValue(call);
+		size_t length = 0;
+		auto text = callee && DynamicLLVM::LLVMGetValueKind(callee) == LLVMFunctionValueKind ? DynamicLLVM::LLVMGetValueName2(callee, &length) : nullptr;
+		std::string_view name(text ? text : "", text ? length : 0);
+		if (name.substr(0, 17) != "air.atomic.local.") {
+			return nullptr;
+		}
+		auto type = name.substr(name.rfind('.') + 1);
+		return type == "i32" ? _int32 : type == "f32" ? DynamicLLVM::LLVMFloatTypeInContext(_context) : nullptr;
+	}
+
 	static bool hasElements(LLVMTypeRef type) {
 		auto kind = DynamicLLVM::LLVMGetTypeKind(type);
 		return kind == LLVMArrayTypeKind || kind == LLVMVectorTypeKind;
@@ -3324,13 +3451,26 @@ private:
 			if (opcodeOf(user) == LLVMBitCast && needsWords(user, type, element)) {
 				return true;
 			}
+			if (_exact) {
+				LLVMTypeRef accessed = nullptr;
+				if (opcodeOf(user) == LLVMLoad) {
+					accessed = DynamicLLVM::LLVMTypeOf(user);
+				} else if (opcodeOf(user) == LLVMStore) {
+					accessed = DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(user, 0));
+				} else if (opcodeOf(user) == LLVMCall) {
+					accessed = atomicNumber(user);
+				}
+				if (accessed && !startsWith(type, accessed)) {
+					return true;
+				}
+			}
 			if (opcodeOf(user) != LLVMGetElementPtr) {
 				continue;
 			}
 			auto sourceType = DynamicLLVM::LLVMGetGEPSourceElementType(user);
 			auto first = DynamicLLVM::LLVMGetOperand(user, 1);
 			int operands = DynamicLLVM::LLVMGetNumOperands(user);
-			bool bytes = DynamicLLVM::LLVMGetTypeKind(sourceType) == LLVMIntegerTypeKind && DynamicLLVM::LLVMGetIntTypeWidth(sourceType) == 8;
+			bool bytes = isByte(sourceType);
 			auto target = type;
 			bool targetIsElement = element;
 			if (bytes && operands == 2 && type != sourceType) {
@@ -3363,8 +3503,18 @@ private:
 				if (steps && !targetIsElement) {
 					return true;
 				}
+				// a step may lead out of an element's own parts into the next element
+				if (steps && _exact && target != type && (element || target != firstPart(type))) {
+					return true;
+				}
 				for (int i = 2; i < operands; ++i) {
 					auto index = DynamicLLVM::LLVMGetOperand(user, i);
+					// The compiler steps through an array of vectors by an index of a component of the first one too,
+					// when the source reads the array as one of scalars.
+					if (_exact && DynamicLLVM::LLVMGetTypeKind(target) == LLVMVectorTypeKind &&
+						(!DynamicLLVM::LLVMIsAConstantInt(index) || DynamicLLVM::LLVMConstIntGetZExtValue(index) >= DynamicLLVM::LLVMGetVectorSize(target))) {
+						return true;
+					}
 					targetIsElement = hasElements(target);
 					target = DynamicLLVM::LLVMGetTypeKind(target) == LLVMStructTypeKind
 						? DynamicLLVM::LLVMStructGetTypeAtIndex(target, DynamicLLVM::LLVMConstIntGetZExtValue(index))
@@ -3408,34 +3558,48 @@ private:
 		return name && std::string_view(name, length).substr(0, 14) == "llvm.lifetime.";
 	}
 
-	bool canConvert(LLVMValueRef address) {
+	// `threadgroup` is for threadgroup memory: the unit becomes as narrow as the narrowest number that is accessed, and
+	// atomic functions can be used on the units.
+	bool canConvert(LLVMValueRef address, bool threadgroup = false) {
+		auto access = [&](LLVMTypeRef type, uint64_t alignment) {
+			if (!isNumbers(type)) {
+				return false;
+			}
+			if (threadgroup) {
+				auto width = numberWidth(DynamicLLVM::LLVMGetTypeKind(type) == LLVMVectorTypeKind ? DynamicLLVM::LLVMGetElementType(type) : type) / 8;
+				_unit = static_cast<unsigned>(std::min<uint64_t>({ _unit, width, alignment ? alignment : width }));
+			}
+			return true;
+		};
 		for (auto use = DynamicLLVM::LLVMGetFirstUse(address); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
 			auto user = DynamicLLVM::LLVMGetUser(use);
 			switch (opcodeOf(user)) {
 				case LLVMGetElementPtr:
-					if (DynamicLLVM::LLVMGetOperand(user, 0) != address || !canConvert(user)) {
+					if (DynamicLLVM::LLVMGetOperand(user, 0) != address || !canConvert(user, threadgroup)) {
 						return false;
 					}
 					break;
 				case LLVMBitCast:
 					// from a pointer to a pointer: the same address
-					if (!canConvert(user)) {
+					if (!canConvert(user, threadgroup)) {
 						return false;
 					}
 					break;
 				case LLVMLoad:
-					if (DynamicLLVM::LLVMGetVolatile(user) || !isNumbers(DynamicLLVM::LLVMTypeOf(user))) {
+					if ((DynamicLLVM::LLVMGetVolatile(user) && !threadgroup) || !access(DynamicLLVM::LLVMTypeOf(user), DynamicLLVM::LLVMGetAlignment(user))) {
 						return false;
 					}
 					break;
 				case LLVMStore: {
 					auto value = DynamicLLVM::LLVMGetOperand(user, 0);
-					if (value == address || DynamicLLVM::LLVMGetVolatile(user) || !isNumbers(DynamicLLVM::LLVMTypeOf(value))) {
+					if (value == address || (DynamicLLVM::LLVMGetVolatile(user) && !threadgroup) || !access(DynamicLLVM::LLVMTypeOf(value), DynamicLLVM::LLVMGetAlignment(user))) {
 						return false;
 					}
 				} break;
 				default:
-					if (!isLifetimeMarker(user)) {
+					if (threadgroup && opcodeOf(user) == LLVMCall && atomicNumber(user) && DynamicLLVM::LLVMGetOperand(user, 0) == address) {
+						_atomics = true;
+					} else if (!isLifetimeMarker(user)) {
 						return false;
 					}
 			}
@@ -3458,18 +3622,26 @@ private:
 
 	// The address of the word that holds the byte at `offset`.
 	LLVMValueRef wordAt(LLVMValueRef offset) {
-		LLVMValueRef indices[] = { number(0, _int64), DynamicLLVM::LLVMBuildLShr(_builder, offset, number(2, _int64), "") };
+		LLVMValueRef indices[] = { number(0, _int64), DynamicLLVM::LLVMBuildLShr(_builder, offset, number(_unit == 4 ? 2 : _unit == 2 ? 1 : 0, _int64), "") };
+		if (!_wordsType) {
+			// the length of threadgroup memory is not part of the variable's type
+			return DynamicLLVM::LLVMBuildGEP2(_builder, wordType(), _words, &indices[1], 1, "");
+		}
 		return DynamicLLVM::LLVMBuildGEP2(_builder, _wordsType, _words, indices, 2, "");
 	}
 
+	LLVMTypeRef wordType() {
+		return DynamicLLVM::LLVMIntTypeInContext(_context, _unit * 8);
+	}
+
 	LLVMValueRef loadWord(LLVMValueRef offset) {
-		auto word = DynamicLLVM::LLVMBuildLoad2(_builder, _int32, wordAt(offset), "");
-		DynamicLLVM::LLVMSetAlignment(word, 4);
+		auto word = DynamicLLVM::LLVMBuildLoad2(_builder, wordType(), wordAt(offset), "");
+		DynamicLLVM::LLVMSetAlignment(word, _unit);
 		return word;
 	}
 
 	void storeWord(LLVMValueRef offset, LLVMValueRef word) {
-		DynamicLLVM::LLVMSetAlignment(DynamicLLVM::LLVMBuildStore(_builder, word, wordAt(offset)), 4);
+		DynamicLLVM::LLVMSetAlignment(DynamicLLVM::LLVMBuildStore(_builder, word, wordAt(offset)), _unit);
 	}
 
 	// How far the byte at `offset` is shifted in its word.
@@ -3482,10 +3654,10 @@ private:
 	// two words is put together from halves.
 	LLVMValueRef loadInteger(LLVMValueRef offset, unsigned bytes, uint64_t alignment) {
 		auto type = DynamicLLVM::LLVMIntTypeInContext(_context, bytes * 8);
-		if (bytes == 4 && alignment >= 4) {
+		if (bytes == _unit && alignment >= _unit) {
 			return loadWord(offset);
 		}
-		if (bytes == 1 || (bytes == 2 && alignment >= 2)) {
+		if (bytes < _unit && (bytes == 1 || alignment >= 2)) {
 			return DynamicLLVM::LLVMBuildTrunc(_builder, DynamicLLVM::LLVMBuildLShr(_builder, loadWord(offset), shiftAt(offset), ""), type, "");
 		}
 		auto half = bytes / 2;
@@ -3495,11 +3667,11 @@ private:
 	}
 
 	void storeInteger(LLVMValueRef offset, LLVMValueRef value, unsigned bytes, uint64_t alignment) {
-		if (bytes == 4 && alignment >= 4) {
+		if (bytes == _unit && alignment >= _unit) {
 			storeWord(offset, value);
 			return;
 		}
-		if (bytes == 1 || (bytes == 2 && alignment >= 2)) {
+		if (bytes < _unit && (bytes == 1 || alignment >= 2)) {
 			auto shift = shiftAt(offset);
 			auto taken = DynamicLLVM::LLVMBuildShl(_builder, number(bytes == 1 ? 0xff : 0xffff, _int32), shift, "");
 			auto kept = DynamicLLVM::LLVMBuildAnd(_builder, loadWord(offset), DynamicLLVM::LLVMBuildXor(_builder, taken, number(0xffffffff, _int32), ""), "");
@@ -3612,7 +3784,12 @@ private:
 					convertStore(user, offset);
 					break;
 				default:
-					// a lifetime marker
+					if (opcodeOf(user) == LLVMCall && atomicNumber(user)) {
+						// it stays, and works on the word itself
+						DynamicLLVM::LLVMSetOperand(user, 0, wordAt(offset));
+						instruction = false;
+					}
+					// anything else is a lifetime marker
 					break;
 			}
 			if (instruction) {
@@ -3702,6 +3879,89 @@ static void keepReinterpretedStorageAsWords(LLVMModuleRef module, LLVMValueRef f
 	StorageAsWords(module).run(function);
 }
 
+// The type of the elements of a buffer or threadgroup memory argument, by the name of the type in its description; nullptr
+// when it is none of the usual ones.
+static LLVMTypeRef declaredElementType(LLVMModuleRef module, LLVMValueRef parameterOperand) {
+	auto nameNode = findAIMDValue(parameterOperand, "air.arg_type_name");
+	if (!nameNode || !DynamicLLVM::LLVMIsAMDString(nameNode)) {
+		return nullptr;
+	}
+	auto context = DynamicLLVM::LLVMGetModuleContext(module);
+	auto name = llvmMDStringToStringView(nameNode);
+	std::string_view base;
+	size_t count = 0, rows = 1;
+	if (splitMetalTypeName(name, base, count, &rows) && rows == 1 && name.substr(0, 7) != "packed_") {
+		LLVMTypeRef scalar = nullptr;
+		if (base == "float") {
+			scalar = DynamicLLVM::LLVMFloatTypeInContext(context);
+		} else if (base == "half") {
+			scalar = DynamicLLVM::LLVMHalfTypeInContext(context);
+		} else if (base == "int" || base == "uint") {
+			scalar = DynamicLLVM::LLVMInt32TypeInContext(context);
+		} else if (base == "short" || base == "ushort") {
+			scalar = DynamicLLVM::LLVMIntTypeInContext(context, 16);
+		} else if (base == "char" || base == "uchar") {
+			scalar = DynamicLLVM::LLVMIntTypeInContext(context, 8);
+		} else if (base == "long" || base == "ulong") {
+			scalar = DynamicLLVM::LLVMInt64TypeInContext(context);
+		}
+		if (scalar) {
+			return count == 1 ? scalar : DynamicLLVM::LLVMVectorType(scalar, static_cast<unsigned>(count));
+		}
+	}
+	return DynamicLLVM::LLVMGetTypeByName(module, ("struct." + std::string(name)).c_str());
+}
+
+// A threadgroup memory argument of a kernel (threadgroup T* [[threadgroup(n)]] in MSL) is described like a buffer, but
+// points into address space 3: it has no address that Vulkan could pass. Each becomes a global in that address space,
+// which stands for memory whose length is only known at a dispatch, so that it is translated like the threadgroup
+// variables a kernel declares. analyze() declares it as an array sized by a specialization constant.
+void Iridium::AIR::Function::lowerThreadgroupArguments() {
+	auto module = _module.get();
+	LLVMValueRef parameters = nullptr;
+	std::vector<LLVMValueRef> entries(DynamicLLVM::LLVMGetNamedMetadataNumOperands(module, "air.kernel"));
+	DynamicLLVM::LLVMGetNamedMetadataOperands(module, "air.kernel", entries.data());
+	for (auto entry: entries) {
+		std::vector<LLVMValueRef> info(DynamicLLVM::LLVMGetMDNodeNumOperands(entry));
+		DynamicLLVM::LLVMGetMDNodeOperands(entry, info.data());
+		if (info.size() >= 3 && info[0] == _function && info[2]) {
+			parameters = info[2];
+		}
+	}
+	if (!parameters) {
+		return;
+	}
+	std::vector<LLVMValueRef> descriptions(DynamicLLVM::LLVMGetMDNodeNumOperands(parameters));
+	DynamicLLVM::LLVMGetMDNodeOperands(parameters, descriptions.data());
+	auto layout = DynamicLLVM::LLVMGetModuleDataLayout(module);
+	auto parameterCount = DynamicLLVM::LLVMCountParams(_function);
+
+	for (size_t i = 0; i < descriptions.size() && i < parameterCount; ++i) {
+		auto parameter = DynamicLLVM::LLVMGetParam(_function, static_cast<unsigned>(i));
+		auto type = DynamicLLVM::LLVMTypeOf(parameter);
+		if (DynamicLLVM::LLVMGetTypeKind(type) != LLVMPointerTypeKind || DynamicLLVM::LLVMGetPointerAddressSpace(type) != 3) {
+			continue;
+		}
+		auto indexNode = findAIMDValue(descriptions[i], "air.location_index");
+		if (!indexNode || !DynamicLLVM::LLVMIsAConstantInt(indexNode)) {
+			throw ImpossibleResultID("threadgroup memory argument has no air.location_index");
+		}
+		ThreadgroupArgument argument {};
+		argument.parameter = i;
+		argument.index = DynamicLLVM::LLVMConstIntGetZExtValue(indexNode);
+		if (argument.index > maxThreadgroupArgumentIndex) {
+			throw ImpossibleResultID("threadgroup memory argument index out of range");
+		}
+		argument.global = DynamicLLVM::LLVMAddGlobalInAddressSpace(module, DynamicLLVM::LLVMInt32TypeInContext(_context.get()), "", 3);
+		argument.elementType = StorageAsWords(module).placeThreadgroupArgument(parameter, argument.global, declaredElementType(module, descriptions[i]));
+		argument.elementSize = DynamicLLVM::LLVMABISizeOfType(layout, argument.elementType);
+		if (argument.elementSize == 0) {
+			throw ImpossibleResultID("threadgroup memory argument with elements of no size");
+		}
+		_threadgroupArguments.push_back(argument);
+	}
+}
+
 // The access chain from a local variable or global constant to what a getelementptr (or a chain of them) points at.
 // LLVM addresses memory as bytes: a getelementptr may step its pointer by whole objects of its source element type
 // (the first index), and a pointer into an array may be stepped to another element of that array. A local or constant
@@ -3786,6 +4046,11 @@ static LogicalPath logicalGEPPath(Iridium::SPIRV::Builder& builder, LLVMValueRef
 	auto first = DynamicLLVM::LLVMGetOperand(pointer, 1);
 	bool byteStep = DynamicLLVM::LLVMGetTypeKind(llvmSourceType) == LLVMIntegerTypeKind && DynamicLLVM::LLVMGetIntTypeWidth(llvmSourceType) == 8
 		&& DynamicLLVM::LLVMGetNumOperands(pointer) == 2 && path.types.back() != sourceType;
+	if (byteStep) {
+		// from an array of bytes to one of them, which may be a variable one
+		auto object = *builder.reverseLookupType(path.types.back());
+		byteStep = object.backingType != Type::BackingType::Array || object.targetType != sourceType;
+	}
 	if (byteStep) {
 		// a step by a constant number of bytes, as LLVM writes a constant offset: it is followed through the members
 		// and elements of the object to the outermost one that starts at that byte
@@ -7592,6 +7857,9 @@ static constexpr uint32_t firstGridSizeSpecializationID = firstStageInRegionSpec
 // The second to fourth components of a vector function constant with Metal index N have the SpecIds from
 // firstConstantComponentSpecializationID + 3 * N on; they follow the grid size.
 static constexpr uint32_t firstConstantComponentSpecializationID = firstGridSizeSpecializationID + 3;
+// The length of the threadgroup memory argument with Metal index N, in elements, has SpecId
+// firstThreadgroupArgumentSpecializationID + N; they follow the vector components.
+static constexpr uint32_t firstThreadgroupArgumentSpecializationID = firstConstantComponentSpecializationID + 3 * (maxFunctionConstantIndex + 1);
 
 // Whether the function calls the threadgroup barrier, whose threads must all arrive and so cannot leave early.
 static bool hasWorkgroupBarrier(LLVMValueRef function) {
@@ -8181,10 +8449,42 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	// the resources bound at program scope follow the declared parameters
 	parameterOperands.insert(parameterOperands.end(), _programScopeBindings.begin(), _programScopeBindings.end());
 
-	for (auto parameterOperand: parameterOperands) {
-		if (auto argument = airArgumentInfo(parameterOperand)) {
+	auto isThreadgroupArgument = [&](size_t parameter) {
+		return std::any_of(_threadgroupArguments.begin(), _threadgroupArguments.end(), [&](const auto& argument) { return argument.parameter == parameter; });
+	};
+
+	for (size_t i = 0; i < parameterOperands.size(); ++i) {
+		if (isThreadgroupArgument(i)) {
+			// described like a buffer, which it is not
+			continue;
+		}
+		if (auto argument = airArgumentInfo(parameterOperands[i])) {
 			funcInfo.arguments.push_back(std::move(*argument));
 		}
+	}
+
+	// threadgroup memory arguments: arrays whose length is a specialization constant (see lowerThreadgroupArguments)
+	for (const auto& argument: _threadgroupArguments) {
+		if (std::any_of(funcInfo.threadgroupArguments.begin(), funcInfo.threadgroupArguments.end(), [&](const auto& other) { return other.index == argument.index; })) {
+			throw ImpossibleResultID("two threadgroup memory arguments with index " + std::to_string(argument.index));
+		}
+		uint32_t specializationID = firstThreadgroupArgumentSpecializationID + static_cast<uint32_t>(argument.index);
+		SPIRV::ResultID pointerType;
+		{
+			LayoutFreeScope layoutFree(true);
+			auto elementType = llvmTypeToSPIRVType(builder, argument.elementType);
+			auto element = *builder.reverseLookupType(elementType);
+			size_t count = StorageAsWords::threadgroupMemoryBound / argument.elementSize + 1;
+			SPIRV::Type arrayType(SPIRV::Type::ArrayTag {}, elementType, count, argument.elementSize * count, element.alignment);
+			arrayType.layoutFree = true;
+			arrayType.arrayLengthSpecializationID = specializationID;
+			pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Workgroup, builder.declareType(arrayType), 8));
+		}
+		auto variable = builder.addGlobalVariable(pointerType, SPIRV::StorageClass::Workgroup);
+		builder.setResultType(variable, pointerType);
+		builder.associateExistingResultID(variable, reinterpret_cast<uintptr_t>(argument.global));
+		builder.referenceGlobalVariable(variable);
+		funcInfo.threadgroupArguments.push_back({ argument.index, specializationID, argument.elementSize });
 	}
 
 	//
@@ -8318,7 +8618,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		// An argument buffer (air.indirect_buffer) is passed like any other buffer, by its address: the function
 		// reads its members from memory. Constants are inline, a pointer member is an address, and a texture or
 		// sampler member holds the resource's ID, which names it in the resource heap (see heapTexturePointer).
-		if (kind == "air.buffer" || kind == "air.indirect_buffer") {
+		if ((kind == "air.buffer" || kind == "air.indirect_buffer") && !isThreadgroupArgument(i)) {
 			++bufferCount;
 		}
 	}
@@ -8338,7 +8638,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			auto kind = airParameterKind(parameterInfo);
 
-			if (kind == "air.buffer" || kind == "air.indirect_buffer") {
+			if ((kind == "air.buffer" || kind == "air.indirect_buffer") && !isThreadgroupArgument(i)) {
 				auto typeNameNode = findAIMDValue(parameterOperand, "air.arg_type_name");
 				if (!typeNameNode) {
 					throw ImpossibleResultID(std::string(kind) + " descriptor has no air.arg_type_name");
@@ -8398,7 +8698,10 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		auto llparam = DynamicLLVM::LLVMGetParam(_function, i);
 		auto llparamVal = reinterpret_cast<uintptr_t>(llparam);
 
-		if (kind == "air.vertex_id") {
+		if (isThreadgroupArgument(i)) {
+			// nothing uses the parameter itself any more
+			_parameterIDs.push_back(SPIRV::ResultIDInvalid);
+		} else if (kind == "air.vertex_id") {
 			_vertexIDInputIndex = i;
 			auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
 			if (DynamicLLVM::LLVMGetTypeKind(parameterType) != LLVMIntegerTypeKind ||

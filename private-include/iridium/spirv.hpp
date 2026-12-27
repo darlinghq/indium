@@ -319,6 +319,10 @@ namespace Iridium {
 			// ArrayStride decorations) that buffer memory needs, so those are distinct types.
 			bool layoutFree = false;
 
+			// For an array whose length is a specialization constant: its SpecId. The entry count is then only what
+			// the translation takes the array to hold at most.
+			uint32_t arrayLengthSpecializationID = UINT32_MAX;
+
 			// this does NOT need to be considered for equality
 			ResultID arrayLengthID = ResultIDInvalid;
 
@@ -436,6 +440,7 @@ struct std::hash<Iridium::SPIRV::Type> {
 		result = ((result << 1) ^ std::hash<bool>()(type.integerIsSigned)) >> 1;
 		result = ((result << 1) ^ std::hash<size_t>()(type.entryCount)) >> 1;
 		result = ((result << 1) ^ std::hash<bool>()(type.layoutFree)) >> 1;
+		result = ((result << 1) ^ std::hash<uint32_t>()(type.arrayLengthSpecializationID)) >> 1;
 		for (const auto& member: type.structureMembers) {
 			result = ((result << 1) ^ std::hash<Iridium::SPIRV::ResultID>()(member.id)) >> 1;
 			for (const auto& decoration: member.decorations) {
@@ -778,6 +783,8 @@ namespace Iridium {
 
 			DynamicByteWriter _writer;
 			std::unordered_map<Type, ResultID> _typeIDs;
+			// the constants that are the length of arrays sized by a specialization constant, by SpecId
+			std::unordered_map<SpecializationID, ResultID> _arrayLengthConstants;
 			std::unordered_map<ResultID, const Type*> _reverseTypeIDs;
 			ResultID _currentResultID = 1;
 			std::vector<EntryPoint> _entryPoints;

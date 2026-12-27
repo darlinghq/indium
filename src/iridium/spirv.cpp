@@ -31,6 +31,7 @@ bool Iridium::SPIRV::Type::operator==(const Type& other) const {
 		integerIsSigned != other.integerIsSigned ||
 		layoutFree != other.layoutFree ||
 		entryCount != other.entryCount ||
+		arrayLengthSpecializationID != other.arrayLengthSpecializationID ||
 		structureMembers.size() != other.structureMembers.size() ||
 		pointerStorageClass != other.pointerStorageClass ||
 		targetType != other.targetType ||
@@ -119,7 +120,17 @@ Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::declareType(const Type& type) 
 
 	if (typeCopy.backingType == Type::BackingType::Array) {
 		declareType(Type(Type::IntegerTag {}, 32, false));
-		typeCopy.arrayLengthID = reserveResultID();
+		if (typeCopy.arrayLengthSpecializationID == SpecializationIDInvalid) {
+			typeCopy.arrayLengthID = reserveResultID();
+		} else {
+			// a SpecId names one constant of the module, which all the arrays with that length share
+			auto [length, isNew] = _arrayLengthConstants.try_emplace(typeCopy.arrayLengthSpecializationID, ResultIDInvalid);
+			if (isNew) {
+				length->second = reserveResultID();
+				addDecoration(length->second, Decoration { DecorationType::SpecId, { typeCopy.arrayLengthSpecializationID } });
+			}
+			typeCopy.arrayLengthID = length->second;
+		}
 	}
 
 	// One layout per vector, whoever declares it first: LLVM's natural vector
@@ -1216,11 +1227,15 @@ void* Iridium::SPIRV::Builder::finalize(size_t& outputSize) {
 			case Type::BackingType::Array: {
 				auto intTypeInst = Type(Type::IntegerTag {}, 32, false);
 				auto intType = lookupType(intTypeInst);
-				tmp = beginInstruction(Opcode::Constant, _writer);
-				_writer.writeIntegerLE<uint32_t>(intType);
-				_writer.writeIntegerLE<uint32_t>(type.arrayLengthID);
-				_writer.writeIntegerLE<uint32_t>(type.entryCount);
-				endInstruction(std::move(tmp));
+				bool specialized = type.arrayLengthSpecializationID != SpecializationIDInvalid;
+				// (the length of an array sized by a specialization constant may be shared with another one)
+				if (!specialized || emittedTypes.insert(type.arrayLengthID).second) {
+					tmp = beginInstruction(specialized ? Opcode::SpecConstant : Opcode::Constant, _writer);
+					_writer.writeIntegerLE<uint32_t>(intType);
+					_writer.writeIntegerLE<uint32_t>(type.arrayLengthID);
+					_writer.writeIntegerLE<uint32_t>(specialized ? 1 : type.entryCount);
+					endInstruction(std::move(tmp));
+				}
 				tmp = beginInstruction(Opcode::TypeArray, _writer);
 				_writer.writeIntegerLE<uint32_t>(id);
 				_writer.writeIntegerLE<uint32_t>(type.targetType);
