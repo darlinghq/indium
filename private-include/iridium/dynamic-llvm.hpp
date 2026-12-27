@@ -122,6 +122,7 @@ namespace Iridium {
 			_macro(LLVMBuildZExt) \
 			_macro(LLVMBuildSExt) \
 			_macro(LLVMBuildBitCast) \
+			_macro(LLVMBuildIntCast2) \
 			_macro(LLVMIntTypeInContext) \
 			_macro(LLVMGetModuleDataLayout) \
 			_macro(LLVMABISizeOfType) \

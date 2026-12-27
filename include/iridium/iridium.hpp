@@ -54,6 +54,9 @@ namespace Iridium {
 		// a texture the function samples through a constant sampler that takes coordinates in texels: Vulkan samples
 		// such a texture only through a view of one level and one layer
 		bool pixelSampled = false;
+		// a texture or a sampler: the number of consecutive Metal indices the argument takes, from `index` on, which is more
+		// than one for an array of textures or samplers. The binding has arraySize descriptors for each, in their order.
+		uint32_t arrayLength = 1;
 	};
 
 	struct EmbeddedSampler {

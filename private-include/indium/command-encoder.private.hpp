@@ -257,19 +257,18 @@ namespace Indium {
 				}
 				fn(buffer->hazardRange(resources.buffers[binding.index].second), VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
 			} else if (binding.type == BindingType::Texture) {
-				if (binding.index >= resources.textures.size()) {
-					continue;
+				for (size_t index = binding.index; index < resources.textures.size() && index - binding.index < binding.arrayLength; ++index) {
+					auto texture = std::dynamic_pointer_cast<PrivateTexture>(resources.textures[index]);
+					if (!texture || !textureFitsBinding(info, binding, *texture)) {
+						continue;
+					}
+					if (texture->hazardTrackingMode() == HazardTrackingMode::HazardTrackingModeUntracked) {
+						untracked = true;
+						continue;
+					}
+					VkAccessFlags2 access = textureAccessFlags(binding.textureAccessType);
+					fn(texture->hazardRange(), access);
 				}
-				auto texture = std::dynamic_pointer_cast<PrivateTexture>(resources.textures[binding.index]);
-				if (!texture || !textureFitsBinding(info, binding, *texture)) {
-					continue;
-				}
-				if (texture->hazardTrackingMode() == HazardTrackingMode::HazardTrackingModeUntracked) {
-					untracked = true;
-					continue;
-				}
-				VkAccessFlags2 access = textureAccessFlags(binding.textureAccessType);
-				fn(texture->hazardRange(), access);
 			}
 		}
 
@@ -465,9 +464,9 @@ namespace Indium {
 			}
 			for (const auto& binding: info.bindings) {
 				if (binding.type == BindingType::Texture) {
-					totals[textureDescriptorType(binding)] += 1;
+					totals[textureDescriptorType(binding)] += binding.arraySize * binding.arrayLength;
 				} else if (binding.type == BindingType::Sampler) {
-					totals[VK_DESCRIPTOR_TYPE_SAMPLER] += 1;
+					totals[VK_DESCRIPTOR_TYPE_SAMPLER] += binding.arrayLength;
 				} else if (binding.type == BindingType::InputAttachment) {
 					totals[VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT] += 1;
 				}
@@ -505,18 +504,20 @@ namespace Indium {
 		uint32_t* nullBits = block.data() + (flags.nullMaskOffset - flags.pushConstantOffset) / 4;
 		uint32_t* srgbBits = block.data() + (flags.srgbWriteMaskOffset - flags.pushConstantOffset) / 4;
 		for (const auto& binding: info.bindings) {
-			if (binding.type != BindingType::Texture || binding.index >= 128) {
+			if (binding.type != BindingType::Texture) {
 				continue;
 			}
-			std::shared_ptr<PrivateTexture> texture;
-			if (binding.index < resources.textures.size()) {
-				texture = std::dynamic_pointer_cast<PrivateTexture>(resources.textures[binding.index]);
-			}
-			const uint32_t bit = 1u << (binding.index % 32);
-			if (!texture || !textureFitsBinding(info, binding, *texture)) {
-				nullBits[binding.index / 32] |= bit;
-			} else if ((binding.textureAccessType == TextureAccessType::Write || binding.textureAccessType == TextureAccessType::ReadWrite) && texture->storesSrgb()) {
-				srgbBits[binding.index / 32] |= bit;
+			for (size_t index = binding.index; index < 128 && index - binding.index < binding.arrayLength; ++index) {
+				std::shared_ptr<PrivateTexture> texture;
+				if (index < resources.textures.size()) {
+					texture = std::dynamic_pointer_cast<PrivateTexture>(resources.textures[index]);
+				}
+				const uint32_t bit = 1u << (index % 32);
+				if (!texture || !textureFitsBinding(info, binding, *texture)) {
+					nullBits[index / 32] |= bit;
+				} else if ((binding.textureAccessType == TextureAccessType::Write || binding.textureAccessType == TextureAccessType::ReadWrite) && texture->storesSrgb()) {
+					srgbBits[index / 32] |= bit;
+				}
 			}
 		}
 		DynamicVK::vkCmdPushConstants(commandBuffer, layout, stage, flags.pushConstantOffset, flags.pushConstantSize, block.data());
@@ -652,20 +653,20 @@ namespace Indium {
 						|| bindingInfo.textureAccessType == TextureAccessType::Fetch;
 					VkImageView imageView = VK_NULL_HANDLE;
 					VkBufferView bufferView = VK_NULL_HANDLE;
-					if (privateTexture && bindingInfo.arraySize > 1) {
+					if (bindingInfo.arraySize > 1 && (privateTexture || bindingInfo.arrayLength > 1)) {
 						// one image per level; a level the texture does not have repeats its last one, which a descriptor
 						// that the shader may index has to be (the level is the shader's to keep in range)
 						auto& infos = arrayImageInfos.emplace_front();
 						for (uint32_t level = 0; level < bindingInfo.arraySize; ++level) {
 							auto& info = infos.emplace_back();
-							info.imageView = privateTexture->storageLevelImageView(level);
-							info.imageLayout = privateTexture->imageLayout();
+							info.imageView = privateTexture ? privateTexture->storageLevelImageView(level) : VK_NULL_HANDLE;
+							info.imageLayout = privateTexture ? privateTexture->imageLayout() : VK_IMAGE_LAYOUT_GENERAL;
 						}
 						auto& descSet = writeDescSet.emplace_back();
 						descSet.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 						descSet.dstSet = descriptorSets[i];
 						descSet.dstBinding = bindingInfo.internalIndex;
-						descSet.dstArrayElement = 0;
+						descSet.dstArrayElement = element * bindingInfo.arraySize;
 						descSet.descriptorType = textureDescriptorType(bindingInfo);
 						descSet.descriptorCount = bindingInfo.arraySize;
 						descSet.pImageInfo = infos.data();
@@ -728,11 +729,13 @@ namespace Indium {
 				auto& bindingInfo = funcInfo.bindings[j];
 
 				if (bindingInfo.type == BindingType::Texture) {
-					std::shared_ptr<PrivateTexture> privateTexture;
-					if (bindingInfo.index < functionResources.textures.size()) {
-						privateTexture = std::dynamic_pointer_cast<PrivateTexture>(functionResources.textures[bindingInfo.index]);
+					for (uint32_t element = 0; element < bindingInfo.arrayLength; ++element) {
+						std::shared_ptr<PrivateTexture> privateTexture;
+						if (bindingInfo.index + element < functionResources.textures.size()) {
+							privateTexture = std::dynamic_pointer_cast<PrivateTexture>(functionResources.textures[bindingInfo.index + element]);
+						}
+						writeTexture(bindingInfo, std::move(privateTexture), element);
 					}
-					writeTexture(bindingInfo, std::move(privateTexture), 0);
 				} else if (bindingInfo.type == BindingType::InputAttachment) {
 					// the texture is the render pass's color attachment, set up by the encoder
 					std::shared_ptr<PrivateTexture> privateTexture;
@@ -758,13 +761,15 @@ namespace Indium {
 					descSet.pImageInfo = &info;
 				} else if (bindingInfo.type == BindingType::Sampler) {
 					// an index of SIZE_MAX means this binding uses an embedded sampler
-					std::shared_ptr<SamplerState> sampler;
-					if (bindingInfo.index == SIZE_MAX) {
-						sampler = funcInfo.embeddedSamplerStates[bindingInfo.embeddedSamplerIndex];
-					} else if (bindingInfo.index < functionResources.samplers.size()) {
-						sampler = functionResources.samplers[bindingInfo.index];
+					for (uint32_t element = 0; element < bindingInfo.arrayLength; ++element) {
+						std::shared_ptr<SamplerState> sampler;
+						if (bindingInfo.index == SIZE_MAX) {
+							sampler = funcInfo.embeddedSamplerStates[bindingInfo.embeddedSamplerIndex];
+						} else if (bindingInfo.index + element < functionResources.samplers.size()) {
+							sampler = functionResources.samplers[bindingInfo.index + element];
+						}
+						writeSampler(bindingInfo.internalIndex, std::move(sampler), element);
 					}
-					writeSampler(bindingInfo.internalIndex, std::move(sampler), 0);
 				}
 			}
 

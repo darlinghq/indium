@@ -138,6 +138,13 @@ namespace Indium {
 		bool pixelSampled = false;
 
 		/**
+		 * Only meaningful for BindingType::Texture and BindingType::Sampler: the number of consecutive Metal indices the
+		 * argument takes, from `index` on: more than one for an array of textures or samplers. The binding has
+		 * `arraySize` descriptors for each, those of the element at `index` first.
+		 */
+		uint32_t arrayLength = 1;
+
+		/**
 		 * Only meaningful for BindingType::Buffer: the member of the address block (the uniform buffer at descriptor
 		 * binding 0 that holds the buffer addresses) this buffer's address is written to. When it is not set the
 		 * buffer takes the member after the one the previous Buffer binding has, from 0, so the Buffer bindings

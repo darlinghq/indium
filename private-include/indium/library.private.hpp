@@ -144,7 +144,7 @@ namespace Indium {
 		};
 		for (const auto& binding: info.bindings) {
 			if (binding.type == BindingType::Texture || binding.type == BindingType::Sampler) {
-				add(binding, 1);
+				add(binding, static_cast<size_t>(binding.arraySize) * binding.arrayLength);
 			}
 		}
 		for (const auto& argumentBuffer: info.argumentBuffers) {
@@ -157,8 +157,13 @@ namespace Indium {
 		return totals;
 	}
 
-	/** Whether the function has a member of an argument buffer that is an array of textures or samplers. */
+	/** Whether an argument of the function, or a member of its argument buffers, is an array of textures or samplers. */
 	inline bool hasResourceArrays(const FunctionInfo& info) {
+		for (const auto& binding: info.bindings) {
+			if (binding.arrayLength > 1) {
+				return true;
+			}
+		}
 		for (const auto& argumentBuffer: info.argumentBuffers) {
 			for (const auto& member: argumentBuffer.members) {
 				if (member.kind != ArgumentBufferMemberKind::Pointer && member.arrayLength > 1) {
