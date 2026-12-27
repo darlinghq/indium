@@ -641,9 +641,9 @@ void Indium::PrivateBlitCommandEncoder::generateMipmapsForTexture(const std::sha
 		DynamicVK::vkCmdPipelineBarrier(cmdbuf->commandBuffer(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
 	}
 
-	// finally, transition the last level into the image's original layout
+	// finally, transition the last level into the image's original layout. No blit read it: the last blit wrote it.
 	barrier.subresourceRange.baseMipLevel = baseLevel + privateTexture->mipmapLevelCount() - 1;
-	barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	// TODO: relax dstAccessMask
 	barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 	barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
