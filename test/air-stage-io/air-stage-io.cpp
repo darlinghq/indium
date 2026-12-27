@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -258,22 +259,30 @@ void testMultisample(Run& run, const char* fragment, uint32_t argument, uint8_t 
 	pass.colorAttachments[0].storeAction = Indium::StoreAction::MultisampleResolve;
 	pass.colorAttachments[0].clearColor = Indium::ClearColor(0, 0, 0, 0);
 	Color red { 1, 0, 0, 1 };
+	bool readsMask = std::strcmp(fragment, "fsMaskIn") == 0 || std::strcmp(fragment, "fsMaskPost") == 0;
 	run.encode(pass, state, [&](auto& encoder) {
 		encoder.setVertexBytes(&red, sizeof(red), 0);
 		if (std::strcmp(fragment, "fsMaskOut") == 0) encoder.setFragmentBytes(&argument, sizeof(argument), 0);
+		if (readsMask) encoder.setViewport(Indium::Viewport { 0.5, 0, double(side), double(side), 0, 1 });
 		encoder.drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
 	});
 	uint8_t expectedAlpha = std::strcmp(fragment, "fsMaskOut") == 0 ? 128 : 255;
 	bool correct;
-	if (std::strcmp(fragment, "fsMaskIn") == 0 || std::strcmp(fragment, "fsMaskPost") == 0) {
+	if (readsMask) {
+		// The triangle begins in the middle of the first column, where it covers samples 1 and 3 of the standard
+		// pattern: half of the samples hold 10/15. Elsewhere every sample is covered. A driver may split the triangle,
+		// so a pixel on the diagonal, which does not cross the two checked by value, can hold less.
 		auto got = run.pixels(resolved);
-		correct = got[0] == 255;
-		bool partial = false;
+		correct = std::abs(got[0] - 85) <= 2 && got[(side + 1) * 4] == 255;
 		for (size_t i = 0; i < side * side; ++i) {
-			correct = correct && got[i * 4] > 0 && got[i * 4 + 1] == 0 && got[i * 4 + 2] == 0 && got[i * 4 + 3] == 255;
-			partial = partial || got[i * 4] < 255;
+			const uint8_t* pixel = &got[i * 4];
+			correct = correct && pixel[1] == 0 && pixel[2] == 0;
+			if (i % side == 0) {
+				correct = correct && pixel[0] > 0 && pixel[0] <= 87 && std::abs(pixel[3] - 128) <= 2;
+			} else {
+				correct = correct && pixel[0] > 0 && pixel[3] == 255;
+			}
 		}
-		correct = correct && partial;
 	} else {
 		correct = run.solid(resolved, expectedRed, 0, 0, expectedAlpha, side, side, 0, tolerance);
 	}
