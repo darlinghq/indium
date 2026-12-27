@@ -83,6 +83,7 @@ namespace {
 	std::string unsupportedResourceArrays(const Indium::PrivateDevice& device, const Indium::FunctionInfo& function, const std::string& name, const Indium::SpirvScan& scan) {
 		using Feature = Indium::PrivateDevice::Feature;
 		using Kind = Indium::ArgumentBufferMemberKind;
+		using Indium::BindingType;
 
 		if (!Indium::hasResourceArrays(function)) {
 			return {};
@@ -97,6 +98,13 @@ namespace {
 		};
 
 		bool textureArrays = false;
+		for (const auto& binding: function.bindings) {
+			if (binding.arrayLength > 1) {
+				textureArrays = textureArrays || binding.type == BindingType::Texture;
+				require(Feature::PartiallyBoundDescriptors, "descriptorBindingPartiallyBound",
+					"an array of " + std::to_string(binding.arrayLength) + (binding.type == BindingType::Sampler ? " samplers" : " textures") + " at index " + std::to_string(binding.index));
+			}
+		}
 		for (const auto& argumentBuffer: function.argumentBuffers) {
 			for (const auto& member: argumentBuffer.members) {
 				if (member.kind == Kind::Pointer || member.arrayLength == 1) {
@@ -196,6 +204,7 @@ namespace {
 				descriptor.texelBuffer = binding.texelBuffer;
 				descriptor.arraySize = binding.arraySize;
 				descriptor.pixelSampled = binding.pixelSampled;
+				descriptor.arrayLength = binding.arrayLength;
 
 				functionInfo.bindings.push_back(descriptor);
 			}
@@ -1704,6 +1713,14 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				return fail("function '" + name + "' has a binding with an unknown texture access type");
 			}
 
+			if (binding.arrayLength == 0) {
+				return fail("function '" + name + "' has a binding that is an array of no elements");
+			}
+			if (binding.arrayLength > 1 && ((binding.type != BindingType::Texture && binding.type != BindingType::Sampler)
+				|| binding.index > std::numeric_limits<size_t>::max() - binding.arrayLength)) {
+				return fail("function '" + name + "' has an array of " + std::to_string(binding.arrayLength) + " at index " + std::to_string(binding.index) + ", which is not one of textures or samplers");
+			}
+
 			if (binding.type == BindingType::Sampler && binding.index == std::numeric_limits<size_t>::max()) {
 				// The address-buffer walk indexes embeddedSamplerStates with this
 				// and nothing checks it, so an out-of-range value is a read past
@@ -1892,7 +1909,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 						// not as one of the images a fetch reads it through, so the bindings that do not fetch go first.
 						std::vector<const BindingDescriptor*> candidates;
 						for (const auto& binding: functionReflection.bindings) {
-							if (binding.type == BindingType::Texture && binding.index == resolved.index) {
+							if (binding.type == BindingType::Texture && binding.index == resolved.index && binding.arrayLength == 1) {
 								candidates.push_back(&binding);
 							}
 						}

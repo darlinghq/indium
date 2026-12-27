@@ -62,7 +62,8 @@ namespace Indium {
 
 		void processFunction(std::shared_ptr<PrivateFunction> function, size_t layoutIndex) {
 			std::vector<VkDescriptorSetLayoutBinding> bindings;
-			// the bindings that are arrays of resources, which newLibrary() only accepts where the device has the feature
+			// the bindings that are arrays of resources: newLibrary() only accepts a reflection with one where the device has
+			// the feature, and without it every element a translated function has is written unless it is unbound
 			std::set<uint32_t> partiallyBound;
 
 			if (function) {
@@ -75,7 +76,10 @@ namespace Indium {
 						auto& binding = bindings.emplace_back();
 						binding.binding = bindingInfo.internalIndex;
 						binding.descriptorType = textureDescriptorType(bindingInfo);
-						binding.descriptorCount = bindingInfo.arraySize;
+						binding.descriptorCount = bindingInfo.arraySize * bindingInfo.arrayLength;
+						if (bindingInfo.arrayLength > 1 && !!(privateDevice->features() & PrivateDevice::Feature::PartiallyBoundDescriptors)) {
+							partiallyBound.insert(binding.binding);
+						}
 						binding.stageFlags = functionTypeToVkShaderStageFlags(function->functionInfo().functionType);
 					} else if (bindingInfo.type == BindingType::InputAttachment) {
 						auto& binding = bindings.emplace_back();
@@ -87,7 +91,7 @@ namespace Indium {
 						auto& binding = bindings.emplace_back();
 						binding.binding = bindingInfo.internalIndex;
 						binding.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-						binding.descriptorCount = 1;
+						binding.descriptorCount = bindingInfo.arrayLength;
 						binding.stageFlags = functionTypeToVkShaderStageFlags(function->functionInfo().functionType);
 					}
 				}
