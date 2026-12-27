@@ -332,17 +332,30 @@ Indium::TextureView::TextureView(std::shared_ptr<PrivateTexture> original, Pixel
 	info.subresourceRange.baseArrayLayer = layerStart;
 	info.subresourceRange.layerCount = layerEnd - layerStart + 1;
 
-	// a view in the sRGB format of an image that is the UNORM sibling for storage cannot be used for storage
+	// A view in an sRGB format of an image that shaders write cannot be used for storage. They write through a view in
+	// the UNORM format with the same layout and encode the values, as they do for a texture of an sRGB format (see
+	// the usage of ConcreteTexture's image).
 	VkImageViewUsageCreateInfo viewUsage {};
-	if (auto usage = _original->viewUsageWithoutStorage(); usage != 0 && info.format != _original->imageFormat()) {
+	if (auto usage = _original->imageUsage(); (usage & VK_IMAGE_USAGE_STORAGE_BIT) && _original->imageIsMutableFormat() && unormSiblingOfSrgb(info.format) != VK_FORMAT_UNDEFINED) {
+		_storageImageFormat = unormSiblingOfSrgb(info.format);
 		viewUsage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
-		viewUsage.usage = usage;
+		viewUsage.usage = usage & ~VK_IMAGE_USAGE_STORAGE_BIT;
 		info.pNext = &viewUsage;
 	}
 
-	if (DynamicVK::vkCreateImageView(std::dynamic_pointer_cast<PrivateDevice>(_original->device())->device(), &info, nullptr, &_imageView) != VK_SUCCESS) {
+	if (DynamicVK::vkCreateImageView(privateDevice->device(), &info, nullptr, &_imageView) != VK_SUCCESS) {
 		// TODO
 		abort();
+	}
+
+	if (_storageImageFormat != VK_FORMAT_UNDEFINED) {
+		VkImageViewCreateInfo storageInfo = info;
+		storageInfo.pNext = nullptr;
+		storageInfo.format = _storageImageFormat;
+		storageInfo.components = {};
+		if (DynamicVK::vkCreateImageView(privateDevice->device(), &storageInfo, nullptr, &_storageImageView) != VK_SUCCESS) {
+			abort();
+		}
 	}
 
 	_sampledImageView = createSampledImageView(*privateDevice, info, _pixelFormat, _swizzle);
@@ -351,6 +364,9 @@ Indium::TextureView::TextureView(std::shared_ptr<PrivateTexture> original, Pixel
 
 Indium::TextureView::~TextureView() {
 	auto device = std::dynamic_pointer_cast<PrivateDevice>(_original->device())->device();
+	if (_storageImageView) {
+		DynamicVK::vkDestroyImageView(device, _storageImageView, nullptr);
+	}
 	if (_faceArrayView) {
 		DynamicVK::vkDestroyImageView(device, _faceArrayView, nullptr);
 	}

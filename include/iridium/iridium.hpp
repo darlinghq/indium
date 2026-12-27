@@ -216,6 +216,22 @@ namespace Iridium {
 		 * argument buffer: it takes the resource heap as descriptor set `resourceHeapSet` (see ResourceHeapBinding).
 		 */
 		bool usesResourceHeap = false;
+
+		/**
+		 * Where the function reads the per-draw texture flags: two 128-bit vectors with one bit per Metal texture index
+		 * (0 to 127), in a push constant block that the encoder writes before each draw or dispatch. The first says that
+		 * no texture is bound at the index, the second that the texture bound for writing is an sRGB one, whose
+		 * values the shader has to encode. Only a function that writes a float or half colour texture has the flags.
+		 */
+		struct TextureFlags {
+			/** The byte offset and size of the push constant range of the function's stage. */
+			uint32_t pushConstantOffset = 0;
+			uint32_t pushConstantSize = 0;
+			/** The byte offsets of the two vectors from the start of the push constants. */
+			uint32_t nullMaskOffset = 0;
+			uint32_t srgbWriteMaskOffset = 0;
+		};
+		std::optional<TextureFlags> textureFlags;
 	};
 
 	/**

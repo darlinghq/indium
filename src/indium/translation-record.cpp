@@ -284,7 +284,7 @@ void write(Writer& out, const Iridium::FunctionInfo::StageInterfaceField& value)
 }
 
 void write(Writer& out, const Iridium::FunctionInfo& value) {
-	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions, callsThroughAddresses, usesResourceHeap] = value;
+	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions, callsThroughAddresses, usesResourceHeap, textureFlags] = value;
 	out.enumerator(type);
 	out.u32(static_cast<uint32_t>(functionConstants.size()));
 	for (const auto& item: functionConstants) {
@@ -325,6 +325,14 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 	}
 	out.boolean(callsThroughAddresses);
 	out.boolean(usesResourceHeap);
+	out.boolean(textureFlags.has_value());
+	if (textureFlags) {
+		const auto& [pushConstantOffset, pushConstantSize, nullMaskOffset, srgbWriteMaskOffset] = *textureFlags;
+		out.u32(pushConstantOffset);
+		out.u32(pushConstantSize);
+		out.u32(nullMaskOffset);
+		out.u32(srgbWriteMaskOffset);
+	}
 }
 
 void write(Writer& out, const Iridium::OutputInfo& value) {
@@ -349,7 +357,7 @@ constexpr size_t minEmbeddedSamplerBytes = 3 + 2 + 1 + 1 + 1 + 1 + 1 + 4 + 4;
 constexpr size_t minMemberBytes = 8 + 4 + 4;
 constexpr size_t minStageInterfaceFieldBytes = 4 + 4 + 4;
 constexpr size_t minArgumentBytes = 1 + 8 + 4 + 4 + 8 + 8 + 4;
-constexpr size_t minFunctionBytes = 1 + 5 * 4 + 8 + 1 + 1 + 4 + 1;
+constexpr size_t minFunctionBytes = 1 + 5 * 4 + 8 + 1 + 1 + 4 + 1 + 1 + 1;
 
 void read(Reader& in, Iridium::FunctionConstantInfo& value) {
 	value.name = in.string();
@@ -451,6 +459,14 @@ void read(Reader& in, Iridium::FunctionInfo& value) {
 	}
 	value.callsThroughAddresses = in.boolean();
 	value.usesResourceHeap = in.boolean();
+	if (in.boolean()) {
+		Iridium::FunctionInfo::TextureFlags flags;
+		flags.pushConstantOffset = in.u32();
+		flags.pushConstantSize = in.u32();
+		flags.nullMaskOffset = in.u32();
+		flags.srgbWriteMaskOffset = in.u32();
+		value.textureFlags = flags;
+	}
 }
 
 void read(Reader& in, Iridium::OutputInfo& value) {
