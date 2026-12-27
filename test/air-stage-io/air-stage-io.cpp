@@ -753,7 +753,15 @@ int main(int argc, char** argv) {
 			testDepth(run, "fsDepthLess", 0.375f);
 			testDepth(run, "fsDepthGreater", 0.625f);
 			testOnlyDepthAndDroppedOutputs(run);
-			testStencil(run);
+			try {
+				testStencil(run);
+			} catch (const std::exception& exception) {
+				if (std::string(exception.what()).find("VK_EXT_shader_stencil_export") != std::string::npos) {
+					std::printf("SKIP %s shader stencil value: %s\n", run.version.c_str(), exception.what());
+				} else {
+					throw;
+				}
+			}
 			testFragmentInputs(run);
 			try {
 				testPostDepthCoverage(run);
@@ -771,7 +779,15 @@ int main(int argc, char** argv) {
 			testClipDistance(run, "vsClipOne", 32);
 			testClipDistance(run, "vsClipThree", 16);
 			testBaseVertexAndInstance(run);
-			testAllOutputs(run);
+			try {
+				testAllOutputs(run);
+			} catch (const std::exception& exception) {
+				if (std::string(exception.what()).find("VK_EXT_shader_stencil_export") != std::string::npos) {
+					std::printf("SKIP %s all outputs of a fragment function together: %s\n", run.version.c_str(), exception.what());
+				} else {
+					throw;
+				}
+			}
 		} catch (const std::exception& exception) {
 			report(false, std::string(fixture.version) + " exception: " + exception.what());
 		}
