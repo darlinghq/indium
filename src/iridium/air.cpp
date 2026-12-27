@@ -5121,6 +5121,38 @@ static Iridium::SPIRV::ResultID encodeAbsoluteDifference(Iridium::SPIRV::Builder
 	return builder.encodeOp(Opcode::Select, type, { greater, forward, backward });
 }
 
+// The first three channels of a four-component float vector encoded from linear to sRGB, clamped to 0 to 1; the alpha
+// is left alone.
+static Iridium::SPIRV::ResultID encodeSrgb(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID value) {
+	using namespace Iridium::SPIRV;
+
+	auto f32 = builder.declareType(Type(Type::FloatTag {}, 32));
+	auto vectorType = builder.declareType(Type(Type::VectorTag {}, 4, f32));
+	auto boolean = builder.declareType(Type(Type::BooleanTag {}));
+	auto zero = builder.declareConstantScalar<float>(0.0f);
+	auto one = builder.declareConstantScalar<float>(1.0f);
+	auto threshold = builder.declareConstantScalar<float>(0.0031308f);
+	auto linearScale = builder.declareConstantScalar<float>(12.92f);
+	auto offset = builder.declareConstantScalar<float>(0.055f);
+	auto scale = builder.declareConstantScalar<float>(1.055f);
+	auto exponent = builder.declareConstantScalar<float>(1.0f / 2.4f);
+	std::vector<uint32_t> channels;
+	for (uint32_t channel = 0; channel < 4; ++channel) {
+		auto channelValue = builder.encodeCompositeExtract(f32, value, { channel });
+		if (channel < 3) {
+			// NClamp maps NaN to 0 and clamps to [0, 1]; NMax keeps the Pow base strictly positive
+			auto clamped = builder.encodeGLSLOp(GLSLOpcode::NClamp, f32, { channelValue, zero, one });
+			auto isLinearSegment = builder.encodeOp(Opcode::FOrdLessThanEqual, boolean, { clamped, threshold });
+			auto linear = builder.encodeArithBinop(Opcode::FMul, f32, clamped, linearScale);
+			auto safeBase = builder.encodeGLSLOp(GLSLOpcode::NMax, f32, { clamped, threshold });
+			auto curved = builder.encodeArithBinop(Opcode::FSub, f32, builder.encodeArithBinop(Opcode::FMul, f32, builder.encodePow(f32, safeBase, exponent), scale), offset);
+			channelValue = builder.encodeOp(Opcode::Select, f32, { isLinearSegment, linear, curved });
+		}
+		channels.push_back(channelValue);
+	}
+	return builder.encodeOp(Opcode::CompositeConstruct, vectorType, channels);
+}
+
 static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID type, Iridium::SPIRV::ResultID& resID) {
 	using namespace Iridium::SPIRV;
 
@@ -5743,29 +5775,7 @@ static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef
 		}
 
 		if (srgb) {
-			auto boolean = builder.declareType(Type(Type::BooleanTag {}));
-			auto zero = builder.declareConstantScalar<float>(0.0f);
-			auto one = builder.declareConstantScalar<float>(1.0f);
-			auto threshold = builder.declareConstantScalar<float>(0.0031308f);
-			auto linearScale = builder.declareConstantScalar<float>(12.92f);
-			auto offset = builder.declareConstantScalar<float>(0.055f);
-			auto scale = builder.declareConstantScalar<float>(1.055f);
-			auto exponent = builder.declareConstantScalar<float>(1.0f / 2.4f);
-			std::vector<uint32_t> channels;
-			for (uint32_t channel = 0; channel < 4; ++channel) {
-				auto channelValue = builder.encodeCompositeExtract(f32, value, { channel });
-				if (channel < 3) {
-					// NClamp maps NaN to 0 and clamps to [0, 1]; NMax keeps the Pow base strictly positive
-					auto clamped = builder.encodeGLSLOp(GLSLOpcode::NClamp, f32, { channelValue, zero, one });
-					auto isLinearSegment = builder.encodeOp(Opcode::FOrdLessThanEqual, boolean, { clamped, threshold });
-					auto linear = builder.encodeArithBinop(Opcode::FMul, f32, clamped, linearScale);
-					auto safeBase = builder.encodeGLSLOp(GLSLOpcode::NMax, f32, { clamped, threshold });
-					auto curved = builder.encodeArithBinop(Opcode::FSub, f32, builder.encodeArithBinop(Opcode::FMul, f32, builder.encodePow(f32, safeBase, exponent), scale), offset);
-					channelValue = builder.encodeOp(Opcode::Select, f32, { isLinearSegment, linear, curved });
-				}
-				channels.push_back(channelValue);
-			}
-			value = builder.encodeOp(Opcode::CompositeConstruct, vectorType, channels);
+			value = encodeSrgb(builder, value);
 		}
 
 		auto packed = builder.encodeGLSLOp(opcode, u32, { value });
@@ -6350,9 +6360,10 @@ static constexpr uint32_t storageLevelArraySize = 16;
 // argument; `isNonUniform` says whether a pointer to a texture or sampler is an element of the heap chosen by a value that
 // may differ between invocations, so that what is loaded through it is decorated NonUniform. `isPixelSampler` says whether a
 // pointer to a sampler is a constant sampler that takes coordinates in texels (coord::pixel), and `notePixelSampled` is told
-// the pointer to each texture that is sampled through one.
-template<typename SamplerFor, typename IsReadSampler, typename HeapTextureFor, typename IsNonUniform, typename IsPixelSampler, typename NotePixelSampled>
-static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID resultType, Iridium::FunctionType stage, SamplerFor&& samplerFor, IsReadSampler&& isReadSampler, HeapTextureFor&& heapTextureFor, IsNonUniform&& isNonUniform, IsPixelSampler&& isPixelSampler, NotePixelSampled&& notePixelSampled, Iridium::SPIRV::ResultID& resID) {
+// the pointer to each texture that is sampled through one. `writesSrgb` gives, for the pointer to a texture that is written,
+// the boolean that says whether the texture bound to it stores sRGB values, or ResultIDInvalid when that cannot be known.
+template<typename SamplerFor, typename IsReadSampler, typename HeapTextureFor, typename IsNonUniform, typename IsPixelSampler, typename NotePixelSampled, typename WritesSrgb>
+static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID resultType, Iridium::FunctionType stage, SamplerFor&& samplerFor, IsReadSampler&& isReadSampler, HeapTextureFor&& heapTextureFor, IsNonUniform&& isNonUniform, IsPixelSampler&& isPixelSampler, NotePixelSampled&& notePixelSampled, WritesSrgb&& writesSrgb, Iridium::SPIRV::ResultID& resID) {
 	using namespace Iridium::SPIRV;
 
 	bool compare = name.substr(0, 25) == "air.sample_compare_depth_";
@@ -6689,7 +6700,18 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		auto color = operand(2 + layerOperands);
 		auto colorType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(argument(2 + layerOperands)));
 		builder.requireCapability(Capability::StorageImageWriteWithoutFormat);
-		builder.encodeOpWithoutResult(Opcode::ImageWrite, { image, coordinates, convertTexel(builder, color, colorType, texelType) });
+		auto texel = convertTexel(builder, color, colorType, texelType);
+		if (!texelBuffer && builder.reverseLookupType(imageType.targetType)->backingType == Type::BackingType::FloatingPoint) {
+			// Metal encodes what is written to a texture of an sRGB format. Vulkan has no such storage image: the
+			// texture is written through a view in the UNORM format with the same layout, so the shader encodes.
+			auto srgb = writesSrgb(texturePointer);
+			if (srgb != ResultIDInvalid) {
+				auto boolsType = builder.declareType(Type(Type::VectorTag {}, 4, builder.declareType(Type(Type::BooleanTag {}))));
+				auto everyChannel = builder.encodeOp(Opcode::CompositeConstruct, boolsType, { srgb, srgb, srgb, srgb });
+				texel = builder.encodeOp(Opcode::Select, texelType, { everyChannel, encodeSrgb(builder, texel), texel });
+			}
+		}
+		builder.encodeOpWithoutResult(Opcode::ImageWrite, { image, coordinates, texel });
 		return true;
 	}
 
@@ -8603,6 +8625,42 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		return element;
 	};
 
+	// Whether the texture bound to the texture argument `texture` is an sRGB one that is written through a UNORM view: its
+	// bit in the per-draw texture flags (see FunctionInfo::textureFlags), which are declared here on their first use.
+	// The two stages of a render pipeline have ranges of their own. ResultIDInvalid for a texture that is not an
+	// argument (one from the resource heap), which has no bit.
+	SPIRV::ResultID textureFlagsVar = SPIRV::ResultIDInvalid;
+	auto srgbWriteFlag = [&](SPIRV::ResultID texture) {
+		auto binding = textureBindingOfVariable.find(texture);
+		if (binding == textureBindingOfVariable.end() || funcInfo.bindings[binding->second].index >= 128) {
+			return SPIRV::ResultIDInvalid;
+		}
+		const auto index = static_cast<uint32_t>(funcInfo.bindings[binding->second].index);
+		auto u32 = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, false));
+		auto maskType = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 4, u32));
+		if (textureFlagsVar == SPIRV::ResultIDInvalid) {
+			constexpr uint32_t maskSize = 16;
+			const uint32_t base = funcInfo.type == FunctionType::Fragment ? 2 * maskSize : 0;
+			// the decoration also keeps this type apart from any structure of the function that has the same members
+			const std::unordered_set<SPIRV::Decoration> readOnly { SPIRV::Decoration { SPIRV::DecorationType::NonWritable, {} } };
+			auto blockType = builder.declareType(SPIRV::Type(SPIRV::Type::StructureTag {}, {
+				SPIRV::Type::Member { maskType, base, readOnly },
+				SPIRV::Type::Member { maskType, base + maskSize, readOnly },
+			}, base + 2 * maskSize, maskSize));
+			builder.addDecoration(blockType, SPIRV::Decoration { SPIRV::DecorationType::Block, {} });
+			auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::PushConstant, blockType, 8));
+			textureFlagsVar = builder.addGlobalVariable(pointerType, SPIRV::StorageClass::PushConstant);
+			builder.setResultType(textureFlagsVar, pointerType);
+			builder.referenceGlobalVariable(textureFlagsVar);
+			funcInfo.textureFlags = FunctionInfo::TextureFlags { base, 2 * maskSize, base, base + maskSize };
+		}
+		auto maskPointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::PushConstant, u32, 8));
+		auto word = builder.encodeLoad(u32, builder.encodeAccessChain(maskPointerType, textureFlagsVar,
+			{ builder.declareConstantScalar<uint32_t>(1), builder.declareConstantScalar<uint32_t>(index / 32) }));
+		auto bit = builder.encodeArithBinop(SPIRV::Opcode::BitwiseAnd, u32, word, builder.declareConstantScalar<uint32_t>(1u << (index % 32)));
+		return builder.encodeOp(SPIRV::Opcode::INotEqual, builder.declareType(SPIRV::Type(SPIRV::Type::BooleanTag {})), { bit, builder.declareConstantScalar<uint32_t>(0) });
+	};
+
 	// A kernel without a threadgroup barrier skips every thread beyond the grid size it is dispatched over, which
 	// only differs from the grid of whole threadgroups when the application dispatches threads (Metal's
 	// dispatchThreads:) over a grid that is not a multiple of the threadgroup size. The check is the first
@@ -9568,7 +9626,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						if (binding != textureBindingOfVariable.end()) {
 							funcInfo.bindings[binding->second].pixelSampled = true;
 						}
-					}, resID)) {
+					}, srgbWriteFlag, resID)) {
 						// handled
 					} else if (translateCopysign(builder, inst, name, type, resID)) {
 						// handled

@@ -78,6 +78,7 @@ namespace Iridium {
 			Workgroup = 4,
 			Private = 6,
 			Function = 7,
+			PushConstant = 9,
 			StorageBuffer = 12,
 			PhysicalStorageBuffer = 5349,
 		};

@@ -59,7 +59,8 @@ bool Iridium::SPIRV::Type::operator==(const Type& other) const {
 };
 
 bool Iridium::SPIRV::Type::Member::operator==(const Member& other) const {
-	if (id != other.id || decorations.size() != other.decorations.size()) {
+	// two structures with the same members at other offsets (a packed one and one that is not) are different types
+	if (id != other.id || offset != other.offset || decorations.size() != other.decorations.size()) {
 		return false;
 	}
 	for (const auto& decoration: decorations) {

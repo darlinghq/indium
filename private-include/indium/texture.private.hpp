@@ -127,6 +127,9 @@ namespace Indium {
 		 */
 		virtual bool storesSrgb() { return false; }
 
+		/** The usage the texture's image was created with; 0 for a texture that has no image of its own to say. */
+		virtual VkImageUsageFlags imageUsage() { return 0; }
+
 		/**
 		 * The usage a view of the image in another format has to be restricted to (VkImageViewUsageCreateInfo), or 0
 		 * when it need not be. It is the image's usage without the storage bit when the image is the UNORM sibling of an
@@ -265,6 +268,9 @@ namespace Indium {
 		VkImageView _imageView;
 		VkImageView _sampledImageView = VK_NULL_HANDLE;
 		VkImageView _faceArrayView = VK_NULL_HANDLE;
+		// for a view in an sRGB format that shaders may write: the view in the UNORM format they write through
+		VkImageView _storageImageView = VK_NULL_HANDLE;
+		VkFormat _storageImageFormat = VK_FORMAT_UNDEFINED;
 		PixelFormat _pixelFormat;
 		TextureType _textureType;
 		VkImageAspectFlags _imageAspect;
@@ -310,7 +316,11 @@ namespace Indium {
 		virtual VkImageLayout imageLayout() override;
 		virtual VkFormat imageFormat() override;
 		virtual bool imageIsMutableFormat() override;
-		virtual VkImageUsageFlags viewUsageWithoutStorage() override { return _original->viewUsageWithoutStorage(); }
+		virtual VkImageUsageFlags imageUsage() override { return _original->imageUsage(); }
+		virtual VkImageView storageImageView() override { return _storageImageView ? _storageImageView : _imageView; }
+		virtual VkFormat storageImageFormat() override { return _storageImageFormat != VK_FORMAT_UNDEFINED ? _storageImageFormat : PrivateTexture::storageImageFormat(); }
+		virtual bool storesSrgb() override { return _storageImageView != VK_NULL_HANDLE; }
+		virtual VkImageUsageFlags viewUsageWithoutStorage() override { return _storageImageFormat != VK_FORMAT_UNDEFINED ? imageUsage() & ~VK_IMAGE_USAGE_STORAGE_BIT : 0; }
 		virtual bool canBeInputAttachment() override;
 		virtual HazardRange hazardRange() override { return _original->hazardRange(); }
 		virtual HazardTrackingMode hazardTrackingMode() const override { return _original->hazardTrackingMode(); }
@@ -507,6 +517,7 @@ namespace Indium {
 		virtual VkImageView storageImageView() override { return _storageImageView ? _storageImageView : _imageView; }
 		virtual VkFormat storageImageFormat() override { return _storageImageFormat != VK_FORMAT_UNDEFINED ? _storageImageFormat : PrivateTexture::storageImageFormat(); }
 		virtual bool storesSrgb() override { return _storageImageView != VK_NULL_HANDLE; }
+		virtual VkImageUsageFlags imageUsage() override { return _imageUsage; }
 		virtual VkImageUsageFlags viewUsageWithoutStorage() override { return _storageImageFormat != VK_FORMAT_UNDEFINED ? _imageUsage & ~VK_IMAGE_USAGE_STORAGE_BIT : 0; }
 		virtual VkImageView sampledImageView() override;
 		virtual VkImageView fetchImageView() override;

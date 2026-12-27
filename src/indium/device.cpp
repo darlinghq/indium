@@ -224,6 +224,9 @@ namespace {
 
 			functionInfo.stageInRegionSpecializationIDs = info.stageInRegionSpecializationIDs;
 			functionInfo.gridSizeSpecializationIDs = info.gridSizeSpecializationIDs;
+			if (const auto& flags = info.textureFlags) {
+				functionInfo.textureFlags = Indium::FunctionReflection::TextureFlags { flags->pushConstantOffset, flags->pushConstantSize, flags->nullMaskOffset, flags->srgbWriteMaskOffset };
+			}
 
 			{
 				std::unordered_set<std::string> interfaceNames;
