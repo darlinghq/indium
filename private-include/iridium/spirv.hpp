@@ -39,6 +39,7 @@ namespace Iridium {
 			NoPerspective = 13,
 			Flat = 14,
 			Centroid = 16,
+			Invariant = 18,
 			NonWritable = 24,
 			Location = 30,
 			Binding = 33,
@@ -54,9 +55,15 @@ namespace Iridium {
 			ClipDistance = 3,
 			CullDistance = 4,
 			VertexID = 5,
+			PrimitiveId = 7,
+			Layer = 9,
+			ViewportIndex = 10,
 			FragCoord = 15,
 			FrontFacing = 17,
 			PointCoord = 16,
+			SampleId = 18,
+			SampleMask = 20,
+			FragDepth = 22,
 			NumWorkgroups = 24,
 			WorkgroupId = 26,
 			LocalInvocationId = 27,
@@ -68,6 +75,9 @@ namespace Iridium {
 			SubgroupLocalInvocationId = 41,
 			VertexIndex = 42,
 			InstanceIndex = 43,
+			BaseVertex = 4424,
+			BaseInstance = 4425,
+			FragStencilRefEXT = 5014,
 		};
 
 		enum class StorageClass: uint32_t {
@@ -86,13 +96,16 @@ namespace Iridium {
 		enum class Capability: uint32_t {
 			Matrix = 0,
 			Shader = 1,
+			Geometry = 2,
 			Addresses = 4,
 			Float16 = 9,
 			Float64 = 10,
 			Int64 = 11,
 			Int64Atomics = 12,
 			Int16 = 22,
+			ClipDistance = 32,
 			ImageCubeArray = 34,
+			SampleRateShading = 35,
 			Int8 = 39,
 			InputAttachment = 40,
 			Sampled1D = 43,
@@ -107,6 +120,8 @@ namespace Iridium {
 			GroupNonUniformBallot = 64,
 			GroupNonUniformShuffle = 65,
 			GroupNonUniformShuffleRelative = 66,
+			ShaderLayer = 69,
+			ShaderViewportIndex = 70,
 			ImageMSArray = 48,
 			StorageImageReadWithoutFormat = 55,
 			StorageImageWriteWithoutFormat = 56,
@@ -116,6 +131,9 @@ namespace Iridium {
 			SampledImageArrayNonUniformIndexing = 5307,
 			StorageImageArrayNonUniformIndexing = 5309,
 			PhysicalStorageBufferAddresses = 5347,
+			DrawParameters = 4427,
+			SampleMaskPostDepthCoverage = 4447,
+			StencilExportEXT = 5013,
 			AtomicFloat32AddEXT = 6033,
 		};
 
@@ -152,7 +170,13 @@ namespace Iridium {
 		enum class ExecutionMode: uint32_t {
 			OriginUpperLeft = 7,
 			OriginLowerLeft = 8,
+			EarlyFragmentTests = 9,
+			DepthReplacing = 12,
+			DepthGreater = 14,
+			DepthLess = 15,
 			LocalSizeId = 38,
+			PostDepthCoverage = 4446,
+			StencilRefReplacingEXT = 5027,
 		};
 
 		struct ExecutionModeEntry {
@@ -837,6 +861,7 @@ namespace Iridium {
 			ResultID lookupResultID(uintptr_t association) const;
 
 			void addEntryPoint(const EntryPoint& entryPoint);
+			void addExecutionMode(ResultID functionID, const ExecutionModeEntry& mode);
 			ResultID addGlobalVariable(ResultID typeID, StorageClass storageClass, ResultID initializer = ResultIDInvalid);
 			// declares a variable in the current function; `typeID` is its pointer type
 			ResultID addFunctionVariable(ResultID typeID);

@@ -171,24 +171,45 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 	_privateDevice(device),
 	_functionInfos(functionInfos)
 {
-	// a device without VK_EXT_shader_stencil_export may not be given a module that declares StencilExportEXT; it is
-	// given one without, and the functions that write the stencil reference are refused when a pipeline is made of them
-	std::vector<uint32_t> withoutStencilExport;
-	if (!(_privateDevice->features() & PrivateDevice::Feature::ShaderStencilExport)) {
+	// A device may not be given a module that declares a capability for a feature it lacks. Make each interface
+	// variable that needs such a feature private, then refuse only the entry points that used it.
+	std::vector<uint32_t> withoutUnsupportedStageIO;
+	const auto* initialWords = reinterpret_cast<const uint32_t*>(data);
+	uint32_t declaredStageIO = spirvDeclaredStageIOFeatures(initialWords, dataLength / sizeof(uint32_t));
+	auto removeStageIO = [&](StageIOFeature feature, bool supported) {
+		if (!(declaredStageIO & stageIOFeatureBit(feature))) return;
 		const auto* words = reinterpret_cast<const uint32_t*>(data);
-		withoutStencilExport.assign(words, words + dataLength / sizeof(uint32_t));
-		std::unordered_set<std::string> writers;
-		if (spirvWithoutStencilExport(withoutStencilExport, writers)) {
-			data = reinterpret_cast<const char*>(withoutStencilExport.data());
-			dataLength = withoutStencilExport.size() * sizeof(uint32_t);
-			for (const auto& name: writers) {
-				auto info = _functionInfos.find(name);
-				if (info != _functionInfos.end()) {
-					info->second.writesStencilUnsupported = true;
-				}
+		size_t wordCount = dataLength / sizeof(uint32_t);
+		std::unordered_set<std::string> functions;
+		if (!spirvStageIOFeatureFunctions(words, wordCount, feature, functions)) return;
+		if (!supported) {
+			if (withoutUnsupportedStageIO.empty()) {
+				withoutUnsupportedStageIO.assign(words, words + wordCount);
+			}
+			functions.clear();
+			if (!spirvWithoutStageIOFeature(withoutUnsupportedStageIO, feature, functions)) return;
+			data = reinterpret_cast<const char*>(withoutUnsupportedStageIO.data());
+			dataLength = withoutUnsupportedStageIO.size() * sizeof(uint32_t);
+		}
+		for (const auto& name: functions) {
+			auto info = _functionInfos.find(name);
+			if (info == _functionInfos.end()) continue;
+			info->second.stageIOFeatures |= stageIOFeatureBit(feature);
+			if (!supported) {
+				info->second.unsupportedStageIOFeatures |= stageIOFeatureBit(feature);
+				if (feature == StageIOFeature::StencilExport) info->second.writesStencilUnsupported = true;
 			}
 		}
-	}
+	};
+	removeStageIO(StageIOFeature::StencilExport, !!(_privateDevice->features() & PrivateDevice::Feature::ShaderStencilExport));
+	removeStageIO(StageIOFeature::Layer, _privateDevice->shaderOutputLayerEnabled());
+	removeStageIO(StageIOFeature::ViewportIndex,
+		_privateDevice->shaderOutputViewportIndexEnabled() && _privateDevice->multiViewportEnabled());
+	removeStageIO(StageIOFeature::ClipDistance, _privateDevice->shaderClipDistanceEnabled());
+	removeStageIO(StageIOFeature::SampleRateShading, _privateDevice->sampleRateShadingEnabled());
+	removeStageIO(StageIOFeature::PrimitiveId, _privateDevice->geometryShaderEnabled());
+	removeStageIO(StageIOFeature::DrawParameters, _privateDevice->shaderDrawParametersEnabled());
+	removeStageIO(StageIOFeature::PostDepthCoverage, !!(_privateDevice->features() & PrivateDevice::Feature::PostDepthCoverage));
 
 	// the varyings of a fragment function may have to be renumbered for a vertex function (fragmentModuleLinkedTo)
 	for (const auto& [name, funcInfo]: _functionInfos) {
@@ -240,8 +261,7 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 	createInfo.pCode = reinterpret_cast<const uint32_t*>(data);
 
 	if (DynamicVK::vkCreateShaderModule(_privateDevice->device(), &createInfo, nullptr, &_shaderModule) != VK_SUCCESS) {
-		// TODO
-		abort();
+		throw std::runtime_error("Vulkan rejected the SPIR-V shader module");
 	}
 
 	// the image type of each texture binding, which tells which of several arguments at one texture index a texture can be

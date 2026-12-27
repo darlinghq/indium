@@ -125,6 +125,12 @@ namespace Indium {
 		bool _fillModeNonSolid = false;
 		bool _depthClamp = false;
 		bool _sampleRateShading = false;
+		bool _multiViewport = false;
+		bool _shaderClipDistance = false;
+		bool _geometryShader = false;
+		bool _shaderDrawParameters = false;
+		bool _shaderOutputLayer = false;
+		bool _shaderOutputViewportIndex = false;
 		bool _depthBounds = false;
 		bool _occlusionQueryPrecise = false;
 		bool _hostQueryReset = false;
@@ -176,6 +182,7 @@ namespace Indium {
 			NonUniformStorageTexelBufferArrays    = 1 << 19, // shaderStorageTexelBufferArrayNonUniformIndexing
 			DynamicUniformTexelBufferArrays       = 1 << 20, // shaderUniformTexelBufferArrayDynamicIndexing
 			DynamicStorageTexelBufferArrays       = 1 << 21, // shaderStorageTexelBufferArrayDynamicIndexing
+			PostDepthCoverage                     = 1 << 22,
 		};
 
 		friend inline Feature operator|(Feature lhs, Feature rhs) {
@@ -390,6 +397,12 @@ namespace Indium {
 		 * which is enabled when the device has it).
 		 */
 		bool sampleRateShadingEnabled() const { return _sampleRateShading; }
+		bool multiViewportEnabled() const { return _multiViewport; }
+		bool shaderClipDistanceEnabled() const { return _shaderClipDistance; }
+		bool geometryShaderEnabled() const { return _geometryShader; }
+		bool shaderDrawParametersEnabled() const { return _shaderDrawParameters; }
+		bool shaderOutputLayerEnabled() const { return _shaderOutputLayer; }
+		bool shaderOutputViewportIndexEnabled() const { return _shaderOutputViewportIndex; }
 
 		/** Whether the depth bounds test is available (Vulkan's depthBounds, enabled when the device has it). */
 		bool depthBoundsEnabled() const { return _depthBounds; }

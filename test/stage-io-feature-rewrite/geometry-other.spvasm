@@ -1,0 +1,18 @@
+; Copyright (C) 2026 Lubos Dolezel
+OpCapability Shader
+OpCapability Geometry
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %output
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %output Location 0
+%void = OpTypeVoid
+%functionType = OpTypeFunction %void
+%float = OpTypeFloat 32
+%outputFloatPointer = OpTypePointer Output %float
+%one = OpConstant %float 1
+%output = OpVariable %outputFloatPointer Output
+%main = OpFunction %void None %functionType
+%entry = OpLabel
+OpStore %output %one
+OpReturn
+OpFunctionEnd

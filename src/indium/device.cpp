@@ -543,15 +543,24 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 	// visibility results need, and what arrays of descriptors need
 	auto descriptorIndexing = static_cast<Feature>(0);
 	{
+		VkPhysicalDeviceVulkan11Features supported11 {};
+		supported11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
 		VkPhysicalDeviceVulkan12Features supported12 {};
 		supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+		supported11.pNext = &supported12;
 		VkPhysicalDeviceFeatures2 supported {};
 		supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-		supported.pNext = &supported12;
+		supported.pNext = &supported11;
 		DynamicVK::vkGetPhysicalDeviceFeatures2(_physicalDevice, &supported);
 		_fillModeNonSolid = supported.features.fillModeNonSolid;
 		_depthClamp = supported.features.depthClamp;
 		_sampleRateShading = supported.features.sampleRateShading;
+		_multiViewport = supported.features.multiViewport;
+		_shaderClipDistance = supported.features.shaderClipDistance;
+		_geometryShader = supported.features.geometryShader;
+		_shaderDrawParameters = supported11.shaderDrawParameters;
+		_shaderOutputLayer = supported12.shaderOutputLayer;
+		_shaderOutputViewportIndex = supported12.shaderOutputViewportIndex;
 		_depthBounds = supported.features.depthBounds;
 		_occlusionQueryPrecise = supported.features.occlusionQueryPrecise;
 		_hostQueryReset = supported12.hostQueryReset;
@@ -599,6 +608,7 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		// No feature struct: a fragment function that writes the stencil reference ([[stencil]]) is SPIR-V with the
 		// StencilExportEXT capability, which a module may declare only with this extension enabled.
 		{ VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME, Feature::ShaderStencilExport },
+		{ VK_EXT_POST_DEPTH_COVERAGE_EXTENSION_NAME, Feature::PostDepthCoverage },
 	};
 
 	for (const auto& prop: extProps) {
@@ -1621,12 +1631,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		return std::make_shared<PrivateLibrary>(shared_from_this(), nullptr, 0, PrivateLibrary::FunctionInfoMap {});
 	}
 
-	// PrivateLibrary abort()s if vkCreateShaderModule rejects the module, so
-	// everything that would make it do so gets rejected here instead, where the
-	// reason can still name the module. A producer that hands over something
-	// that is not a module at all is the common case; a module that is valid
-	// but incompatible is Vulkan's to report, and its message is better than
-	// one invented here.
+	// Reject malformed input here, where the reason can still name the module.
 	if (!spirv) {
 		return fail("no SPIR-V data");
 	}
@@ -2098,7 +2103,11 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 	// The module bytes are only needed for the vkCreateShaderModule inside
 	// this constructor, which copies them, so the caller's buffer is not ours
 	// to free and does not have to outlive the call.
-	return std::make_shared<PrivateLibrary>(shared_from_this(), static_cast<const char*>(spirv), length, functionInfos);
+	try {
+		return std::make_shared<PrivateLibrary>(shared_from_this(), static_cast<const char*>(spirv), length, functionInfos);
+	} catch (const std::runtime_error& error) {
+		return fail(error.what());
+	}
 };
 
 std::shared_ptr<Indium::Texture> Indium::PrivateDevice::newTexture(const TextureDescriptor& descriptor) {

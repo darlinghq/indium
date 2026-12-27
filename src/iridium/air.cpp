@@ -7973,6 +7973,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	SPIRV::ResultID computeLocalSizeZ = SPIRV::ResultIDInvalid;
 	SPIRV::ResultID globalInvocationIdVar = SPIRV::ResultIDInvalid;
 	std::unordered_map<uint32_t, SPIRV::ResultID> computeInputVars;
+	std::unordered_map<uint32_t, SPIRV::ResultID> stageIntegerInputVars;
 
 	// The Input variable of a compute built-in, declared on first use.
 	auto computeInput = [&](SPIRV::BuiltinID builtin, SPIRV::ResultID valueType) {
@@ -7984,6 +7985,29 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.referenceGlobalVariable(it->second);
 		}
 		return builder.encodeLoad(valueType, it->second);
+	};
+	auto stageIntegerInput = [&](SPIRV::BuiltinID builtin, std::optional<SPIRV::Capability> capability, bool arrayOfOne) {
+		auto [it, inserted] = stageIntegerInputVars.try_emplace(static_cast<uint32_t>(builtin), SPIRV::ResultIDInvalid);
+		if (inserted) {
+			auto variableType = u32Type;
+			if (arrayOfOne) {
+				SPIRV::Type arrayType(SPIRV::Type::ArrayTag {}, u32Type, 1, sizeof(uint32_t), alignof(uint32_t));
+				arrayType.layoutFree = true;
+				variableType = builder.declareType(arrayType);
+			}
+			auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, variableType, 8));
+			it->second = builder.addGlobalVariable(pointerType, SPIRV::StorageClass::Input);
+			builder.addDecoration(it->second, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(builtin) } });
+			if (funcInfo.type == FunctionType::Fragment) {
+				builder.addDecoration(it->second, SPIRV::Decoration { SPIRV::DecorationType::Flat });
+			}
+			builder.referenceGlobalVariable(it->second);
+			if (capability) builder.requireCapability(*capability);
+		}
+		if (!arrayOfOne) return builder.encodeLoad(u32Type, it->second);
+		auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, u32Type, 8));
+		auto pointer = builder.encodeAccessChain(pointerType, it->second, { builder.declareConstantScalar<uint32_t>(0) });
+		return builder.encodeLoad(u32Type, pointer);
 	};
 	// a 32-bit built-in as the integer type of a parameter, which may be narrower or wider. OpUConvert's result is
 	// unsigned, while the parameter's type, like every integer type from LLVM, is signed.
@@ -8022,6 +8046,15 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	if (selectedStage == SIZE_MAX) {
 		throw ImpossibleResultID("entry function has no matching stage metadata");
 	}
+	std::vector<LLVMValueRef> returnValueOperands(DynamicLLVM::LLVMGetMDNodeNumOperands(rootInfoOperands[1]));
+	DynamicLLVM::LLVMGetMDNodeOperands(rootInfoOperands[1], returnValueOperands.data());
+	auto isMarked = [](LLVMValueRef descriptor, std::string_view mark) {
+		std::vector<LLVMValueRef> info(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
+		DynamicLLVM::LLVMGetMDNodeOperands(descriptor, info.data());
+		return std::any_of(info.begin(), info.end(), [mark](LLVMValueRef value) {
+			return DynamicLLVM::LLVMIsAMDString(value) && llvmMDStringToStringView(value) == mark;
+		});
+	};
 
 	if (selectedStage == 0) {
 		// this is a vertex shader
@@ -8036,13 +8069,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		});
 
 		// declare the GLSL PerVertex structure. An output interface block carries no explicit layout.
+		std::unordered_set<SPIRV::Decoration> positionDecorations {
+			SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::Position) } },
+		};
+		if (std::any_of(returnValueOperands.begin(), returnValueOperands.end(), [&](LLVMValueRef descriptor) {
+			return isMarked(descriptor, "air.position") && isMarked(descriptor, "air.invariant");
+		})) {
+			positionDecorations.insert(SPIRV::Decoration { SPIRV::DecorationType::Invariant });
+		}
 		SPIRV::Type perVertexStructInst(SPIRV::Type::StructureTag {}, {
 			SPIRV::Type::Member {
 				vec4Type,
 				0,
-				{
-					SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::Position) } },
-				}
+				std::move(positionDecorations),
 			},
 			// TODO: declare the rest of the structure
 		}, floatTypeInst.size * 4, floatTypeInst.alignment);
@@ -8081,6 +8120,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			_name,
 			{},
 		});
+		for (size_t i = 3; i < rootInfoOperands.size(); ++i) {
+			if (rootInfoOperands[i] && DynamicLLVM::LLVMIsAMDString(rootInfoOperands[i])
+				&& llvmMDStringToStringView(rootInfoOperands[i]) == "early_fragment_tests") {
+				builder.addExecutionMode(funcID.id, { SPIRV::ExecutionMode::EarlyFragmentTests, false, {} });
+			}
+		}
 
 		// declare the fragment coordinate input variable
 		auto ptrVec4Type = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, vec4Type, 8));
@@ -8173,19 +8218,28 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		return spirvTypeForAIRTypeName(builder, _module.get(), llvmMDStringToStringView(typeNameNode));
 	};
 
-	std::vector<LLVMValueRef> returnValueOperands(DynamicLLVM::LLVMGetMDNodeNumOperands(rootInfoOperands[1]));
-	DynamicLLVM::LLVMGetMDNodeOperands(rootInfoOperands[1], returnValueOperands.data());
-
-	auto isMarked = [](LLVMValueRef descriptor, std::string_view mark) {
-		std::vector<LLVMValueRef> info(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
-		DynamicLLVM::LLVMGetMDNodeOperands(descriptor, info.data());
-		return std::any_of(info.begin(), info.end(), [mark](LLVMValueRef value) {
-			return DynamicLLVM::LLVMIsAMDString(value) && llvmMDStringToStringView(value) == mark;
-		});
-	};
 	auto isPositionOutput = [&](LLVMValueRef descriptor) {
 		return isMarked(descriptor, "air.position");
 	};
+	auto descriptorKind = [](LLVMValueRef descriptor) -> std::string_view {
+		std::vector<LLVMValueRef> info(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
+		DynamicLLVM::LLVMGetMDNodeOperands(descriptor, info.data());
+		return !info.empty() && info[0] && DynamicLLVM::LLVMIsAMDString(info[0])
+			? llvmMDStringToStringView(info[0]) : std::string_view();
+	};
+	auto addMode = [&](SPIRV::ExecutionMode mode) {
+		builder.addExecutionMode(funcID.id, { mode, false, {} });
+	};
+	auto builtinOutput = [&](SPIRV::ResultID type, SPIRV::BuiltinID builtin) {
+		auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
+		auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
+		builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(builtin) } });
+		builder.referenceGlobalVariable(var);
+		return var;
+	};
+	enum class OutputStoreKind { Ordinary, Position, PointSize, ClipDistance, SampleMask };
+	std::vector<OutputStoreKind> outputStoreKinds;
+	std::vector<uint32_t> outputElementCounts;
 
 	// the member of the return struct that is the point size, or SIZE_MAX
 	size_t pointSizeOutputIndex = SIZE_MAX;
@@ -8206,42 +8260,150 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		uint32_t location = 0;
 		for (size_t i = 0; i < returnValueOperands.size(); ++i) {
 			auto& returnValueOperand = returnValueOperands[i];
+			auto kind = descriptorKind(returnValueOperand);
+			auto llvmType = DynamicLLVM::LLVMStructGetTypeAtIndex(funcRetType, i);
+			auto type = llvmTypeToSPIRVType(builder, llvmType);
 
-			bool isSpecial = isPositionOutput(returnValueOperand);
-			if (isSpecial) {
+			if (isPositionOutput(returnValueOperand)) {
+				if (funcInfo.type != FunctionType::Vertex || type != vec4Type) {
+					throw ImpossibleResultID("output member " + std::to_string(i) + " has an invalid air.position type");
+				}
 				_positionOutputIndex = i;
 				_outputValueIDs.push_back(SPIRV::ResultIDInvalid);
 				_outputStoreTypes.push_back(SPIRV::ResultIDInvalid);
+				outputStoreKinds.push_back(OutputStoreKind::Position);
+				outputElementCounts.push_back(1);
+				continue;
 			}
 
 			// [[point_size]] is the PointSize built-in, not a varying: it takes no Location and pairs with no input
 			if (funcInfo.type == FunctionType::Vertex && isMarked(returnValueOperand, "air.point_size")) {
-				isSpecial = true;
 				pointSizeOutputIndex = i;
 				_outputValueIDs.push_back(SPIRV::ResultIDInvalid);
 				_outputStoreTypes.push_back(SPIRV::ResultIDInvalid);
+				outputStoreKinds.push_back(OutputStoreKind::PointSize);
+				outputElementCounts.push_back(1);
+				continue;
 			}
 
-			if (!isSpecial) {
-				auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMStructGetTypeAtIndex(funcRetType, i));
-				auto storeType = widenedInterfaceType(builder, type);
-				if (storeType != SPIRV::ResultIDInvalid && funcInfo.type == FunctionType::Fragment) {
-					storeType = signedForDescriptor(builder, storeType, returnValueOperand);
+			if (funcInfo.type == FunctionType::Vertex && kind == "air.clip_distance") {
+				uint32_t count = 1;
+				if (auto countNode = findAIMDValue(returnValueOperand, "air.clip_distance_array_size")) {
+					if (!DynamicLLVM::LLVMIsAConstantInt(countNode)) {
+						throw ImpossibleResultID("output member " + std::to_string(i) + " has an invalid air.clip_distance_array_size");
+					}
+					count = DynamicLLVM::LLVMConstIntGetZExtValue(countNode);
 				}
-				if (storeType != SPIRV::ResultIDInvalid) {
-					type = storeType;
+				bool scalar = DynamicLLVM::LLVMGetTypeKind(llvmType) == LLVMFloatTypeKind;
+				bool array = DynamicLLVM::LLVMGetTypeKind(llvmType) == LLVMArrayTypeKind
+					&& DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMGetElementType(llvmType)) == LLVMFloatTypeKind
+					&& DynamicLLVM::LLVMGetArrayLength(llvmType) == count;
+				if (count < 1 || count > 8 || (!scalar && !array) || (scalar && count != 1)) {
+					throw ImpossibleResultID("output member " + std::to_string(i) + " has an invalid air.clip_distance type or size");
 				}
-				auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
-				auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
-				builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(returnValueOperand, location) } });
-				if (funcInfo.type == FunctionType::Vertex) {
-					recordVarying(returnValueOperand, airInterfaceLocation(returnValueOperand, location));
-				}
-				++location;
+				SPIRV::Type arrayType(SPIRV::Type::ArrayTag {}, floatType, count, sizeof(float) * count, alignof(float));
+				arrayType.layoutFree = true;
+				auto interfaceType = builder.declareType(arrayType);
+				auto var = builtinOutput(interfaceType, SPIRV::BuiltinID::ClipDistance);
+				builder.requireCapability(SPIRV::Capability::ClipDistance);
 				_outputValueIDs.push_back(var);
-				_outputStoreTypes.push_back(storeType);
-				builder.referenceGlobalVariable(var);
+				_outputStoreTypes.push_back(interfaceType);
+				outputStoreKinds.push_back(OutputStoreKind::ClipDistance);
+				outputElementCounts.push_back(count);
+				continue;
 			}
+
+			if (funcInfo.type == FunctionType::Vertex && (kind == "air.render_target_array_index" || kind == "air.viewport_array_index")) {
+				auto typeNameNode = findAIMDValue(returnValueOperand, "air.arg_type_name");
+				auto typeName = typeNameNode ? llvmMDStringToStringView(typeNameNode) : std::string_view();
+				if (DynamicLLVM::LLVMGetTypeKind(llvmType) != LLVMIntegerTypeKind
+					|| (DynamicLLVM::LLVMGetIntTypeWidth(llvmType) != 16 && DynamicLLVM::LLVMGetIntTypeWidth(llvmType) != 32)
+					|| (typeName != "uint" && typeName != "ushort")) {
+					throw ImpossibleResultID("output member " + std::to_string(i) + " of kind " + std::string(kind) + " has an invalid type");
+				}
+				auto u32Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, false));
+				bool layer = kind == "air.render_target_array_index";
+				auto var = builtinOutput(u32Type, layer ? SPIRV::BuiltinID::Layer : SPIRV::BuiltinID::ViewportIndex);
+				builder.requireCapability(layer ? SPIRV::Capability::ShaderLayer : SPIRV::Capability::ShaderViewportIndex);
+				_outputValueIDs.push_back(var);
+				_outputStoreTypes.push_back(u32Type);
+				outputStoreKinds.push_back(OutputStoreKind::Ordinary);
+				outputElementCounts.push_back(1);
+				continue;
+			}
+
+			if (funcInfo.type == FunctionType::Fragment && kind == "air.depth") {
+				if (type != floatType) {
+					throw ImpossibleResultID("output member " + std::to_string(i) + " has an invalid air.depth type");
+				}
+				auto qualifierNode = findAIMDValue(returnValueOperand, "air.depth_qualifier");
+				auto qualifier = qualifierNode && DynamicLLVM::LLVMIsAMDString(qualifierNode)
+					? llvmMDStringToStringView(qualifierNode) : std::string_view();
+				if (qualifier != "air.any" && qualifier != "air.less" && qualifier != "air.greater") {
+					throw ImpossibleResultID("output member " + std::to_string(i) + " has an invalid air.depth_qualifier");
+				}
+				auto var = builtinOutput(floatType, SPIRV::BuiltinID::FragDepth);
+				addMode(SPIRV::ExecutionMode::DepthReplacing);
+				if (qualifier == "air.less") addMode(SPIRV::ExecutionMode::DepthLess);
+				if (qualifier == "air.greater") addMode(SPIRV::ExecutionMode::DepthGreater);
+				_outputValueIDs.push_back(var);
+				_outputStoreTypes.push_back(SPIRV::ResultIDInvalid);
+				outputStoreKinds.push_back(OutputStoreKind::Ordinary);
+				outputElementCounts.push_back(1);
+				continue;
+			}
+
+			if (funcInfo.type == FunctionType::Fragment && kind == "air.stencil") {
+				if (DynamicLLVM::LLVMGetTypeKind(llvmType) != LLVMIntegerTypeKind || DynamicLLVM::LLVMGetIntTypeWidth(llvmType) != 32) {
+					throw ImpossibleResultID("output member " + std::to_string(i) + " has an invalid air.stencil type");
+				}
+				auto u32Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, false));
+				auto var = builtinOutput(u32Type, SPIRV::BuiltinID::FragStencilRefEXT);
+				builder.requireCapability(SPIRV::Capability::StencilExportEXT);
+				builder.requireExtension("SPV_EXT_shader_stencil_export");
+				addMode(SPIRV::ExecutionMode::StencilRefReplacingEXT);
+				_outputValueIDs.push_back(var);
+				_outputStoreTypes.push_back(u32Type);
+				outputStoreKinds.push_back(OutputStoreKind::Ordinary);
+				outputElementCounts.push_back(1);
+				continue;
+			}
+
+			if (funcInfo.type == FunctionType::Fragment && kind == "air.sample_mask") {
+				if (DynamicLLVM::LLVMGetTypeKind(llvmType) != LLVMIntegerTypeKind || DynamicLLVM::LLVMGetIntTypeWidth(llvmType) != 32) {
+					throw ImpossibleResultID("output member " + std::to_string(i) + " has an invalid air.sample_mask type");
+				}
+				auto u32Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, false));
+				SPIRV::Type arrayType(SPIRV::Type::ArrayTag {}, u32Type, 1, sizeof(uint32_t), alignof(uint32_t));
+				arrayType.layoutFree = true;
+				auto var = builtinOutput(builder.declareType(arrayType), SPIRV::BuiltinID::SampleMask);
+				_outputValueIDs.push_back(var);
+				_outputStoreTypes.push_back(u32Type);
+				outputStoreKinds.push_back(OutputStoreKind::SampleMask);
+				outputElementCounts.push_back(1);
+				continue;
+			}
+
+			bool ordinary = (funcInfo.type == FunctionType::Vertex && kind == "air.vertex_output")
+				|| (funcInfo.type == FunctionType::Fragment && kind == "air.render_target");
+			if (!ordinary && kind.substr(0, 4) == "air.") {
+				throw ImpossibleResultID("output member " + std::to_string(i) + " of kind " + std::string(kind) + " is not supported");
+			}
+			auto storeType = widenedInterfaceType(builder, type);
+			if (storeType != SPIRV::ResultIDInvalid && funcInfo.type == FunctionType::Fragment) {
+				storeType = signedForDescriptor(builder, storeType, returnValueOperand);
+			}
+			if (storeType != SPIRV::ResultIDInvalid) type = storeType;
+			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
+			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
+			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(returnValueOperand, location) } });
+			if (funcInfo.type == FunctionType::Vertex) recordVarying(returnValueOperand, airInterfaceLocation(returnValueOperand, location));
+			++location;
+			_outputValueIDs.push_back(var);
+			_outputStoreTypes.push_back(storeType);
+			outputStoreKinds.push_back(OutputStoreKind::Ordinary);
+			outputElementCounts.push_back(1);
+			builder.referenceGlobalVariable(var);
 		}
 	} else if (DynamicLLVM::LLVMGetTypeKind(funcRetType) != LLVMVoidTypeKind) {
 		auto type = llvmTypeToSPIRVType(builder, funcRetType);
@@ -8252,7 +8414,15 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			_positionOutputIndex = 0;
 			_outputValueIDs.push_back(SPIRV::ResultIDInvalid);
 			_outputStoreTypes.push_back(SPIRV::ResultIDInvalid);
+			outputStoreKinds.push_back(OutputStoreKind::Position);
+			outputElementCounts.push_back(1);
 		} else {
+			auto kind = returnValueOperands.empty() ? std::string_view() : descriptorKind(returnValueOperands[0]);
+			if (!returnValueOperands.empty() && kind.substr(0, 4) == "air."
+				&& ((funcInfo.type == FunctionType::Vertex && kind != "air.vertex_output")
+					|| (funcInfo.type == FunctionType::Fragment && kind != "air.render_target"))) {
+				throw ImpossibleResultID("output of kind " + std::string(kind) + " is not supported");
+			}
 			auto storeType = widenedInterfaceType(builder, type);
 			if (storeType != SPIRV::ResultIDInvalid && funcInfo.type == FunctionType::Fragment && !returnValueOperands.empty()) {
 				storeType = signedForDescriptor(builder, storeType, returnValueOperands[0]);
@@ -8268,6 +8438,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			}
 			_outputValueIDs.push_back(var);
 			_outputStoreTypes.push_back(storeType);
+			outputStoreKinds.push_back(OutputStoreKind::Ordinary);
+			outputElementCounts.push_back(1);
 			builder.referenceGlobalVariable(var);
 		}
 	}
@@ -8543,6 +8715,24 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			_parameterIDs.push_back(value);
 			builder.associateExistingResultID(value, llparamVal);
 			builder.setResultType(value, type);
+		} else if (kind == "air.base_vertex" || kind == "air.base_instance") {
+			if (funcInfo.type != FunctionType::Vertex) {
+				throw ImpossibleResultID("argument " + std::to_string(i) + " of kind " + std::string(kind) + " is not a vertex input");
+			}
+			auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
+			auto typeNameNode = findAIMDValue(parameterOperand, "air.arg_type_name");
+			auto typeName = typeNameNode ? llvmMDStringToStringView(typeNameNode) : std::string_view();
+			if (DynamicLLVM::LLVMGetTypeKind(parameterType) != LLVMIntegerTypeKind
+				|| (DynamicLLVM::LLVMGetIntTypeWidth(parameterType) != 16 && DynamicLLVM::LLVMGetIntTypeWidth(parameterType) != 32)
+				|| (typeName != "uint" && typeName != "ushort")) {
+				throw ImpossibleResultID("argument " + std::to_string(i) + " of kind " + std::string(kind) + " must be uint or ushort");
+			}
+			auto builtin = kind == "air.base_vertex" ? SPIRV::BuiltinID::BaseVertex : SPIRV::BuiltinID::BaseInstance;
+			auto type = llvmTypeToSPIRVType(builder, parameterType);
+			auto value = asParameterType(stageIntegerInput(builtin, SPIRV::Capability::DrawParameters, false), type);
+			_parameterIDs.push_back(value);
+			builder.associateExistingResultID(value, llparamVal);
+			builder.setResultType(value, type);
 		} else if (kind == "air.buffer" || kind == "air.indirect_buffer") {
 			// find the location index info
 			size_t infoIdx = 0;
@@ -8577,12 +8767,60 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			++bufferIndex;
 		} else if (kind == "air.instance_id") {
+			auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
+			if (DynamicLLVM::LLVMGetTypeKind(parameterType) != LLVMIntegerTypeKind
+				|| (DynamicLLVM::LLVMGetIntTypeWidth(parameterType) != 16 && DynamicLLVM::LLVMGetIntTypeWidth(parameterType) != 32)) {
+				throw ImpossibleResultID("instance_id must be a 16-bit or 32-bit integer");
+			}
 			auto var = builder.addGlobalVariable(ptrIntType, SPIRV::StorageClass::Input);
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::InstanceIndex) } });
 			builder.referenceGlobalVariable(var);
 			// the parameter may be a ushort, while InstanceIndex has 32 bits
-			auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(llparam));
+			auto type = llvmTypeToSPIRVType(builder, parameterType);
 			auto value = asParameterType(builder.encodeLoad(intType, var), type);
+			_parameterIDs.push_back(value);
+			builder.associateExistingResultID(value, llparamVal);
+			builder.setResultType(value, type);
+		} else if (kind == "air.primitive_id" || kind == "air.sample_id" || kind == "air.sample_mask_in"
+			|| kind == "air.render_target_array_index" || kind == "air.viewport_array_index") {
+			if (funcInfo.type != FunctionType::Fragment) {
+				throw ImpossibleResultID("argument " + std::to_string(i) + " of kind " + std::string(kind) + " is not a fragment input");
+			}
+			auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
+			auto width = DynamicLLVM::LLVMGetTypeKind(parameterType) == LLVMIntegerTypeKind
+				? DynamicLLVM::LLVMGetIntTypeWidth(parameterType) : 0;
+			auto typeNameNode = findAIMDValue(parameterOperand, "air.arg_type_name");
+			auto typeName = typeNameNode ? llvmMDStringToStringView(typeNameNode) : std::string_view();
+			bool layer = kind == "air.render_target_array_index";
+			bool viewport = kind == "air.viewport_array_index";
+			bool narrowAllowed = layer || viewport;
+			if ((width != 32 && (!narrowAllowed || width != 16)) || (typeName != "uint" && (!narrowAllowed || typeName != "ushort"))) {
+				throw ImpossibleResultID("argument " + std::to_string(i) + " of kind " + std::string(kind) + " has an invalid type");
+			}
+			SPIRV::BuiltinID builtin = SPIRV::BuiltinID::PrimitiveId;
+			std::optional<SPIRV::Capability> capability = SPIRV::Capability::Geometry;
+			bool arrayOfOne = false;
+			if (kind == "air.sample_id") {
+				builtin = SPIRV::BuiltinID::SampleId;
+				capability = SPIRV::Capability::SampleRateShading;
+			} else if (kind == "air.sample_mask_in") {
+				builtin = SPIRV::BuiltinID::SampleMask;
+				capability.reset();
+				arrayOfOne = true;
+				if (hasAIMDFlag(parameterOperand, "air.post_depth_coverage")) {
+					builder.requireCapability(SPIRV::Capability::SampleMaskPostDepthCoverage);
+					builder.requireExtension("SPV_KHR_post_depth_coverage");
+					addMode(SPIRV::ExecutionMode::PostDepthCoverage);
+				}
+			} else if (layer) {
+				builtin = SPIRV::BuiltinID::Layer;
+				capability = SPIRV::Capability::ShaderLayer;
+			} else if (viewport) {
+				builtin = SPIRV::BuiltinID::ViewportIndex;
+				capability = SPIRV::Capability::ShaderViewportIndex;
+			}
+			auto type = llvmTypeToSPIRVType(builder, parameterType);
+			auto value = asParameterType(stageIntegerInput(builtin, capability, arrayOfOne), type);
 			_parameterIDs.push_back(value);
 			builder.associateExistingResultID(value, llparamVal);
 			builder.setResultType(value, type);
@@ -10887,11 +11125,32 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 									auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
 									auto ptr = builder.encodeAccessChain(ptrType, perVertexVar, { builder.declareConstantScalar<int32_t>(0) });
 									builder.encodeStore(ptr, elm);
+								} else if (outputStoreKinds[i] == OutputStoreKind::ClipDistance) {
+									std::vector<SPIRV::ResultID> elements;
+									for (uint32_t element = 0; element < outputElementCounts[i]; ++element) {
+										elements.push_back(outputElementCounts[i] == 1 ? elm
+											: builder.encodeCompositeExtract(floatType, elm, { element }));
+									}
+									builder.encodeStore(_outputValueIDs[i], builder.encodeOp(SPIRV::Opcode::CompositeConstruct, _outputStoreTypes[i], elements));
 								} else {
 									if (_outputStoreTypes[i] != SPIRV::ResultIDInvalid) {
-										elm = convertInterfaceValue(builder, _outputStoreTypes[i], elm);
+										auto from = *builder.reverseLookupType(type);
+										auto to = *builder.reverseLookupType(_outputStoreTypes[i]);
+										auto component = [&](const SPIRV::Type& valueType) {
+											return valueType.backingType == SPIRV::Type::BackingType::Vector
+												? *builder.reverseLookupType(valueType.targetType) : valueType;
+										};
+										elm = component(from).scalarWidth == component(to).scalarWidth
+											? builder.encodeBitcast(_outputStoreTypes[i], elm)
+											: convertInterfaceValue(builder, _outputStoreTypes[i], elm);
 									}
-									builder.encodeStore(_outputValueIDs[i], elm);
+									if (outputStoreKinds[i] == OutputStoreKind::SampleMask) {
+										auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, _outputStoreTypes[i], 8));
+										auto ptr = builder.encodeAccessChain(ptrType, _outputValueIDs[i], { builder.declareConstantScalar<uint32_t>(0) });
+										builder.encodeStore(ptr, elm);
+									} else {
+										builder.encodeStore(_outputValueIDs[i], elm);
+									}
 								}
 							}
 						} else if (_positionOutputIndex == 0) {
