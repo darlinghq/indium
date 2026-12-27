@@ -108,6 +108,8 @@ namespace Indium {
 		// The function writes the stencil reference ([[stencil]]) and the device cannot: it has no
 		// VK_EXT_shader_stencil_export. A render pipeline with it as its fragment function is refused.
 		bool writesStencilUnsupported = false;
+		/** Why this device cannot create a pipeline for the function's resource arrays. */
+		std::string resourceArrayUnavailableReason;
 		// the SpecIds of the stage-in region's origin and size (x, y, z each), for a kernel that reads them
 		std::optional<std::array<uint32_t, 6>> stageInRegionSpecializationIDs;
 		// see Iridium::FunctionInfo::externalFunctions and callsThroughAddresses: what a pipeline of the function has to link
@@ -160,7 +162,7 @@ namespace Indium {
 	/** Whether an argument of the function, or a member of its argument buffers, is an array of textures or samplers. */
 	inline bool hasResourceArrays(const FunctionInfo& info) {
 		for (const auto& binding: info.bindings) {
-			if (binding.arrayLength > 1) {
+			if (binding.resourceArray || binding.arrayLength > 1) {
 				return true;
 			}
 		}

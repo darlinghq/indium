@@ -77,6 +77,23 @@ done:
   ret void
 }
 
+; the red component of images[index] and images[30]
+define void @large_elements(ptr byval([31 x ptr addrspace(1)]) %images, ptr addrspace(2) %index, ptr addrspace(1) %out) {
+entry:
+  %i = load i32, ptr addrspace(2) %index, align 4
+  %iw = zext i32 %i to i64
+  %ati = getelementptr inbounds [31 x ptr addrspace(1)], ptr %images, i64 0, i64 %iw
+  %imagei = load ptr addrspace(1), ptr %ati, align 8
+  %a = call <4 x float> @air.read_texture_2d.v4f32(ptr addrspace(1) %imagei, <2 x i32> zeroinitializer, i32 0)
+  store <4 x float> %a, ptr addrspace(1) %out, align 16
+  %at30 = getelementptr inbounds [31 x ptr addrspace(1)], ptr %images, i64 0, i64 30
+  %image30 = load ptr addrspace(1), ptr %at30, align 8
+  %b = call <4 x float> @air.read_texture_2d.v4f32(ptr addrspace(1) %image30, <2 x i32> zeroinitializer, i32 0)
+  %out1 = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 1
+  store <4 x float> %b, ptr addrspace(1) %out1, align 16
+  ret void
+}
+
 ; images[index].write(color, gid)
 define void @write_element(ptr byval([3 x ptr addrspace(1)]) %images, ptr addrspace(2) %color, ptr addrspace(2) %index, <2 x i32> %gid) {
 entry:
@@ -131,6 +148,25 @@ entry:
   ret void
 }
 
+; a texel right of the edge, through samplers[index] and samplers[0]
+define void @large_sampler_elements(ptr addrspace(1) %image, ptr byval([16 x ptr addrspace(2)]) %samplers, ptr addrspace(2) %index, ptr addrspace(1) %out) {
+entry:
+  %i = load i32, ptr addrspace(2) %index, align 4
+  %iw = zext i32 %i to i64
+  %ati = getelementptr inbounds [16 x ptr addrspace(2)], ptr %samplers, i64 0, i64 %iw
+  %si = load ptr addrspace(2), ptr %ati, align 8
+  %a = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %image, ptr addrspace(2) %si, <2 x float> <float 1.125, float 0.5>, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)
+  %av = extractvalue { <4 x float>, i8 } %a, 0
+  store <4 x float> %av, ptr addrspace(1) %out, align 16
+  %at0 = getelementptr inbounds [16 x ptr addrspace(2)], ptr %samplers, i64 0, i64 0
+  %s0 = load ptr addrspace(2), ptr %at0, align 8
+  %b = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %image, ptr addrspace(2) %s0, <2 x float> <float 1.125, float 0.5>, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)
+  %bv = extractvalue { <4 x float>, i8 } %b, 0
+  %out1 = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 1
+  store <4 x float> %bv, ptr addrspace(1) %out1, align 16
+  ret void
+}
+
 ; what a helper function leaves behind that takes a structure { float scale; array<texture2d<float>, 2> a; array<texture2d<float>, 3> b; }
 ; by value: the arrays are copied into a local variable, and the elements read back from it, one of them as an integer
 define void @copied_elements(ptr byval([2 x ptr addrspace(1)]) %a, ptr byval([3 x ptr addrspace(1)]) %b, ptr addrspace(2) %s, ptr addrspace(2) %index, ptr addrspace(1) %out) {
@@ -176,6 +212,24 @@ entry:
   ret <4 x float> %p1
 }
 
+; the covering triangle, with a one-element texture array used in the vertex stage
+define <4 x float> @cover_array(i32 %vid, ptr byval([1 x ptr addrspace(1)]) %images) {
+entry:
+  %at = getelementptr inbounds [1 x ptr addrspace(1)], ptr %images, i64 0, i64 0
+  %image = load ptr addrspace(1), ptr %at, align 8
+  %width = call i32 @air.get_width_texture_2d(ptr addrspace(1) %image, i32 0)
+  %widthf = uitofp i32 %width to float
+  %shift = fmul float %widthf, 9.765625e-04
+  %is1 = icmp eq i32 %vid, 1
+  %is2 = icmp eq i32 %vid, 2
+  %x0 = select i1 %is1, float 3.000000e+00, float -1.000000e+00
+  %x = fadd float %x0, %shift
+  %y = select i1 %is2, float 3.000000e+00, float -1.000000e+00
+  %p0 = insertelement <4 x float> <float 0.000000e+00, float 0.000000e+00, float 0.000000e+00, float 1.000000e+00>, float %x, i32 0
+  %p1 = insertelement <4 x float> %p0, float %y, i32 1
+  ret <4 x float> %p1
+}
+
 ; images[uint(position.x) % 4], another element for each column of pixels
 define <4 x float> @columns(<4 x float> %position, ptr byval([4 x ptr addrspace(1)]) %images, ptr addrspace(2) %s) {
 entry:
@@ -190,8 +244,8 @@ entry:
   ret <4 x float> %av
 }
 
-!air.kernel = !{!0, !10, !20, !25, !30, !35, !40}
-!air.vertex = !{!50}
+!air.kernel = !{!0, !10, !20, !25, !30, !35, !40, !62, !67}
+!air.vertex = !{!50, !72}
 !air.fragment = !{!55}
 
 !0 = !{ptr @sample_elements, !1, !2}
@@ -252,3 +306,17 @@ entry:
 !59 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
 !60 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 4, !"air.sample", !"air.arg_type_name", !"array<texture2d<float, sample>, 4>", !"air.arg_name", !"images"}
 !61 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+
+!62 = !{ptr @large_elements, !1, !63}
+!63 = !{!64, !65, !66}
+!64 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 31, !"air.read", !"air.arg_type_name", !"array<texture2d<float, read>, 31>", !"air.arg_name", !"images"}
+!65 = !{i32 1, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"uint", !"air.arg_name", !"index"}
+!66 = !{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+
+!67 = !{ptr @large_sampler_elements, !1, !68}
+!68 = !{!3, !69, !65, !66}
+!69 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 16, !"air.arg_type_name", !"array<sampler, 16>", !"air.arg_name", !"samplers"}
+
+!72 = !{ptr @cover_array, !51, !73}
+!73 = !{!54, !74}
+!74 = !{i32 1, !"air.texture", !"air.location_index", i32 7, i32 1, !"air.read", !"air.arg_type_name", !"array<texture2d<float, read>, 1>", !"air.arg_name", !"images"}

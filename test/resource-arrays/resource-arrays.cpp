@@ -155,6 +155,18 @@ void read(Context& context) {
 		expect(values, { 1, 4, 3.0f + index, 7 }, "a kernel samples element " + std::to_string(index) + ", the ones at constant indices and the textures around the array");
 	}
 
+	std::vector<std::shared_ptr<Indium::Texture>> largeTextures;
+	for (size_t i = 0; i < 31; ++i) {
+		largeTextures.push_back(context.solid(i + 1));
+	}
+	auto largeIndex = context.buffer(uint32_t { 7 });
+	expect(context.results("large_elements", 2, 4, [&](auto& encoder) {
+		for (size_t i = 0; i < largeTextures.size(); ++i) {
+			encoder.setTexture(largeTextures[i], i);
+		}
+		encoder.setBuffer(largeIndex, 0, 0);
+	}), { 8, 31 }, "a kernel reads dynamic and constant elements of a 31-texture array");
+
 	// element i is at texture index 1 + i; nothing is bound to element 2
 	auto narrow = context.solid(0.5f, 4);
 	expect(context.results("read_elements", 4, 1, [&](auto& encoder) {
@@ -178,6 +190,15 @@ void read(Context& context) {
 		}), { index == 0 ? 2.0f : 1.0f, 1 }, "a kernel samples through sampler " + std::to_string(index) + " of an array and through sampler 1");
 	}
 
+	auto largeSamplerIndex = context.buffer(uint32_t { 15 });
+	expect(context.results("large_sampler_elements", 2, 4, [&](auto& encoder) {
+		encoder.setTexture(halves, 0);
+		for (size_t i = 0; i < 16; ++i) {
+			encoder.setSamplerState(i == 15 ? repeat : clamp, i);
+		}
+		encoder.setBuffer(largeSamplerIndex, 0, 0);
+	}), { 1, 2 }, "a kernel samples dynamic and constant elements of a 16-sampler array");
+
 	for (uint32_t index = 0; index < 3; ++index) {
 		auto indexBuffer = context.buffer(index);
 		expect(context.results("copied_elements", 2, 4, [&](auto& encoder) {
@@ -191,7 +212,7 @@ void read(Context& context) {
 
 	// a fragment function samples another element in each column
 	Indium::RenderPipelineDescriptor pipelineDescriptor {};
-	pipelineDescriptor.vertexFunction = context.library->newFunction("cover");
+	pipelineDescriptor.vertexFunction = context.library->newFunction("cover_array");
 	pipelineDescriptor.fragmentFunction = context.library->newFunction("columns");
 	pipelineDescriptor.colorAttachments.emplace_back();
 	pipelineDescriptor.colorAttachments[0].pixelFormat = PixelFormat::RGBA32Float;
@@ -205,10 +226,15 @@ void read(Context& context) {
 	auto commandBuffer = context.queue->commandBuffer();
 	auto encoder = commandBuffer->renderCommandEncoder(pass);
 	encoder->setRenderPipelineState(pipeline);
+	encoder->setVertexTexture(context.solid(0.5f), 7);
 	for (size_t i = 0; i < 4; ++i) {
 		encoder->setFragmentTexture(textures[i], i);
 	}
 	encoder->setFragmentSamplerState(clamp, 0);
+	encoder->setScissorRect(Indium::ScissorRect { size, size / 2, 0, 0 });
+	encoder->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+	encoder->setFragmentTexture(context.solid(9), 1);
+	encoder->setScissorRect(Indium::ScissorRect { size, size / 2, size / 2, 0 });
 	encoder->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
 	encoder->endEncoding();
 	commandBuffer->commit();
@@ -218,9 +244,10 @@ void read(Context& context) {
 	std::vector<float> got, want;
 	for (size_t i = 0; i < size * size; ++i) {
 		got.push_back(texels[i * 4]);
-		want.push_back(i % size % 4 + 1);
+		const size_t column = i % size;
+		want.push_back(column >= size / 2 && column % 4 == 1 ? 9 : column % 4 + 1);
 	}
-	expect(got, want, "a fragment function samples another element in each column of pixels");
+	expect(got, want, "vertex and fragment arrays work, and one fragment element can be rebound between draws");
 }
 
 void write(Context& context) {
