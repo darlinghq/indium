@@ -3,10 +3,12 @@
 // The vertex input state a render pipeline gives Vulkan (VertexInputPlan): constant step function
 // layouts become stride-zero bindings, only the attributes the vertex function reads and the layouts
 // they use are kept, and a binding is only allowed to fall back to the zero-filled buffer when every
-// fetch reads the same bytes inside it. Host test, no GPU. Build and run from the repository root:
+// fetch reads the same bytes inside it. The packed 10:10:10:2 formats are normalized values with x in the
+// lowest bits. Host test, no GPU. Build and run from the repository root:
 //
 //   c++ -std=c++17 -Iinclude -Iprivate-include test/vertex-plan/vertex-plan.cpp -o vertex-plan && ./vertex-plan
 
+#include <indium/types.private.hpp>
 #include <indium/vertex-plan.private.hpp>
 
 #include <cstdio>
@@ -47,6 +49,11 @@ bool throws(const VertexDescriptor& d, const std::optional<std::unordered_set<si
 }
 
 int main() {
+	report(vertexFormatToVkFormat(VertexFormat::Int1010102Normalized) == VK_FORMAT_A2B10G10R10_SNORM_PACK32,
+		"int1010102Normalized is signed normalized, x in the lowest bits");
+	report(vertexFormatToVkFormat(VertexFormat::UInt1010102Normalized) == VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+		"uint1010102Normalized is unsigned normalized, x in the lowest bits");
+
 	// every attribute and layout when nothing says what the shader reads
 	{
 		auto plan = planVertexInput(descriptor(), std::nullopt, 65536);

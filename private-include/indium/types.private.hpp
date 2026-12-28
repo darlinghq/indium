@@ -951,8 +951,8 @@ namespace Indium {
 			case VertexFormat::UInt2:                 return VK_FORMAT_R32G32_UINT;
 			case VertexFormat::UInt3:                 return VK_FORMAT_R32G32B32_UINT;
 			case VertexFormat::UInt4:                 return VK_FORMAT_R32G32B32A32_UINT;
-			case VertexFormat::Int1010102Normalized:  return VK_FORMAT_A2R10G10B10_SINT_PACK32;
-			case VertexFormat::UInt1010102Normalized: return VK_FORMAT_A2R10G10B10_UINT_PACK32;
+			case VertexFormat::Int1010102Normalized:  return VK_FORMAT_A2B10G10R10_SNORM_PACK32;
+			case VertexFormat::UInt1010102Normalized: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 			case VertexFormat::UChar4Normalized_BGRA: return VK_FORMAT_B8G8R8A8_UNORM;
 			case VertexFormat::UChar:                 return VK_FORMAT_R8_UINT;
 			case VertexFormat::Char:                  return VK_FORMAT_R8_SINT;
