@@ -80,6 +80,48 @@ Result make(const std::shared_ptr<Indium::PrivateDevice>& device, const unsigned
 	return result;
 }
 
+// Keep the real Vulkan device able to create the module so that rejection tests Indium's preflight.
+void testComputeCapabilities(const std::shared_ptr<Indium::PrivateDevice>& system) {
+	auto device = std::make_shared<Indium::PrivateDevice>(system->physicalDevice());
+	auto& features = const_cast<Indium::ShaderCapabilityFeatures&>(device->shaderCapabilityFeatures());
+	const struct {
+		uint32_t capability;
+		bool Indium::ShaderCapabilityFeatures::*feature;
+		const char* name;
+	} cases[] = {
+		{ Indium::SpirvCapability::Int8, &Indium::ShaderCapabilityFeatures::shaderInt8, "shaderInt8" },
+		{ Indium::SpirvCapability::Int64, &Indium::ShaderCapabilityFeatures::shaderInt64, "shaderInt64" },
+		{ Indium::SpirvCapability::StorageBuffer8BitAccess, &Indium::ShaderCapabilityFeatures::storageBuffer8BitAccess,
+			"storageBuffer8BitAccess" },
+	};
+	for (const auto& test: cases) {
+		std::vector<uint32_t> words(plain_spv_len / sizeof(uint32_t));
+		std::memcpy(words.data(), plain_spv, plain_spv_len);
+		words.insert(words.begin() + 5, { (2u << 16) | 17u, test.capability });
+		std::string error;
+		const bool supported = features.*test.feature;
+		features.*test.feature = false;
+		auto library = device->newLibrary(words.data(), words.size() * sizeof(uint32_t), kernels({ "main" }), &error);
+		auto function = library ? library->newFunction("main") : nullptr;
+		bool rejected = false;
+		if (function) {
+			try {
+				(void)device->newComputePipelineState(function);
+			} catch (const std::exception& exception) {
+				rejected = std::string(exception.what()).find(test.name) != std::string::npos;
+			}
+		}
+		features.*test.feature = supported;
+		report(rejected, std::string("compute preflight names missing ") + test.name);
+		if (supported) {
+			library = device->newLibrary(words.data(), words.size() * sizeof(uint32_t), kernels({ "main" }), &error);
+			function = library ? library->newFunction("main") : nullptr;
+			report(function && device->newComputePipelineState(function) != nullptr,
+				std::string("compute pipeline can use ") + test.name);
+		}
+	}
+}
+
 bool mentions(const std::string& text, const char* width) {
 	return text.find(std::string("shaderSignedZeroInfNanPreserveFloat") + width) != std::string::npos;
 }
@@ -99,6 +141,8 @@ static int run() {
 	}
 	originalProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(Indium::DynamicVK::vkGetPhysicalDeviceProperties2.pointer);
 	std::printf("device: %s\n", system->name().c_str());
+
+	testComputeCapabilities(system);
 
 	const auto onlyFloat32 = deviceReporting(system, Indium::SignedZeroInfNanPreserve32);
 	const auto nothing = deviceReporting(system, 0);
