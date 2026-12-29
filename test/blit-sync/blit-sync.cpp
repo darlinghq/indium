@@ -52,7 +52,7 @@ int main() {
 		return 0;
 	}
 	// the layer is put under indium from outside, with its messages in a file of the test's own
-	char log[] = "/tmp/indium-blit-sync-XXXXXX";
+	char log[] = "indium-blit-sync-XXXXXX";
 	int logFile = mkstemp(log);
 	if (logFile < 0) {
 		std::printf("FAIL mkstemp\n");

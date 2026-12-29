@@ -18,6 +18,7 @@ void Indium::RecordingRenderCommandEncoder::replay(RenderCommandEncoder& encoder
 	for (auto& call: _calls) {
 		call(encoder);
 	}
+	for (size_t i = 0; i < _debugGroupDepth; ++i) encoder.popDebugGroup();
 	// what the calls held is the real encoder's or already released with it
 	_calls.clear();
 };
@@ -25,6 +26,24 @@ void Indium::RecordingRenderCommandEncoder::replay(RenderCommandEncoder& encoder
 void Indium::RecordingRenderCommandEncoder::endEncoding() {
 	// nothing to do: what was recorded is played when the whole pass ends
 };
+
+void Indium::RecordingRenderCommandEncoder::insertDebugSignpost(const std::string& string) {
+	if (!debugLabelsEnabled()) return;
+	record([string](RenderCommandEncoder& encoder) { encoder.insertDebugSignpost(string); });
+}
+
+void Indium::RecordingRenderCommandEncoder::pushDebugGroup(const std::string& string) {
+	if (!debugLabelsEnabled()) return;
+	record([string](RenderCommandEncoder& encoder) { encoder.pushDebugGroup(string); });
+	++_debugGroupDepth;
+}
+
+void Indium::RecordingRenderCommandEncoder::popDebugGroup() {
+	if (!debugLabelsEnabled()) return;
+	if (_debugGroupDepth == 0) return;
+	record([](RenderCommandEncoder& encoder) { encoder.popDebugGroup(); });
+	--_debugGroupDepth;
+}
 
 void Indium::RecordingRenderCommandEncoder::setRenderPipelineState(const std::shared_ptr<RenderPipelineState>& renderPipelineState) {
 	record([renderPipelineState = renderPipelineState](RenderCommandEncoder& encoder) mutable {
@@ -549,6 +568,10 @@ void Indium::RecordingRenderCommandEncoder::memoryBarrier(BarrierScope scope, Re
 	});
 };
 
+void Indium::RecordingRenderCommandEncoder::memoryBarrier(const std::vector<std::shared_ptr<Resource>>& resources, RenderStages after, RenderStages before) {
+	record([resources, after, before](RenderCommandEncoder& encoder) { encoder.memoryBarrier(resources, after, before); });
+};
+
 void Indium::RecordingRenderCommandEncoder::updateFence(const std::shared_ptr<Fence>& fence, RenderStages after) {
 	record([fence = fence, after = after](RenderCommandEncoder& encoder) mutable {
 		encoder.updateFence(fence, after);
@@ -574,7 +597,11 @@ std::shared_ptr<Indium::RenderCommandEncoder> Indium::PrivateParallelRenderComma
 		return nullptr;
 	}
 	auto encoder = std::make_shared<RecordingRenderCommandEncoder>();
-	_encoders.push_back(encoder);
+	_calls.push_back([encoder, reset = _hasChild](PrivateRenderCommandEncoder& pass) {
+		if (reset) pass.resetState();
+		encoder->replay(pass);
+	});
+	_hasChild = true;
 	return encoder;
 };
 
@@ -621,14 +648,14 @@ void Indium::PrivateParallelRenderCommandEncoder::setStencilStoreActionOptions(S
 };
 
 void Indium::PrivateParallelRenderCommandEncoder::endEncoding() {
-	std::vector<std::shared_ptr<RecordingRenderCommandEncoder>> encoders;
+	std::vector<std::function<void(PrivateRenderCommandEncoder&)>> calls;
 	{
 		std::scoped_lock lock(_mutex);
 		if (_ended) {
 			return;
 		}
 		_ended = true;
-		encoders.swap(_encoders);
+		calls.swap(_calls);
 	}
 
 	auto commandBuffer = _commandBuffer.lock();
@@ -638,14 +665,36 @@ void Indium::PrivateParallelRenderCommandEncoder::endEncoding() {
 
 	// One pass: the load actions apply at its start and the store actions at its end, and the encoders' commands
 	// follow each other in the order the encoders were made.
-	auto pass = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(commandBuffer->renderCommandEncoder(_descriptor));
-	bool first = true;
-	for (const auto& encoder: encoders) {
-		if (!first) {
-			pass->resetState();
-		}
-		first = false;
-		encoder->replay(*pass);
+	std::shared_ptr<PrivateRenderCommandEncoder> pass;
+	try {
+		pass = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(commandBuffer->renderCommandEncoder(_descriptor));
+	} catch (...) {
+		commandBuffer->endEncoderSegment({}, {});
+		throw;
+	}
+	try {
+		for (auto& call: calls) call(*pass);
+	} catch (...) {
+		pass->endEncoding();
+		throw;
 	}
 	pass->endEncoding();
 };
+
+void Indium::PrivateParallelRenderCommandEncoder::insertDebugSignpost(const std::string& string) {
+	if (!debugLabelsEnabled()) return;
+	std::scoped_lock lock(_mutex);
+	if (!_ended) _calls.push_back([string](PrivateRenderCommandEncoder& pass) { pass.insertDebugSignpost(string); });
+}
+
+void Indium::PrivateParallelRenderCommandEncoder::pushDebugGroup(const std::string& string) {
+	if (!debugLabelsEnabled()) return;
+	std::scoped_lock lock(_mutex);
+	if (!_ended) _calls.push_back([string](PrivateRenderCommandEncoder& pass) { pass.pushDebugGroup(string); });
+}
+
+void Indium::PrivateParallelRenderCommandEncoder::popDebugGroup() {
+	if (!debugLabelsEnabled()) return;
+	std::scoped_lock lock(_mutex);
+	if (!_ended) _calls.push_back([](PrivateRenderCommandEncoder& pass) { pass.popDebugGroup(); });
+}

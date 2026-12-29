@@ -99,6 +99,11 @@ std::shared_ptr<Indium::ArgumentEncoder> Indium::PrivateFunction::newArgumentEnc
 			return std::make_shared<PrivateArgumentEncoder>(_privateDevice, info);
 		}
 	}
+	for (const auto& argument: _functionInfo.arguments) {
+		if (argument.kind == ArgumentKind::Buffer && argument.index == bufferIndex && argument.bufferData.argumentBuffer) {
+			return std::make_shared<PrivateArgumentEncoder>(_privateDevice, argument.bufferData);
+		}
+	}
 	return nullptr;
 };
 

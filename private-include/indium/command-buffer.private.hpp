@@ -72,6 +72,14 @@ namespace Indium {
 
 		virtual void encodeSignalEvent(const std::shared_ptr<Event>& event, uint64_t value) override;
 		virtual void encodeWaitForEvent(const std::shared_ptr<Event>& event, uint64_t value) override;
+		virtual void insertDebugSignpost(const std::string& string) override;
+		virtual void pushDebugGroup(const std::string& string) override;
+		virtual void popDebugGroup() override;
+
+		void encoderInsertDebugSignpost(const std::string& string);
+		void encoderPushDebugGroup(const std::string& string);
+		void encoderPopDebugGroup();
+		void endEncoderDebugGroups();
 
 		/**
 		 * Acquire an opted-in peer image before the first command in this buffer. The descriptor
@@ -204,6 +212,7 @@ namespace Indium {
 
 	private:
 		VkCommandBuffer newSegment();
+		VkResult endSegment(VkCommandBuffer segment);
 
 		/**
 		 * An encodeSignalEvent() or encodeWaitForEvent(): it sits in front of the segment with the index
@@ -217,6 +226,8 @@ namespace Indium {
 		};
 		std::vector<EventOperation> _eventOperations;
 		std::atomic<bool> _encoderActive { false };
+		size_t _encoderDebugGroupDepth = 0;
+		std::vector<std::string> _debugGroups;
 
 		void addEventOperation(const std::shared_ptr<Event>& event, uint64_t value, bool signal);
 

@@ -80,6 +80,9 @@ namespace Indium {
 		std::vector<bool> _resolvedInPass;
 
 	public:
+		virtual void insertDebugSignpost(const std::string& string) override;
+		virtual void pushDebugGroup(const std::string& string) override;
+		virtual void popDebugGroup() override;
 		// A color attachment that the pass renders to an optimally tiled copy of (see
 		// PrivateDevice::rendersLinearAttachmentsThroughCopies()), or resolves into one: the copy is written back to
 		// the texture after the pass unless the final store action discards it.
@@ -294,6 +297,7 @@ namespace Indium {
 		virtual void useHeaps(const std::vector<std::shared_ptr<Heap>>& heaps) override;
 		virtual void useHeaps(const std::vector<std::shared_ptr<Heap>>& heaps, RenderStages stages) override;
 		virtual void memoryBarrier(BarrierScope scope, RenderStages after, RenderStages before) override;
+		virtual void memoryBarrier(const std::vector<std::shared_ptr<Resource>>& resources, RenderStages after, RenderStages before) override;
 		virtual void updateFence(const std::shared_ptr<Fence>& fence, RenderStages after) override;
 		virtual void waitForFence(const std::shared_ptr<Fence>& fence, RenderStages before) override;
 

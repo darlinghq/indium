@@ -142,6 +142,32 @@ namespace Iridium {
 		size_t offset = 0;
 		std::string typeName;
 		std::string name;
+
+		enum class Kind: uint8_t {
+			Value,
+			Struct,
+			Array,
+			Pointer,
+			Texture,
+			Sampler,
+		};
+		enum class Access: uint8_t {
+			ReadOnly,
+			ReadWrite,
+			WriteOnly,
+		};
+
+		Kind kind = Kind::Value;
+		size_t size = 0;
+		size_t alignment = 0;
+		size_t arrayLength = 1;
+		size_t stride = 0;
+		size_t argumentIndex = 0;
+		size_t argumentIndexStride = 0;
+		Access access = Access::ReadOnly;
+		bool argumentBuffer = false;
+		/** Struct members, or the one element or pointee type of an array or pointer. */
+		std::vector<StructMemberInfo> children;
 	};
 
 	// A buffer, texture or sampler argument of a function, as the shader declares it. `index` is the
@@ -155,6 +181,12 @@ namespace Iridium {
 		size_t size = 0;
 		size_t alignment = 0;
 		std::vector<StructMemberInfo> members;
+		StructMemberInfo::Access access = StructMemberInfo::Access::ReadWrite;
+		bool active = true;
+		/** The buffer's pointee type. Empty for old reflection producers and non-buffer arguments. */
+		StructMemberInfo bufferData;
+		size_t arrayLength = 1;
+		bool threadgroupMemory = false;
 	};
 
 	enum class ArgumentBufferMemberKind: uint8_t {
@@ -211,6 +243,9 @@ namespace Iridium {
 		 * of `type`; specializationID is that of the first. Empty for a scalar.
 		 */
 		std::vector<uint32_t> componentSpecializationIDs;
+
+		/** False when the function tests whether the constant was supplied before reading it. */
+		bool required = true;
 	};
 
 	struct FunctionInfo {
@@ -292,10 +327,7 @@ namespace Iridium {
 		/** Workgroup memory added by mesh output lowering. */
 		size_t meshSharedMemoryLength = 0;
 
-		/**
-		 * For a kernel that reads the stage-in region (MSL's [[grid_origin]] and [[grid_size]]): the SpecIds of its
-		 * origin and size, x, y and z of each, 32-bit unsigned integers.
-		 */
+		/** A kernel's grid origin and size specialization IDs, in x, y, z order. */
 		std::optional<std::array<uint32_t, 6>> stageInRegionSpecializationIDs;
 
 		/**
@@ -340,6 +372,10 @@ namespace Iridium {
 			uint32_t srgbWriteMaskOffset = 0;
 		};
 		std::optional<TextureFlags> textureFlags;
+
+		/** A kernel can instead take the grid origin and size through a buffer address. */
+		static constexpr uint32_t stageInRegionAddressOffset = 32;
+		bool readsStageInRegion = false;
 	};
 
 	/**

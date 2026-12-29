@@ -48,6 +48,9 @@ namespace Indium {
 
 		virtual void updateFence(const std::shared_ptr<Fence>& fence) override;
 		virtual void waitForFence(const std::shared_ptr<Fence>& fence) override;
+		virtual void insertDebugSignpost(const std::string& string) override;
+		virtual void pushDebugGroup(const std::string& string) override;
+		virtual void popDebugGroup() override;
 
 		virtual void endEncoding() override;
 

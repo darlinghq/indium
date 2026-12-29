@@ -3981,7 +3981,7 @@ static LLVMTypeRef declaredElementType(LLVMModuleRef module, LLVMValueRef parame
 	return DynamicLLVM::LLVMGetTypeByName(module, ("struct." + std::string(name)).c_str());
 }
 
-static std::vector<Iridium::StructMemberInfo> airStructMembers(LLVMValueRef node);
+static std::vector<Iridium::StructMemberInfo> airStructMembers(LLVMValueRef node, unsigned depth = 0);
 
 static size_t imageblockMemberOffset(LLVMValueRef value, LLVMTargetDataRef dataLayout, size_t elementSize) {
 	int64_t offset = 0;
@@ -8077,9 +8077,6 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	bool readDepthMultisample = name.substr(0, 21) == "air.read_depth_2d_ms.";
 	bool read = name.substr(0, 17) == "air.read_texture_" || name.substr(0, 20) == "air.read_depth_2d_ms";
 	bool write = name.substr(0, 18) == "air.write_texture_";
-	bool clampedLod = name.substr(0, 26) == "air.calculate_clamped_lod_";
-	bool unclampedLod = name.substr(0, 28) == "air.calculate_unclamped_lod_";
-	bool lodQuery = clampedLod || unclampedLod;
 	bool textureAtomic = name.substr(0, 11) == "air.atomic_" && name.find("_explicit_texture_") != name.npos;
 	// the size, sample count and level count of a texture of any class that has them
 	auto queryName = [&](std::string_view prefix) {
@@ -8094,6 +8091,8 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	// is_null_texture(): whether a texture is bound to the argument
 	bool isNull = queryName("air.is_null_");
 	bool query = width || height || depthQuery || arraySize || numSamples || numLevels || isNull;
+	const bool clampedLod = queryName("air.calculate_clamped_lod_");
+	const bool lodQuery = clampedLod || queryName("air.calculate_unclamped_lod_");
 	// gather() of a color texture, gather() of a depth texture and gather_compare()
 	bool gatherColor = name.substr(0, 19) == "air.gather_texture_";
 	bool gatherDepth = name.substr(0, 17) == "air.gather_depth_";
@@ -8216,10 +8215,12 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		}
 		builder.requireCapability(Capability::ImageQuery);
 		auto sampler = loadSampler(argument(1));
+		if (pixelSampler) throw ImpossibleResultID("Vulkan cannot query LOD with an unnormalized sampler");
 		auto sampledType = builder.declareType(Type(Type::SampledImageTag {}, imageTypeID));
 		auto sampled = markNonUniform(builder.encodeSampledImage(sampledType, image, sampler));
 		auto floatType = builder.declareType(Type(Type::FloatTag {}, 32));
 		auto pairType = builder.declareType(Type(Type::VectorTag {}, 2, floatType));
+		// The query uses the coordinate without an array layer, even for an array texture.
 		auto pair = builder.encodeOp(Opcode::ImageQueryLod, pairType, { sampled, operand(2) });
 		resID = builder.encodeCompositeExtract(resultType, pair, { clampedLod ? 0u : 1u });
 		return true;
@@ -8824,28 +8825,205 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	return true;
 }
 
-// The direct members described by an air.struct_type_info node: each is an offset, a size, an array
-// length, a type name and a name. Nested descriptions (a key string followed by its node) are skipped.
-static std::vector<Iridium::StructMemberInfo> airStructMembers(LLVMValueRef node) {
-	std::vector<LLVMValueRef> operands(DynamicLLVM::LLVMGetMDNodeNumOperands(node));
+static Iridium::StructMemberInfo::Access airArgumentAccess(const std::vector<LLVMValueRef>& operands) {
+	using Access = Iridium::StructMemberInfo::Access;
+	for (auto operand: operands) {
+		if (!operand || !DynamicLLVM::LLVMIsAMDString(operand)) {
+			continue;
+		}
+		auto value = llvmMDStringToStringView(operand);
+		if (value == "air.read_write") return Access::ReadWrite;
+		if (value == "air.write") return Access::WriteOnly;
+	}
+	return Access::ReadOnly;
+}
+
+static std::optional<std::pair<std::string, size_t>> airArrayType(std::string_view name) {
+	constexpr std::string_view prefix = "array<";
+	if (name.size() <= prefix.size() || name.substr(0, prefix.size()) != prefix || name.back() != '>') {
+		return std::nullopt;
+	}
+	size_t comma = std::string_view::npos;
+	unsigned depth = 0;
+	for (size_t i = prefix.size(); i + 1 < name.size(); ++i) {
+		if (name[i] == '<') ++depth;
+		else if (name[i] == '>') {
+			if (depth == 0) return std::nullopt;
+			--depth;
+		}
+		else if (name[i] == ',' && depth == 0) comma = i;
+	}
+	if (comma == std::string_view::npos || depth != 0 || comma == prefix.size()) {
+		return std::nullopt;
+	}
+	auto first = name.find_first_not_of(" \t", comma + 1);
+	auto last = name.find_last_not_of(" \t", name.size() - 2);
+	if (first == std::string_view::npos || last < first) {
+		return std::nullopt;
+	}
+	size_t length = 0;
+	for (size_t i = first; i <= last; ++i) {
+		if (name[i] < '0' || name[i] > '9' || length > (std::numeric_limits<size_t>::max() - 9) / 10) {
+			return std::nullopt;
+		}
+		length = length * 10 + static_cast<size_t>(name[i] - '0');
+	}
+	auto elementEnd = name.find_last_not_of(" \t", comma - 1);
+	if (elementEnd < prefix.size()) return std::nullopt;
+	return std::pair<std::string, size_t> { std::string(name.substr(prefix.size(), elementEnd + 1 - prefix.size())), length };
+}
+
+static Iridium::StructMemberInfo airValueType(std::string typeName, size_t size, size_t alignment,
+	LLVMValueRef structNode = nullptr, unsigned depth = 0) {
+	using Info = Iridium::StructMemberInfo;
+	Iridium::TranslationBudget::Nesting nesting("AIR reflection type");
+	Iridium::TranslationBudget::currentBytes(sizeof(Info) + typeName.size(), "AIR reflection type");
+	Info result;
+	result.typeName = std::move(typeName);
+	result.size = size;
+	result.alignment = alignment;
+	if (depth == 64) {
+		// An opaque member can still be reflected without rejecting the shader.
+		return result;
+	}
+	if (auto array = airArrayType(result.typeName)) {
+		result.kind = Info::Kind::Array;
+		result.arrayLength = array->second;
+		result.stride = result.arrayLength == 0 ? 0 : size / result.arrayLength;
+		result.children.push_back(airValueType(array->first, result.stride, alignment, structNode, depth + 1));
+	} else if (result.typeName == "sampler") {
+		result.kind = Info::Kind::Sampler;
+	} else if (result.typeName.find("texture") != std::string::npos || result.typeName.compare(0, 5, "depth") == 0) {
+		result.kind = Info::Kind::Texture;
+	} else if (structNode) {
+		result.kind = Info::Kind::Struct;
+		result.children = airStructMembers(structNode, depth + 1);
+	}
+	return result;
+}
+
+static Iridium::StructMemberInfo airDescriptorType(LLVMValueRef descriptor, std::string typeName,
+	size_t outerSize, LLVMValueRef inheritedStruct, unsigned depth) {
+	using Info = Iridium::StructMemberInfo;
+	auto operands = airParameterOperands(descriptor);
+	auto integer = [](LLVMValueRef value) -> size_t {
+		return value && DynamicLLVM::LLVMIsAConstantInt(value) ? DynamicLLVM::LLVMConstIntGetZExtValue(value) : 0;
+	};
+	auto stringValue = [](LLVMValueRef value) {
+		return value && DynamicLLVM::LLVMIsAMDString(value) ? std::string(llvmMDStringToStringView(value)) : std::string();
+	};
+
+	size_t dataSize = outerSize;
+	size_t alignment = 0;
+	size_t argumentIndex = 0;
+	size_t argumentCount = 1;
+	LLVMValueRef structNode = inheritedStruct;
+	for (size_t i = 0; i < operands.size(); ++i) {
+		if (!operands[i] || !DynamicLLVM::LLVMIsAMDString(operands[i])) continue;
+		auto key = llvmMDStringToStringView(operands[i]);
+		if (i + 1 < operands.size() && key == "air.arg_type_name") typeName = stringValue(operands[i + 1]);
+		else if (i + 1 < operands.size() && key == "air.arg_type_size") dataSize = integer(operands[i + 1]);
+		else if (i + 1 < operands.size() && key == "air.arg_type_align_size") alignment = integer(operands[i + 1]);
+		else if (i + 1 < operands.size() && key == "air.struct_type_info"
+			&& operands[i + 1] && DynamicLLVM::LLVMIsAMDNode(operands[i + 1])) structNode = operands[i + 1];
+		else if (i + 1 < operands.size() && key == "air.location_index") {
+			argumentIndex = integer(operands[i + 1]);
+			if (i + 2 < operands.size() && operands[i + 2] && DynamicLLVM::LLVMIsAConstantInt(operands[i + 2])) {
+				argumentCount = integer(operands[i + 2]);
+			}
+		}
+	}
+
+	auto kind = operands.size() > 1 && operands[1] && DynamicLLVM::LLVMIsAMDString(operands[1])
+		? llvmMDStringToStringView(operands[1]) : std::string_view();
+	Info result;
+	if (kind == "air.buffer" || kind == "air.indirect_buffer") {
+		result.kind = Info::Kind::Pointer;
+		result.typeName = typeName;
+		result.size = dataSize;
+		result.alignment = alignment;
+		result.argumentIndex = argumentIndex;
+		result.access = airArgumentAccess(operands);
+		result.argumentBuffer = kind == "air.indirect_buffer";
+		result.children.push_back(airValueType(typeName, dataSize, alignment, structNode, depth));
+		return result;
+	}
+
+	result = airValueType(typeName, dataSize, alignment, structNode, depth);
+	result.argumentIndex = argumentIndex;
+	result.access = airArgumentAccess(operands);
+	if ((kind == "air.texture" || kind == "air.sampler") && argumentCount > 1
+		&& result.kind != Info::Kind::Array) {
+		Info element = result;
+		element.arrayLength = 1;
+		element.stride = 0;
+		result = Info {};
+		result.kind = Info::Kind::Array;
+		result.typeName = typeName;
+		result.size = outerSize;
+		result.alignment = alignment;
+		result.arrayLength = argumentCount;
+		result.stride = argumentCount == 0 ? 0 : outerSize / argumentCount;
+		result.argumentIndex = argumentIndex;
+		result.argumentIndexStride = 1;
+		result.children.push_back(std::move(element));
+	} else if ((kind == "air.texture" || kind == "air.sampler")
+		&& result.kind == Info::Kind::Array) {
+		result.argumentIndexStride = 1;
+		result.children.front().access = result.access;
+	}
+	return result;
+}
+
+// The recursive members described by an air.struct_type_info node. AIR gives every direct member's
+// byte range and follows opaque members with the descriptor that supplies their element type.
+static std::vector<Iridium::StructMemberInfo> airStructMembers(LLVMValueRef node, unsigned depth) {
+	const size_t count = DynamicLLVM::LLVMGetMDNodeNumOperands(node);
+	Iridium::TranslationBudget::currentBytes(count * sizeof(LLVMValueRef), "AIR structure metadata");
+	std::vector<LLVMValueRef> operands(count);
 	DynamicLLVM::LLVMGetMDNodeOperands(node, operands.data());
 
 	std::vector<Iridium::StructMemberInfo> members;
+	LLVMValueRef nestedStruct = nullptr;
 	for (size_t i = 0; i < operands.size();) {
 		if (operands[i] && DynamicLLVM::LLVMIsAMDString(operands[i])) {
+			if (llvmMDStringToStringView(operands[i]) == "air.struct_type_info" && i + 1 < operands.size()
+				&& operands[i + 1] && DynamicLLVM::LLVMIsAMDNode(operands[i + 1])) {
+				nestedStruct = operands[i + 1];
+			}
 			i += 2;
 			continue;
 		}
-		if (i + 4 >= operands.size() || !DynamicLLVM::LLVMIsAConstantInt(operands[i]) || !DynamicLLVM::LLVMIsAMDString(operands[i + 3]) || !DynamicLLVM::LLVMIsAMDString(operands[i + 4])) {
+		if (i + 4 >= operands.size() || !operands[i] || !DynamicLLVM::LLVMIsAConstantInt(operands[i])
+			|| !operands[i + 1] || !DynamicLLVM::LLVMIsAConstantInt(operands[i + 1])
+			|| !operands[i + 3] || !DynamicLLVM::LLVMIsAMDString(operands[i + 3])
+			|| !operands[i + 4] || !DynamicLLVM::LLVMIsAMDString(operands[i + 4])) {
 			// reflection only describes the shader, so stop at anything unrecognized rather than fail
 			break;
 		}
-		members.push_back(Iridium::StructMemberInfo {
-			static_cast<size_t>(DynamicLLVM::LLVMConstIntGetZExtValue(operands[i])),
-			std::string(llvmMDStringToStringView(operands[i + 3])),
-			std::string(llvmMDStringToStringView(operands[i + 4])),
-		});
+		const size_t offset = DynamicLLVM::LLVMConstIntGetZExtValue(operands[i]);
+		const size_t size = DynamicLLVM::LLVMConstIntGetZExtValue(operands[i + 1]);
+		const std::string typeName(llvmMDStringToStringView(operands[i + 3]));
+		const std::string name(llvmMDStringToStringView(operands[i + 4]));
+		LLVMValueRef descriptor = nullptr;
+		size_t argumentIndex = 0;
 		i += 5;
+		if (i + 1 < operands.size() && operands[i] && DynamicLLVM::LLVMIsAMDString(operands[i])
+			&& llvmMDStringToStringView(operands[i]) == "air.indirect_argument") {
+			if (operands[i + 1] && DynamicLLVM::LLVMIsAMDNode(operands[i + 1])) {
+				descriptor = operands[i + 1];
+			} else if (operands[i + 1] && DynamicLLVM::LLVMIsAConstantInt(operands[i + 1])) {
+				argumentIndex = DynamicLLVM::LLVMConstIntGetZExtValue(operands[i + 1]);
+			}
+			i += 2;
+		}
+		auto member = descriptor ? airDescriptorType(descriptor, typeName, size, nestedStruct, depth)
+			: airValueType(typeName, size, 0, nestedStruct, depth);
+		if (!descriptor) member.argumentIndex = argumentIndex;
+		member.offset = offset;
+		member.name = name;
+		members.push_back(std::move(member));
+		nestedStruct = nullptr;
 	}
 	return members;
 }
@@ -9257,6 +9435,7 @@ static std::optional<Iridium::ArgumentInfo> airArgumentInfo(LLVMValueRef paramet
 	};
 
 	bool hasLocationIndex = false;
+	LLVMValueRef structNode = nullptr;
 	for (size_t i = 2; i + 1 < info.size(); ++i) {
 		if (!info[i] || !DynamicLLVM::LLVMIsAMDString(info[i])) {
 			continue;
@@ -9274,8 +9453,28 @@ static std::optional<Iridium::ArgumentInfo> airArgumentInfo(LLVMValueRef paramet
 			argument.size = integer(value);
 		} else if (key == "air.arg_type_align_size") {
 			argument.alignment = integer(value);
-		} else if (key == "air.struct_type_info" && value && !DynamicLLVM::LLVMIsAMDString(value)) {
-			argument.members = airStructMembers(value);
+		} else if (key == "air.struct_type_info" && value && DynamicLLVM::LLVMIsAMDNode(value)) {
+			structNode = value;
+		}
+	}
+	argument.access = airArgumentAccess(info);
+	argument.active = std::none_of(info.begin(), info.end(), [](LLVMValueRef value) {
+		return value && DynamicLLVM::LLVMIsAMDString(value)
+			&& llvmMDStringToStringView(value) == "air.arg_unused";
+	});
+	if (argument.type == Iridium::BindingType::Buffer) {
+		argument.bufferData = airValueType(argument.typeName, argument.size, argument.alignment, structNode);
+		argument.bufferData.argumentBuffer = kind == "air.indirect_buffer";
+		if (argument.bufferData.kind == Iridium::StructMemberInfo::Kind::Struct) {
+			argument.members = argument.bufferData.children;
+		}
+	}
+	for (size_t i = 0; i + 2 < info.size(); ++i) {
+		if (info[i] && DynamicLLVM::LLVMIsAMDString(info[i])
+			&& llvmMDStringToStringView(info[i]) == "air.location_index"
+			&& info[i + 2] && DynamicLLVM::LLVMIsAConstantInt(info[i + 2])) {
+			argument.arrayLength = DynamicLLVM::LLVMConstIntGetZExtValue(info[i + 2]);
+			break;
 		}
 	}
 
@@ -9292,8 +9491,8 @@ static std::optional<Iridium::ArgumentInfo> airArgumentInfo(LLVMValueRef paramet
 static constexpr uint32_t firstFunctionConstantSpecializationID = 3;
 static constexpr size_t maxFunctionConstantIndex = 65535;
 // The stage-in region of a kernel, the origin and then the size, follows the function constants.
-static constexpr uint32_t firstStageInRegionSpecializationID = firstFunctionConstantSpecializationID + 2 * (maxFunctionConstantIndex + 1);
 // The grid size a kernel keeps its threads inside (see FunctionInfo::gridSizeSpecializationIDs) follows the stage-in region.
+static constexpr uint32_t firstStageInRegionSpecializationID = firstFunctionConstantSpecializationID + 2 * (maxFunctionConstantIndex + 1);
 static constexpr uint32_t firstGridSizeSpecializationID = firstStageInRegionSpecializationID + 6;
 // The second to fourth components of a vector function constant with Metal index N have the SpecIds from
 // firstConstantComponentSpecializationID + 3 * N on; they follow the grid size.
@@ -9384,7 +9583,8 @@ static std::vector<BlockSet> solveBlockSets(size_t blockCount, const BlockSet& u
 	return sets;
 }
 
-void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& outputInfo) {
+void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& outputInfo,
+	StageInRegionBinding regionBinding) {
 	TranslationBudget::currentFunction();
 	// the binding (an index into funcInfo.bindings) of each variable that is a texture argument
 	std::unordered_map<SPIRV::ResultID, size_t> textureBindingOfVariable;
@@ -10312,11 +10512,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	};
 
 	for (size_t i = 0; i < parameterOperands.size(); ++i) {
-		if (isThreadgroupArgument(i)) {
-			// described like a buffer, which it is not
-			continue;
-		}
 		if (auto argument = airArgumentInfo(parameterOperands[i])) {
+			argument->threadgroupMemory = isThreadgroupArgument(i);
 			funcInfo.arguments.push_back(std::move(*argument));
 		}
 		if (auto argumentBuffer = airArgumentBufferInfo(parameterOperands[i])) {
@@ -10371,6 +10568,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	// globals the function reads and derives the constants built from them, is translated as a prefix of
 	// the function (see `initializerInstructions`), so reads of those globals see ordinary values.
 	std::unordered_map<LLVMValueRef, SPIRV::ResultID> functionConstantDefined;
+	std::unordered_map<LLVMValueRef, size_t> functionConstantInfoIndex;
 	// the instructions of the module's static initializer (everything before its return), which only
 	// exists when the module has function constants
 	std::vector<LLVMValueRef> initializerInstructions;
@@ -10471,6 +10669,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto value = componentCount == 1 ? components[0] : builder.encodeOp(SPIRV::Opcode::CompositeConstruct, storageType, components);
 			builder.encodeStore(variable, value);
 
+			functionConstantInfoIndex[global] = funcInfo.functionConstants.size();
 			funcInfo.functionConstants.push_back(std::move(info));
 		}
 	}
@@ -10573,6 +10772,42 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		// we put all our buffer addresses into a single UBO which occupies a single internal binding
 		++internalBindingIndex;
 	}
+
+	SPIRV::ResultID pushConstants = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID stageInRegionPointerType = SPIRV::ResultIDInvalid;
+	constexpr uint32_t textureMaskSize = 16;
+	const uint32_t textureMaskOffset = funcInfo.type == FunctionType::Fragment ? 2 * textureMaskSize
+		: funcInfo.type == FunctionType::Object ? 4 * textureMaskSize
+		: funcInfo.type == FunctionType::Mesh ? 6 * textureMaskSize : 0;
+	auto pushConstantBlock = [&] {
+		if (pushConstants != SPIRV::ResultIDInvalid) return pushConstants;
+		const std::unordered_set<SPIRV::Decoration> readOnly { SPIRV::Decoration { SPIRV::DecorationType::NonWritable, {} } };
+		auto maskType = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 4,
+			builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, false))));
+		// Share the block between texture flags and the compute region address.
+		std::vector<SPIRV::Type::Member> members {
+			{ maskType, textureMaskOffset, readOnly },
+			{ maskType, textureMaskOffset + textureMaskSize, readOnly },
+		};
+		uint32_t end = textureMaskOffset + 2 * textureMaskSize;
+		if (funcInfo.readsStageInRegion) {
+			auto wordType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, false));
+			std::vector<SPIRV::Type::Member> words;
+			for (uint32_t i = 0; i < 6; ++i) words.push_back({ wordType, i * 4, {} });
+			auto regionType = builder.declareType(SPIRV::Type(SPIRV::Type::StructureTag {}, words, 24, 4));
+			stageInRegionPointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+				SPIRV::StorageClass::PhysicalStorageBuffer, regionType, 8));
+			members.push_back({ stageInRegionPointerType, FunctionInfo::stageInRegionAddressOffset, readOnly });
+			end = FunctionInfo::stageInRegionAddressOffset + 8;
+		}
+		auto blockType = builder.declareType(SPIRV::Type(SPIRV::Type::StructureTag {}, members, end, textureMaskSize));
+		builder.addDecoration(blockType, SPIRV::Decoration { SPIRV::DecorationType::Block, {} });
+		auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::PushConstant, blockType, 8));
+		pushConstants = builder.addGlobalVariable(pointerType, SPIRV::StorageClass::PushConstant);
+		builder.setResultType(pushConstants, pointerType);
+		builder.referenceGlobalVariable(pushConstants);
+		return pushConstants;
+	};
 
 	for (size_t i = 0; i < parameterOperands.size(); ++i) {
 		auto& parameterOperand = parameterOperands[i];
@@ -10994,6 +11229,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.associateExistingResultID(load, llparamVal);
 			builder.setResultType(load, interpolationFunction ? ptrType : type);
 		} else if (kind == "air.vertex_input") {
+			if (funcInfo.type == FunctionType::Kernel) {
+				throw ImpossibleResultID("compute stage input attribute fetching is unsupported");
+			}
 			auto type = llvmTypeToSPIRVType(builder, funcParamTypes[i]);
 			// Vulkan matches an input's numeric type against the vertex attribute format, so an unsigned
 			// attribute needs an unsigned input. LLVM integers have no sign; the AIR type name keeps it.
@@ -11102,19 +11340,38 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			} else if (kind == "air.threadgroups_per_grid") {
 				load = computeInput(SPIRV::BuiltinID::NumWorkgroups, uvec3Type);
 			} else if (kind == "air.stage_in_grid_origin" || kind == "air.stage_in_grid_size") {
-				// the stage-in region the encoder was given (MSL's grid_origin and grid_size) is specialization constants
-				// the dispatch sets
-				std::array<uint32_t, 6> ids;
-				for (uint32_t id = 0; id < ids.size(); ++id) {
-					ids[id] = firstStageInRegionSpecializationID + id;
+				if (funcInfo.type != FunctionType::Kernel) {
+					throw ImpossibleResultID("stage-in regions require a compute kernel");
 				}
-				funcInfo.stageInRegionSpecializationIDs = ids;
-				auto first = kind == "air.stage_in_grid_origin" ? 0 : 3;
-				load = builder.encodeOp(SPIRV::Opcode::CompositeConstruct, uvec3Type, {
-					builder.declareConstantScalar<uint32_t>(0, ids[first]),
-					builder.declareConstantScalar<uint32_t>(0, ids[first + 1]),
-					builder.declareConstantScalar<uint32_t>(0, ids[first + 2]),
-				});
+				const uint32_t first = kind == "air.stage_in_grid_origin" ? 0 : 3;
+				funcInfo.readsStageInRegion = regionBinding == StageInRegionBinding::BufferAddress;
+				if (funcInfo.readsStageInRegion) {
+					// Read at dispatch time so an earlier GPU command can produce the indirect region.
+					auto block = pushConstantBlock();
+					auto addressType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+						SPIRV::StorageClass::PushConstant, stageInRegionPointerType, 8));
+					auto region = builder.encodeLoad(stageInRegionPointerType, builder.encodeAccessChain(addressType,
+						block, { builder.declareConstantScalar<uint32_t>(2) }));
+					auto wordType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+						SPIRV::StorageClass::PhysicalStorageBuffer, u32Type, 8));
+					std::vector<SPIRV::ResultID> values;
+					for (uint32_t i = 0; i < 3; ++i) {
+						auto word = builder.encodeAccessChain(wordType, region, { builder.declareConstantScalar<uint32_t>(first + i) });
+						values.push_back(builder.encodeLoad(u32Type, word, 4));
+					}
+					load = builder.encodeOp(SPIRV::Opcode::CompositeConstruct, uvec3Type, values);
+				} else {
+					std::array<uint32_t, 6> ids;
+					for (uint32_t id = 0; id < ids.size(); ++id) {
+						ids[id] = firstStageInRegionSpecializationID + id;
+					}
+					funcInfo.stageInRegionSpecializationIDs = ids;
+					load = builder.encodeOp(SPIRV::Opcode::CompositeConstruct, uvec3Type, {
+						builder.declareConstantScalar<uint32_t>(0, ids[first]),
+						builder.declareConstantScalar<uint32_t>(0, ids[first + 1]),
+						builder.declareConstantScalar<uint32_t>(0, ids[first + 2]),
+					});
+				}
 			} else {
 				// the threadgroup size is the specialization constants the dispatch sets. A threadgroup that the edge of the
 				// grid cuts has that size too, so the size given at dispatch is the same.
@@ -11853,24 +12110,10 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		const bool chosenAtRunTime = element != arrayElements.end() && !element->second.constantIndex;
 		const auto index = static_cast<uint32_t>(funcInfo.bindings[binding->second].index) + (element != arrayElements.end() ? element->second.constantIndex.value_or(0) : 0);
 		auto u32 = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, false));
-		auto maskType = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 4, u32));
 		if (textureFlagsVar == SPIRV::ResultIDInvalid) {
-			constexpr uint32_t maskSize = 16;
-			const uint32_t base = funcInfo.type == FunctionType::Fragment ? 2 * maskSize
-				: funcInfo.type == FunctionType::Object ? 4 * maskSize
-				: funcInfo.type == FunctionType::Mesh ? 6 * maskSize : 0;
-			// the decoration also keeps this type apart from any structure of the function that has the same members
-			const std::unordered_set<SPIRV::Decoration> readOnly { SPIRV::Decoration { SPIRV::DecorationType::NonWritable, {} } };
-			auto blockType = builder.declareType(SPIRV::Type(SPIRV::Type::StructureTag {}, {
-				SPIRV::Type::Member { maskType, base, readOnly },
-				SPIRV::Type::Member { maskType, base + maskSize, readOnly },
-			}, base + 2 * maskSize, maskSize));
-			builder.addDecoration(blockType, SPIRV::Decoration { SPIRV::DecorationType::Block, {} });
-			auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::PushConstant, blockType, 8));
-			textureFlagsVar = builder.addGlobalVariable(pointerType, SPIRV::StorageClass::PushConstant);
-			builder.setResultType(textureFlagsVar, pointerType);
-			builder.referenceGlobalVariable(textureFlagsVar);
-			funcInfo.textureFlags = FunctionInfo::TextureFlags { base, 2 * maskSize, base, base + maskSize };
+			textureFlagsVar = pushConstantBlock();
+			funcInfo.textureFlags = FunctionInfo::TextureFlags { textureMaskOffset, 2 * textureMaskSize,
+				textureMaskOffset, textureMaskOffset + textureMaskSize };
 		}
 		auto maskPointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::PushConstant, u32, 8));
 		auto wordIndex = builder.declareConstantScalar<uint32_t>(index / 32);
@@ -12888,6 +13131,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						auto defined = functionConstantDefined.find(constant);
 						if (defined == functionConstantDefined.end()) {
 							throw ImpossibleResultID("air.is_function_constant_defined of something that is not a function constant");
+						}
+						if (auto reflected = functionConstantInfoIndex.find(constant); reflected != functionConstantInfoIndex.end()) {
+							funcInfo.functionConstants[reflected->second].required = false;
 						}
 						resID = defined->second;
 					} else if (name.compare(0, 41, "air.normalize_function_constant_predicate") == 0) {
@@ -14254,7 +14500,8 @@ const Iridium::AIR::Function* Iridium::AIR::Library::getFunction(const std::stri
 	return &it->second;
 };
 
-void Iridium::AIR::Library::buildModule(SPIRV::Builder& builder, OutputInfo& outputInfo) {
+void Iridium::AIR::Library::buildModule(SPIRV::Builder& builder, OutputInfo& outputInfo,
+	StageInRegionBinding regionBinding) {
 	builder.requireCapability(SPIRV::Capability::Shader);
 	builder.requireCapability(SPIRV::Capability::PhysicalStorageBufferAddresses);
 	builder.setAddressingModel(SPIRV::AddressingModel::PhysicalStorageBuffer64);
@@ -14263,7 +14510,7 @@ void Iridium::AIR::Library::buildModule(SPIRV::Builder& builder, OutputInfo& out
 
 	for (auto& [name, func]: _functions) {
 		try {
-			func.analyze(builder, _outputInfo);
+			func.analyze(builder, _outputInfo, regionBinding);
 		} catch (const std::exception& error) {
 			throw std::runtime_error("function " + name + ": " + error.what());
 		}

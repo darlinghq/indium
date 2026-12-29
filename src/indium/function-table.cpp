@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Lubos Dolezel
 
 #include <indium/function-table.private.hpp>
+#include <iridium/stage-in-region.private.hpp>
 #include <indium/buffer.hpp>
 #include <indium/device.private.hpp>
 #include <indium/library.private.hpp>
@@ -172,7 +173,8 @@ std::shared_ptr<Indium::Function> Indium::linkPipelineFunction(const std::shared
 	Iridium::OutputInfo outputInfo;
 	std::string error;
 	std::unique_ptr<void, decltype(&std::free)> spirv(
-		Iridium::translateLinked(air->data(), air->size(), privateFunction->name(), linkedFunctions, size, outputInfo, &error), std::free);
+		Iridium::translateLinkedWithStageInRegionBuffer(air->data(), air->size(), privateFunction->name(),
+			linkedFunctions, size, outputInfo, &error), std::free);
 	if (!spirv) {
 		throw std::runtime_error("The function " + privateFunction->name() + " could not be translated with its linked functions: " + error);
 	}

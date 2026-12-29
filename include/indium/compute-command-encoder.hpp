@@ -88,6 +88,7 @@ namespace Indium {
 		virtual void memoryBarrier(const std::vector<std::shared_ptr<Resource>>& resources) = 0;
 
 		virtual void setStageInRegion(Region region) = 0;
+		virtual void setStageInRegion(const std::shared_ptr<Buffer>& buffer, size_t offset) = 0;
 
 		virtual DispatchType dispatchType() = 0;
 

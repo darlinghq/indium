@@ -27,6 +27,9 @@ namespace Indium {
 		void replay(RenderCommandEncoder& encoder);
 
 		virtual void endEncoding() override;
+		virtual void insertDebugSignpost(const std::string& string) override;
+		virtual void pushDebugGroup(const std::string& string) override;
+		virtual void popDebugGroup() override;
 
 		virtual void sampleCounters(const std::shared_ptr<CounterSampleBuffer>& sampleBuffer, size_t sampleIndex, bool barrier) override;
 		virtual void setRenderPipelineState(const std::shared_ptr<RenderPipelineState>& renderPipelineState) override;
@@ -121,6 +124,7 @@ namespace Indium {
 		virtual void useHeaps(const std::vector<std::shared_ptr<Heap>>& heaps) override;
 		virtual void useHeaps(const std::vector<std::shared_ptr<Heap>>& heaps, RenderStages stages) override;
 		virtual void memoryBarrier(BarrierScope scope, RenderStages after, RenderStages before) override;
+		virtual void memoryBarrier(const std::vector<std::shared_ptr<Resource>>& resources, RenderStages after, RenderStages before) override;
 		virtual void updateFence(const std::shared_ptr<Fence>& fence, RenderStages after) override;
 		virtual void waitForFence(const std::shared_ptr<Fence>& fence, RenderStages before) override;
 
@@ -128,6 +132,7 @@ namespace Indium {
 		void record(std::function<void(RenderCommandEncoder&)> call);
 
 		std::vector<std::function<void(RenderCommandEncoder&)>> _calls;
+		size_t _debugGroupDepth = 0;
 	};
 
 	class PrivateParallelRenderCommandEncoder: public ParallelRenderCommandEncoder {
@@ -143,13 +148,17 @@ namespace Indium {
 		virtual void setStencilStoreAction(StoreAction storeAction) override;
 		virtual void setStencilStoreActionOptions(StoreActionOptions options) override;
 		virtual void endEncoding() override;
+		virtual void insertDebugSignpost(const std::string& string) override;
+		virtual void pushDebugGroup(const std::string& string) override;
+		virtual void popDebugGroup() override;
 
 	private:
 		std::weak_ptr<PrivateCommandBuffer> _commandBuffer;
 		std::mutex _mutex;
 		// the pass as it is when it ends: the store actions can change until then
 		RenderPassDescriptor _descriptor;
-		std::vector<std::shared_ptr<RecordingRenderCommandEncoder>> _encoders;
+		std::vector<std::function<void(PrivateRenderCommandEncoder&)>> _calls;
+		bool _hasChild = false;
 		bool _ended = false;
 	};
 };

@@ -41,6 +41,11 @@ namespace Iridium {
 			const std::set<std::string>* candidates = nullptr;
 		};
 
+		enum class StageInRegionBinding {
+			SpecializationConstants,
+			BufferAddress,
+		};
+
 		class Function {
 		public:
 			enum class Type: uint8_t {
@@ -107,7 +112,8 @@ namespace Iridium {
 			 */
 			Function(Type type, const std::string& name, const void* bitcode, size_t bitcodeSize, const LinkContext* link = nullptr);
 
-			void analyze(SPIRV::Builder& builder, OutputInfo& outputInfo);
+			void analyze(SPIRV::Builder& builder, OutputInfo& outputInfo,
+				StageInRegionBinding regionBinding = StageInRegionBinding::SpecializationConstants);
 		};
 
 		class Library {
@@ -130,7 +136,8 @@ namespace Iridium {
 
 			const Function* getFunction(const std::string& name) const;
 
-			void buildModule(SPIRV::Builder& builder, OutputInfo& outputInfo);
+			void buildModule(SPIRV::Builder& builder, OutputInfo& outputInfo,
+				StageInRegionBinding regionBinding = StageInRegionBinding::SpecializationConstants);
 		};
 	};
 };

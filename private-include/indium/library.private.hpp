@@ -156,8 +156,8 @@ namespace Indium {
 		uint32_t unsupportedStageIOFeatures = 0;
 		/** Why this device cannot create a pipeline for the function's resource arrays. */
 		std::string resourceArrayUnavailableReason;
-		// the SpecIds of the stage-in region's origin and size (x, y, z each), for a kernel that reads them
-		std::optional<std::array<uint32_t, 6>> stageInRegionSpecializationIDs;
+		// the kernel reads the stage-in region through an address supplied at dispatch
+		bool readsStageInRegion = false;
 		// see Iridium::FunctionInfo::externalFunctions and callsThroughAddresses: what a pipeline of the function has to link
 		std::vector<std::string> externalFunctions;
 		bool callsThroughAddresses = false;

@@ -26,6 +26,31 @@ namespace Indium {
 		size_t offset = 0;
 		std::string typeName;
 		std::string name;
+
+		enum class Kind: uint8_t {
+			Value,
+			Struct,
+			Array,
+			Pointer,
+			Texture,
+			Sampler,
+		};
+		enum class Access: uint8_t {
+			ReadOnly,
+			ReadWrite,
+			WriteOnly,
+		};
+
+		Kind kind = Kind::Value;
+		size_t size = 0;
+		size_t alignment = 0;
+		size_t arrayLength = 1;
+		size_t stride = 0;
+		size_t argumentIndex = 0;
+		size_t argumentIndexStride = 0;
+		Access access = Access::ReadOnly;
+		bool argumentBuffer = false;
+		std::vector<ArgumentMemberInfo> children;
 	};
 
 	enum class ArgumentKind {
@@ -34,6 +59,8 @@ namespace Indium {
 		Sampler,
 		/** A vertex function's per-vertex input (a [[attribute(n)]] stage-in member); `index` is the attribute index. */
 		VertexInput,
+		/** A kernel's dynamically sized [[threadgroup(n)]] pointer. */
+		ThreadgroupMemory,
 	};
 
 	/**
@@ -52,6 +79,9 @@ namespace Indium {
 		std::vector<ArgumentMemberInfo> members;
 		/** The number of consecutive argument-table indices of a texture or sampler array. */
 		size_t arrayLength = 1;
+		ArgumentMemberInfo::Access access = ArgumentMemberInfo::Access::ReadWrite;
+		bool active = true;
+		ArgumentMemberInfo bufferData;
 	};
 
 	/**
@@ -355,6 +385,7 @@ namespace Indium {
 		 * scalar of `type`; specializationID is that of the first. Empty for a scalar.
 		 */
 		std::vector<uint32_t> componentSpecializationIDs;
+		bool required = true;
 
 		/** 1 for a scalar, 2 to 4 for a vector. */
 		size_t componentCount() const { return 1 + componentSpecializationIDs.size(); }

@@ -372,6 +372,9 @@ void Indium::PrivateRenderCommandEncoder::beginRenderPass(bool withInputAttachme
 		vertex.srcSubpass = 0;
 		vertex.dstSubpass = 0;
 		vertex.srcStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+		if (_privateDevice->tessellationShaderEnabled()) {
+			vertex.srcStageMask |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+		}
 		if (_privateDevice->meshShaderEnabled()) {
 			vertex.srcStageMask |= VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
 		}
@@ -1370,6 +1373,7 @@ void Indium::PrivateRenderCommandEncoder::resolveLateColorAttachments(VkCommandB
 
 void Indium::PrivateRenderCommandEncoder::endEncoding() {
 	auto buf = _privateCommandBuffer.lock();
+	buf->endEncoderDebugGroups();
 	if (!_renderPass) {
 		if (!_tracked) {
 			buf->endUntrackedEncoder();
@@ -1413,6 +1417,18 @@ void Indium::PrivateRenderCommandEncoder::endEncoding() {
 
 	writeBackLinearAttachments(buf);
 };
+
+void Indium::PrivateRenderCommandEncoder::insertDebugSignpost(const std::string& string) {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) commandBuffer->encoderInsertDebugSignpost(string);
+}
+
+void Indium::PrivateRenderCommandEncoder::pushDebugGroup(const std::string& string) {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) commandBuffer->encoderPushDebugGroup(string);
+}
+
+void Indium::PrivateRenderCommandEncoder::popDebugGroup() {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) commandBuffer->encoderPopDebugGroup();
+}
 
 void Indium::PrivateRenderCommandEncoder::writeBackLinearAttachments(const std::shared_ptr<PrivateCommandBuffer>& buf) {
 	std::shared_ptr<BlitCommandEncoder> blit;
@@ -2029,19 +2045,21 @@ void Indium::PrivateRenderCommandEncoder::useResource(std::shared_ptr<Resource> 
 	useResources({ resource }, usage, stages);
 };
 
-static VkPipelineStageFlags2 renderStagesToVk(Indium::RenderStages stages, bool meshSupported) {
+static VkPipelineStageFlags2 renderStagesToVk(Indium::RenderStages stages, const Indium::PrivateDevice& device) {
 	VkPipelineStageFlags2 result = 0;
 	if (!!(stages & Indium::RenderStages::Vertex)) {
-		result |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT
-			| VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT;
+		result |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+		if (device.tessellationShaderEnabled()) {
+			result |= VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT;
+		}
 	}
 	if (!!(stages & Indium::RenderStages::Fragment)) {
 		result |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 	}
-	if (meshSupported && !!(stages & Indium::RenderStages::Object)) {
+	if (device.meshShaderEnabled() && !!(stages & Indium::RenderStages::Object)) {
 		result |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
 	}
-	if (meshSupported && !!(stages & Indium::RenderStages::Mesh)) {
+	if (device.meshShaderEnabled() && !!(stages & Indium::RenderStages::Mesh)) {
 		result |= VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
 	}
 	if (!!(stages & Indium::RenderStages::Tile)) {
@@ -2062,7 +2080,7 @@ void Indium::PrivateRenderCommandEncoder::useResources(const std::vector<std::sh
 	if (!_tracked) {
 		return;
 	}
-	auto vkStages = renderStagesToVk(stages, _privateDevice->meshShaderEnabled());
+	auto vkStages = renderStagesToVk(stages, *_privateDevice);
 	for (const auto& resource: resources) {
 		addDeclaredResource(_accesses, resource, usage, vkStages);
 	}
@@ -2119,8 +2137,8 @@ void Indium::PrivateRenderCommandEncoder::memoryBarrier(BarrierScope scope, Rend
 
 	constexpr auto preFragment = RenderStages::Vertex | RenderStages::Object | RenderStages::Mesh;
 	if (!!(after & preFragment) && !(after & RenderStages::Fragment)) {
-		srcStages = static_cast<VkPipelineStageFlags>(renderStagesToVk(after, meshSupported));
-		dstStages = static_cast<VkPipelineStageFlags>(renderStagesToVk(before, meshSupported));
+		srcStages = static_cast<VkPipelineStageFlags>(renderStagesToVk(after, *_privateDevice));
+		dstStages = static_cast<VkPipelineStageFlags>(renderStagesToVk(before, *_privateDevice));
 		// vertex work does not write render targets
 		if (!barrier.srcAccessMask) {
 			return;
@@ -2149,13 +2167,120 @@ void Indium::PrivateRenderCommandEncoder::memoryBarrier(BarrierScope scope, Rend
 	DynamicVK::vkCmdPipelineBarrier(buf->commandBuffer(), srcStages, dstStages, flags, 1, &barrier, 0, nullptr, 0, nullptr);
 };
 
+void Indium::PrivateRenderCommandEncoder::memoryBarrier(const std::vector<std::shared_ptr<Resource>>& resources, RenderStages after, RenderStages before) {
+	if (!_renderPass) return;
+	constexpr auto preFragment = RenderStages::Vertex | RenderStages::Object | RenderStages::Mesh;
+	constexpr auto supportedStages = static_cast<size_t>(preFragment | RenderStages::Fragment);
+	if (!after || !before || (static_cast<size_t>(after) & ~supportedStages) || (static_cast<size_t>(before) & ~supportedStages)) {
+		return;
+	}
+	if (!_privateDevice->meshShaderEnabled() && !!((after | before) & (RenderStages::Object | RenderStages::Mesh))) {
+		return;
+	}
+
+	// A resource that is not known here gets the wide barrier over all of them.
+	// Test: render-target-depth-barrier.
+	if (resources.empty() || std::any_of(resources.begin(), resources.end(), [&](const auto& resource) {
+		return !resource || resource->device() != _privateDevice
+			|| (!std::dynamic_pointer_cast<PrivateBuffer>(resource) && !std::dynamic_pointer_cast<PrivateTexture>(resource));
+	})) {
+		if (!(after & RenderStages::Fragment) || before == RenderStages::Fragment) {
+			memoryBarrier(BarrierScope::Buffers | BarrierScope::Textures | BarrierScope::RenderTargets, after, before);
+		}
+		return;
+	}
+
+	const auto srcStages = renderStagesToVk(after, *_privateDevice);
+	const auto dstStages = renderStagesToVk(before, *_privateDevice);
+	std::vector<VkBufferMemoryBarrier2> buffers;
+	std::vector<VkImageMemoryBarrier2> images;
+	auto addBuffer = [&](PrivateBuffer& buffer, size_t offset, size_t length) {
+		if (!length) return;
+		auto& barrier = buffers.emplace_back();
+		barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+		barrier.srcStageMask = srcStages;
+		barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+		barrier.dstStageMask = dstStages;
+		barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+		if (!!(before & RenderStages::Vertex)) {
+			barrier.dstStageMask |= VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
+			barrier.dstAccessMask |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT;
+		}
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.buffer = buffer.buffer();
+		barrier.offset = buffer.bufferOffset() + offset;
+		barrier.size = length;
+	};
+	for (const auto& resource: resources) {
+		if (auto buffer = std::dynamic_pointer_cast<PrivateBuffer>(resource)) {
+			addBuffer(*buffer, 0, buffer->length());
+			continue;
+		}
+		auto texture = std::dynamic_pointer_cast<PrivateTexture>(resource);
+		if (auto backing = std::dynamic_pointer_cast<PrivateBuffer>(texture->buffer())) {
+			addBuffer(*backing, texture->bufferOffset(), backing->length() - texture->bufferOffset());
+		}
+		if (!texture->image()) continue;
+
+		auto& barrier = images.emplace_back();
+		barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+		barrier.srcStageMask = srcStages;
+		barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+		barrier.dstStageMask = dstStages;
+		barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+		const auto aspect = pixelFormatToVkImageAspectFlags(texture->pixelFormat());
+		const auto attachmentStages = aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+			: VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+		const auto attachmentWrite = aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+			: VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		if (!!(texture->usage() & TextureUsage::RenderTarget)) {
+			if (!!(after & RenderStages::Fragment)) {
+				barrier.srcStageMask |= attachmentStages;
+				barrier.srcAccessMask |= attachmentWrite;
+			}
+			if (!!(before & RenderStages::Fragment)) {
+				barrier.dstStageMask |= attachmentStages;
+				barrier.dstAccessMask |= attachmentWrite | (aspect & VK_IMAGE_ASPECT_COLOR_BIT
+					? VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+			}
+		}
+		barrier.oldLayout = barrier.newLayout = texture->imageLayout();
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.image = texture->image();
+		barrier.subresourceRange = { aspect, static_cast<uint32_t>(texture->imageBaseLevel()),
+			static_cast<uint32_t>(texture->mipmapLevelCount()), static_cast<uint32_t>(texture->imageBaseLayer()),
+			static_cast<uint32_t>(texture->vulkanArrayLength()) };
+	}
+	if (buffers.empty() && images.empty()) return;
+
+	auto commands = _privateCommandBuffer.lock();
+	for (const auto& resource: resources) commands->retainResource(resource);
+	auto vkCommandBuffer = commands->commandBuffer();
+	if (_visibilityResults) _visibilityResults->end(vkCommandBuffer);
+	// Vulkan allows resource-specific barriers only outside a traditional render pass.
+	DynamicVK::vkCmdEndRenderPass(vkCommandBuffer);
+	VkDependencyInfo dependency {};
+	dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+	dependency.bufferMemoryBarrierCount = buffers.size();
+	dependency.pBufferMemoryBarriers = buffers.data();
+	dependency.imageMemoryBarrierCount = images.size();
+	dependency.pImageMemoryBarriers = images.data();
+	DynamicVK::vkCmdPipelineBarrier2(vkCommandBuffer, &dependency);
+	beginRenderPass(_inputAttachmentPass, true);
+	if (_visibilityResults && _visibilityMode != VisibilityResultMode::Disabled) {
+		_visibilityResults->setMode(vkCommandBuffer, _visibilityMode, _visibilityOffset);
+	}
+};
+
 void Indium::PrivateRenderCommandEncoder::useHeap(const std::shared_ptr<Heap>& heap) {
 	useHeap(heap, RenderStages::Vertex | RenderStages::Fragment | RenderStages::Tile | RenderStages::Object | RenderStages::Mesh);
 };
 
 void Indium::PrivateRenderCommandEncoder::useHeap(const std::shared_ptr<Heap>& heap, RenderStages stages) {
 	if (_tracked) {
-		addDeclaredHeap(_accesses, heap, renderStagesToVk(stages, _privateDevice->meshShaderEnabled()));
+		addDeclaredHeap(_accesses, heap, renderStagesToVk(stages, *_privateDevice));
 	}
 };
 

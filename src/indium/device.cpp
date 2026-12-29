@@ -26,6 +26,7 @@
 #include <indium/translation-cache.private.hpp>
 #include <indium/spirv-scan.private.hpp>
 #include <indium/command-timestamps.private.hpp>
+#include <iridium/stage-in-region.private.hpp>
 
 #include <iridium/iridium.hpp>
 
@@ -38,6 +39,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <optional>
@@ -57,22 +59,48 @@ namespace {
 	};
 
 	Indium::ArgumentInfo argumentInfoFromIridium(const Iridium::ArgumentInfo& argument) {
+		using InMember = Iridium::StructMemberInfo;
+		using OutMember = Indium::ArgumentMemberInfo;
+		std::function<OutMember(const InMember&)> copyMember = [&](const InMember& member) {
+			OutMember result;
+			result.offset = member.offset;
+			result.typeName = member.typeName;
+			result.name = member.name;
+			result.kind = static_cast<OutMember::Kind>(member.kind);
+			result.size = member.size;
+			result.alignment = member.alignment;
+			result.arrayLength = member.arrayLength;
+			result.stride = member.stride;
+			result.argumentIndex = member.argumentIndex;
+			result.argumentIndexStride = member.argumentIndexStride;
+			result.access = static_cast<OutMember::Access>(member.access);
+			result.argumentBuffer = member.argumentBuffer;
+			for (const auto& child: member.children) {
+				result.children.push_back(copyMember(child));
+			}
+			return result;
+		};
 		Indium::ArgumentInfo result;
-		switch (argument.type) {
+		if (argument.threadgroupMemory) {
+			result.kind = Indium::ArgumentKind::ThreadgroupMemory;
+		} else switch (argument.type) {
 			case Iridium::BindingType::Texture: result.kind = Indium::ArgumentKind::Texture; break;
 			case Iridium::BindingType::Sampler: result.kind = Indium::ArgumentKind::Sampler; break;
 			case Iridium::BindingType::VertexInput: result.kind = Indium::ArgumentKind::VertexInput; break;
 			default: result.kind = Indium::ArgumentKind::Buffer; break;
 		}
 		result.index = argument.index;
-		result.arrayLength = 1;
+		result.arrayLength = argument.arrayLength;
 		result.name = argument.name;
 		result.typeName = argument.typeName;
 		result.size = argument.size;
 		result.alignment = argument.alignment;
 		for (const auto& member: argument.members) {
-			result.members.push_back(Indium::ArgumentMemberInfo { member.offset, member.typeName, member.name });
+			result.members.push_back(copyMember(member));
 		}
+		result.access = static_cast<OutMember::Access>(argument.access);
+		result.active = argument.active;
+		result.bufferData = copyMember(argument.bufferData);
 		return result;
 	}
 
@@ -308,7 +336,7 @@ namespace {
 				functionInfo.argumentBuffers.push_back(argumentBufferInfoFromIridium(argumentBuffer));
 			}
 
-			functionInfo.stageInRegionSpecializationIDs = info.stageInRegionSpecializationIDs;
+			functionInfo.readsStageInRegion = info.readsStageInRegion;
 			functionInfo.gridSizeSpecializationIDs = info.gridSizeSpecializationIDs;
 			functionInfo.staticThreadgroupMemoryLength = info.staticThreadgroupMemoryLength;
 			if (const auto& flags = info.textureFlags) {
@@ -337,6 +365,7 @@ namespace {
 				converted.specializationID = constant.specializationID;
 				converted.definedSpecializationID = constant.definedSpecializationID;
 				converted.componentSpecializationIDs = constant.componentSpecializationIDs;
+				converted.required = constant.required;
 				functionInfo.functionConstants.push_back(std::move(converted));
 			}
 
@@ -1333,9 +1362,10 @@ Indium::PixelFormatCapability Indium::PrivateDevice::pixelFormatCapabilities(Pix
 		return PixelFormatCapability::None;
 	}
 
-	VkFormatProperties properties {};
-	DynamicVK::vkGetPhysicalDeviceFormatProperties(_physicalDevice, vkFormat, &properties);
-	VkFormatFeatureFlags features = properties.optimalTilingFeatures;
+	VkFormatProperties3 formatFeatures { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
+	VkFormatProperties2 properties { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &formatFeatures };
+	DynamicVK::vkGetPhysicalDeviceFormatProperties2(_physicalDevice, vkFormat, &properties);
+	const auto features = formatFeatures.optimalTilingFeatures;
 	if ((features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0) {
 		return PixelFormatCapability::None;
 	}
@@ -1348,6 +1378,11 @@ Indium::PixelFormatCapability Indium::PrivateDevice::pixelFormatCapabilities(Pix
 	if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
 		if ((features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0) {
 			capabilities |= PixelFormatCapability::Write;
+			constexpr auto formatless = VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT
+				| VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+			if ((features & formatless) == formatless) {
+				capabilities |= PixelFormatCapability::ReadWrite;
+			}
 		}
 		if ((features & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0) {
 			capabilities |= PixelFormatCapability::Color;
@@ -1897,7 +1932,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
 			size_t size = 0;
 			std::string error;
 			std::unique_ptr<void, decltype(&std::free)> module(
-				Iridium::translateEntry(data, length, name, size, outputInfo, &error), std::free);
+				Iridium::translateEntryWithStageInRegionBuffer(data, length, name, size, outputInfo, &error), std::free);
 			if (!module) {
 				if (errorMessage) *errorMessage = "The entry point '" + name + "' could not be translated: " + error;
 				return nullptr;
@@ -2253,11 +2288,15 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 			const SpirvEntryPoint* entry = entryIt != functionSpirvScan.entryPoints.end() ? &entryIt->second : nullptr;
 
 			for (const auto& argument: functionReflection.arguments) {
-				if (static_cast<size_t>(argument.kind) > static_cast<size_t>(ArgumentKind::VertexInput)) {
+				if (static_cast<size_t>(argument.kind) > static_cast<size_t>(ArgumentKind::ThreadgroupMemory)) {
 					return fail("function '" + name + "' has an argument of an unknown kind");
 				}
 				if (argument.kind == ArgumentKind::VertexInput && functionReflection.functionType != FunctionType::Vertex) {
 					return fail("function '" + name + "' is not a vertex function and has a vertex input argument");
+				}
+				if (argument.kind == ArgumentKind::ThreadgroupMemory && functionReflection.functionType != FunctionType::Kernel
+					&& functionReflection.functionType != FunctionType::Object) {
+					return fail("function '" + name + "' has a threadgroup memory argument outside a kernel or object function");
 				}
 				if (!seenArguments.emplace(argument.kind, argument.index).second) {
 					return fail("function '" + name + "' has two arguments of the same kind with index " + std::to_string(argument.index));

@@ -113,6 +113,7 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 	_rasterSampleCount = sampleCountToVk(descriptor.rasterSampleCount);
 	_tessellationPartitionMode = descriptor.tessellationPartitionMode;
 	_tessellationOutputWindingOrder = descriptor.tessellationOutputWindingOrder;
+	_supportIndirectCommandBuffers = descriptor.supportIndirectCommandBuffers;
 
 	_vertexFunction = std::dynamic_pointer_cast<PrivateFunction>(descriptor.vertexFunction);
 	_fragmentFunction = std::dynamic_pointer_cast<PrivateFunction>(descriptor.fragmentFunction);

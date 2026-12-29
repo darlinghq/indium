@@ -206,6 +206,7 @@ namespace Indium {
 		 * Vertex alone; other unsupported combinations throw `std::invalid_argument`.
 		 */
 		virtual void memoryBarrier(BarrierScope scope, RenderStages after, RenderStages before) = 0;
+		virtual void memoryBarrier(const std::vector<std::shared_ptr<Resource>>& resources, RenderStages after, RenderStages before) = 0;
 
 		/**
 		 * Updates `fence` once the work of the stages `after` of the commands encoded so far has finished. A fence

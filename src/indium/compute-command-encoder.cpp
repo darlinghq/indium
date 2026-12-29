@@ -6,6 +6,7 @@
 #include <indium/pipeline-timing.private.hpp>
 
 #include <algorithm>
+#include <stdexcept>
 
 Indium::ComputeCommandEncoder::~ComputeCommandEncoder() {};
 
@@ -28,7 +29,7 @@ Indium::PrivateComputeCommandEncoder::PrivateComputeCommandEncoder(std::shared_p
 Indium::PrivateComputeCommandEncoder::~PrivateComputeCommandEncoder() {};
 
 VkPipeline Indium::PrivateComputeCommandEncoder::bindPipeline(VkCommandBuffer commandBuffer, Size threadsPerThreadgroup, const std::optional<Size>& gridSize) {
-	auto variant = _pso->createPipeline(threadsPerThreadgroup, _threadgroupMemoryLengths, _imageblockSize, gridSize, _stageInRegion);
+	auto variant = _pso->createPipeline(threadsPerThreadgroup, _threadgroupMemoryLengths, _imageblockSize, gridSize);
 	if (std::find(_savedPipelines.begin(), _savedPipelines.end(), variant) == _savedPipelines.end()) {
 		_savedPipelines.push_back(variant);
 	}
@@ -38,6 +39,7 @@ VkPipeline Indium::PrivateComputeCommandEncoder::bindPipeline(VkCommandBuffer co
 
 void Indium::PrivateComputeCommandEncoder::endEncoding() {
 	if (auto commandBuffer = _privateCommandBuffer.lock()) {
+		commandBuffer->endEncoderDebugGroups();
 		for (const auto& [index, attachment]: _descriptor.sampleBufferAttachments) {
 			PrivateCounterSampleBuffer::record(attachment.sampleBuffer, commandBuffer->commandBuffer(), attachment.endOfEncoderSampleIndex, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 		}
@@ -52,6 +54,18 @@ void Indium::PrivateComputeCommandEncoder::endEncoding() {
 		commandBuffer->endEncoderSegment(used, {});
 	}
 };
+
+void Indium::PrivateComputeCommandEncoder::insertDebugSignpost(const std::string& string) {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) commandBuffer->encoderInsertDebugSignpost(string);
+}
+
+void Indium::PrivateComputeCommandEncoder::pushDebugGroup(const std::string& string) {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) commandBuffer->encoderPushDebugGroup(string);
+}
+
+void Indium::PrivateComputeCommandEncoder::popDebugGroup() {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) commandBuffer->encoderPopDebugGroup();
+}
 
 void Indium::PrivateComputeCommandEncoder::updateFence(const std::shared_ptr<Fence>& fence) {
 	// see checkFence(): nothing to record
@@ -234,8 +248,24 @@ void Indium::PrivateComputeCommandEncoder::setImageblockSize(size_t width, size_
 };
 
 void Indium::PrivateComputeCommandEncoder::setStageInRegion(Region region) {
-	// the kernels read it from the specialization constants of the pipelines the dispatches create
 	_stageInRegion = region;
+	_stageInRegionBuffer.reset();
+};
+
+namespace {
+	using StageInRegionWords = std::array<uint32_t, 6>;
+}
+
+void Indium::PrivateComputeCommandEncoder::setStageInRegion(const std::shared_ptr<Buffer>& buffer, size_t offset) {
+	auto storage = std::dynamic_pointer_cast<PrivateBuffer>(buffer);
+	if (!storage || storage->device() != _privateDevice || offset % sizeof(uint32_t)
+		|| offset > storage->length() || sizeof(StageInRegionWords) > storage->length() - offset) {
+		// Keep the previous region when the replacement cannot be read.
+		return;
+	}
+	if (auto commands = _privateCommandBuffer.lock()) commands->retainResource(storage);
+	_stageInRegionBuffer = std::move(storage);
+	_stageInRegionOffset = offset;
 };
 
 Indium::DispatchType Indium::PrivateComputeCommandEncoder::dispatchType() {
@@ -253,6 +283,23 @@ void Indium::PrivateComputeCommandEncoder::updateBindings() {
 		DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_COMPUTE, _pso->layout(), Iridium::resourceHeapSet, 1, &heap, 0, nullptr);
 	}
 	pushTextureFlags(buf->commandBuffer(), _pso->layout(), VK_SHADER_STAGE_COMPUTE_BIT, _pso->functionInfo(), _functionResources);
+	if (_pso->functionInfo().readsStageInRegion) {
+		VkDeviceAddress address;
+		if (_stageInRegionBuffer) {
+			address = _stageInRegionBuffer->gpuAddress() + _stageInRegionOffset;
+		} else {
+			const auto& origin = _stageInRegion.origin;
+			const auto& size = _stageInRegion.size;
+			auto word = [](size_t value) { return static_cast<uint32_t>(std::min<size_t>(value, UINT32_MAX)); };
+			const StageInRegionWords words { word(origin.x), word(origin.y), word(origin.z),
+				word(size.width), word(size.height), word(size.depth) };
+			auto [buffer, offset] = _scratch.allocateConstants(_privateDevice, words.data(), sizeof(words), _keepAliveBuffers);
+			buffer->didModifyRange({ offset, sizeof(words) });
+			address = buffer->gpuAddress() + offset;
+		}
+		DynamicVK::vkCmdPushConstants(buf->commandBuffer(), _pso->layout(), VK_SHADER_STAGE_COMPUTE_BIT,
+			Iridium::FunctionInfo::stageInRegionAddressOffset, sizeof(address), &address);
+	}
 };
 
 void Indium::PrivateComputeCommandEncoder::recordUntrackedBarrier() {
@@ -270,11 +317,12 @@ void Indium::PrivateComputeCommandEncoder::orderDispatch(const std::shared_ptr<B
 	auto buf = _privateCommandBuffer.lock();
 	auto vkCommandBuffer = buf->commandBuffer();
 
+	const bool readsIndirectRegion = _pso->functionInfo().readsStageInRegion && _stageInRegionBuffer;
 	if (!_tracked) {
 		// Every encoder ends with a barrier on everything, but the dispatches of one encoder are not ordered by that. A
 		// serial encoder runs them one after the other, so each waits for the one before it; one of a
 		// concurrent encoder only has to wait for the dispatch that wrote its arguments.
-		if ((_descriptor.dispatchType == DispatchType::Serial && _dispatchCount > 0) || indirectBuffer) {
+		if ((_descriptor.dispatchType == DispatchType::Serial && _dispatchCount > 0) || indirectBuffer || readsIndirectRegion) {
 			recordUntrackedBarrier();
 		}
 		++_dispatchCount;
@@ -288,6 +336,14 @@ void Indium::PrivateComputeCommandEncoder::orderDispatch(const std::shared_ptr<B
 		tracker.use(range, stage, access);
 	});
 	_declared.applyTo(tracker);
+	if (readsIndirectRegion) {
+		if (_stageInRegionBuffer->hazardTrackingMode() == HazardTrackingMode::HazardTrackingModeUntracked) {
+			untracked = true;
+		} else {
+			tracker.use(_stageInRegionBuffer->hazardRange(_stageInRegionOffset, sizeof(StageInRegionWords)),
+				stage, VK_ACCESS_2_SHADER_READ_BIT);
+		}
+	}
 	if (auto privateBuffer = std::dynamic_pointer_cast<PrivateBuffer>(indirectBuffer)) {
 		if (privateBuffer->hazardTrackingMode() == HazardTrackingMode::HazardTrackingModeUntracked) {
 			untracked = true;

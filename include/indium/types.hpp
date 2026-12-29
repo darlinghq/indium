@@ -300,6 +300,8 @@ namespace Indium {
 		MSAA = 1 << 7,
 		// a multisampled render target of the format can be resolved into a single-sample one
 		Resolve = 1 << 8,
+		// the format can be read and written as a storage image without a format in the shader
+		ReadWrite = 1 << 9,
 	};
 	INDIUM_BITFLAG_ENUM_CLASS(PixelFormatCapability);
 

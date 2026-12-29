@@ -70,6 +70,7 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 	}
 	_descriptor.computeFunction = linkPipelineFunction(_privateDevice, _descriptor.computeFunction,
 		_descriptor.linkedFunctions, _descriptor.preloadedLibraries);
+	_supportIndirectCommandBuffers = _descriptor.supportIndirectCommandBuffers;
 	auto function = std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction);
 	function->library()->requireShaderFeatures(function->name(), VK_SHADER_STAGE_COMPUTE_BIT);
 	if (functionInfo().imageblock || tileFunction) {
@@ -82,12 +83,7 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 	}
 
 	if (_descriptor.stageInputDescriptor) {
-		// TODO
-		//
-		// Vulkan doesn't support stage-in/vertex-buffer parameters in compute shaders,
-		// so we'll have to emulate it by passing the binding info to the shader and
-		// having it compute the right addresses on its own
-		throw std::runtime_error("TODO: support stage-in parameters in compute shaders");
+		throw std::runtime_error("compute stage input attribute fetching is unsupported");
 	}
 
 	VkPhysicalDeviceVulkan13Properties vk13Props {};
@@ -152,6 +148,12 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 	// the per-draw texture flags, when the kernel reads them (see FunctionReflection::textureFlags)
 	if (auto flags = functionInfo().textureFlags) {
 		_pushConstantRange = { VK_SHADER_STAGE_COMPUTE_BIT, flags->pushConstantOffset, flags->pushConstantSize };
+	}
+	if (functionInfo().readsStageInRegion) {
+		_pushConstantRange = { VK_SHADER_STAGE_COMPUTE_BIT, 0,
+			Iridium::FunctionInfo::stageInRegionAddressOffset + sizeof(VkDeviceAddress) };
+	}
+	if (_pushConstantRange.size) {
 		layoutInfo.pushConstantRangeCount = 1;
 		layoutInfo.pPushConstantRanges = &_pushConstantRange;
 	}
@@ -173,7 +175,7 @@ size_t Indium::PrivateComputePipelineState::keptPipelineCount() {
 	return _variants.size();
 };
 
-std::shared_ptr<Indium::ComputePipelineVariant> Indium::PrivateComputePipelineState::createPipeline(Size threadsPerThreadgroup, const std::unordered_map<size_t, size_t>& threadgroupMemoryLengths, Size imageblockSize, const std::optional<Size>& gridSize, const Region& stageInRegion) {
+std::shared_ptr<Indium::ComputePipelineVariant> Indium::PrivateComputePipelineState::createPipeline(Size threadsPerThreadgroup, const std::unordered_map<size_t, size_t>& threadgroupMemoryLengths, Size imageblockSize, const std::optional<Size>& gridSize) {
 	VkPipeline pipeline = VK_NULL_HANDLE;
 
 	auto func = std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction);
@@ -263,19 +265,6 @@ std::shared_ptr<Indium::ComputePipelineVariant> Indium::PrivateComputePipelineSt
 		mapEntries.push_back(entry);
 		// Vulkan cannot declare an array of zero elements
 		specializationData.push_back(static_cast<uint32_t>(std::clamp<size_t>(elements, 1, UINT32_MAX)));
-	}
-
-	if (auto ids = func->functionInfo().stageInRegionSpecializationIDs) {
-		const size_t values[6] = { stageInRegion.origin.x, stageInRegion.origin.y, stageInRegion.origin.z, stageInRegion.size.width, stageInRegion.size.height, stageInRegion.size.depth };
-		for (size_t i = 0; i < 6; ++i) {
-			VkSpecializationMapEntry entry {};
-			entry.constantID = (*ids)[i];
-			entry.offset = specializationData.size() * sizeof(uint32_t);
-			entry.size = sizeof(uint32_t);
-			mapEntries.push_back(entry);
-			// the kernel reads 32-bit values
-			specializationData.push_back(static_cast<uint32_t>(std::min<size_t>(values[i], UINT32_MAX)));
-		}
 	}
 
 	if (auto functionSpecialization = func->specializationInfo()) {

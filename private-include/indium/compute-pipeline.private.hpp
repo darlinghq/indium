@@ -58,12 +58,11 @@ namespace Indium {
 		// `threadgroupMemoryLengths`, by index; an argument without one gets a single element.
 		//
 		// With `gridSize`, the function's grid size constants (FunctionReflection::gridSizeSpecializationIDs) are
-		// set to it, so the kernel skips the threads beyond it. The function must have them. A function that reads the
-		// stage-in region gets `stageInRegion`.
+		// set to it, so the kernel skips the threads beyond it. The function must have them.
 		//
 		// A pipeline is made once for each such set of values and reused by later dispatches with the same values. The
 		// caller keeps what it returns for as long as commands it recorded with the pipeline may run.
-		std::shared_ptr<ComputePipelineVariant> createPipeline(Size threadsPerThreadgroup, const std::unordered_map<size_t, size_t>& threadgroupMemoryLengths, Size imageblockSize = {}, const std::optional<Size>& gridSize = std::nullopt, const Region& stageInRegion = {});
+		std::shared_ptr<ComputePipelineVariant> createPipeline(Size threadsPerThreadgroup, const std::unordered_map<size_t, size_t>& threadgroupMemoryLengths, Size imageblockSize = {}, const std::optional<Size>& gridSize = std::nullopt);
 
 		/** How many pipelines createPipeline() keeps for later dispatches; the least recently used beyond them are let go. */
 		static constexpr size_t maxKeptPipelines = 32;
