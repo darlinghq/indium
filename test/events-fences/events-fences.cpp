@@ -316,6 +316,84 @@ int main() {
 			report(inTurn, "and their work ran in the order of the values");
 		}
 
+		// --- shared texture across queues: consumer committed before producer, and mid-buffer signal ---
+		{
+			const auto newColorTex = [&]() {
+				auto desc = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, 4, 4, false);
+				desc.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
+				desc.resourceOptions = Indium::ResourceOptions::StorageModeShared;
+				return device->newTexture(desc);
+			};
+			const auto encodeClear = [&](const std::shared_ptr<Indium::CommandBuffer>& cb,
+			                             const std::shared_ptr<Indium::Texture>& tex,
+			                             double r, double g, double b, double a) {
+				Indium::RenderPassDescriptor rpd {};
+				Indium::RenderPassColorAttachmentDescriptor att {};
+				att.texture = tex;
+				att.loadAction = Indium::LoadAction::Clear;
+				att.storeAction = Indium::StoreAction::Store;
+				att.clearColor = Indium::ClearColor { r, g, b, a };
+				rpd.colorAttachments.push_back(att);
+				auto enc = cb->renderCommandEncoder(rpd);
+				enc->endEncoding();
+			};
+			const auto readPixel = [&](const std::shared_ptr<Indium::Texture>& tex, uint8_t rgba[4]) {
+				tex->getBytes(Indium::Region { { 0, 0, 0 }, { 1, 1, 1 } }, 0, rgba, 4);
+			};
+
+			// 1. Consumer committed first on queueB waits for producer on queueA, sharing the same texture.
+			auto event = device->newEvent();
+			auto tex = newColorTex();
+
+			auto consumer = rig.queueB->commandBuffer();
+			consumer->encodeWaitForEvent(event, 1);
+			encodeClear(consumer, tex, 0.0, 1.0, 0.0, 1.0);
+			auto consumerDone = commitTracked(consumer);
+			settle();
+
+			auto producer = rig.queueA->commandBuffer();
+			encodeClear(producer, tex, 1.0, 0.0, 0.0, 1.0);
+			producer->encodeSignalEvent(event, 1);
+			auto producerDone = commitTracked(producer);
+
+			report(eventually([&]() { return producerDone->load() && consumerDone->load(); }),
+			       "a waiting consumer queue sharing a texture with a later producer does not deadlock");
+			uint8_t px[4] = {};
+			readPixel(tex, px);
+			report(px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255,
+			       "the consumer clear ran after the producer clear on the shared texture");
+
+			// 2. Mid-command-buffer signal + wait while another queue reads the texture written before the signal.
+			auto midEvent = device->newEvent();
+			auto tex1 = newColorTex();
+			auto tex2 = newColorTex();
+			auto tex3 = newColorTex();
+
+			auto cb1 = rig.queueA->commandBuffer();
+			encodeClear(cb1, tex1, 1.0, 0.0, 0.0, 1.0);
+			cb1->encodeSignalEvent(midEvent, 1);
+			cb1->encodeWaitForEvent(midEvent, 2);
+			encodeClear(cb1, tex2, 0.0, 0.0, 1.0, 1.0);
+
+			auto cb2 = rig.queueB->commandBuffer();
+			cb2->encodeWaitForEvent(midEvent, 1);
+			auto blit = cb2->blitCommandEncoder();
+			blit->copy(tex1, 0, 0, { 0, 0, 0 }, { 4, 4, 1 }, tex3, 0, 0, { 0, 0, 0 });
+			blit->endEncoding();
+			cb2->encodeSignalEvent(midEvent, 2);
+
+			auto cb1Done = commitTracked(cb1);
+			auto cb2Done = commitTracked(cb2);
+			report(eventually([&]() { return cb1Done->load() && cb2Done->load(); }),
+			       "a mid-command-buffer signal and wait on a shared texture completes without deadlocking");
+			uint8_t p2[4] = {}, p3[4] = {};
+			readPixel(tex2, p2);
+			readPixel(tex3, p3);
+			report(p2[0] == 0 && p2[1] == 0 && p2[2] == 255 && p2[3] == 255 &&
+			       p3[0] == 255 && p3[1] == 0 && p3[2] == 0 && p3[3] == 255,
+			       "the peer queue saw the pre-signal texture write before releasing the post-wait batch");
+		}
+
 		// --- values only go up --------------------------------------------------------------------------
 		{
 			auto shared = device->newSharedEvent();
