@@ -32,6 +32,7 @@ namespace Indium {
 		// we have to keep some encoders (e.g. render encoders) alive until the buffer has finished executing.
 		// the encoders themselves aren't too important, but the resources they reference are.
 		std::vector<std::shared_ptr<CommandEncoder>> _commandEncoders;
+		std::vector<size_t> _encoderSegmentPositions;
 		std::vector<std::shared_ptr<Drawable>> _drawablesToPresent;
 		std::vector<Handler> _scheduledHandlers;
 		std::vector<Handler> _completedHandlers;
@@ -242,6 +243,9 @@ namespace Indium {
 			// the event signals this batch ends with (the first ones of `signals`, once it is submitted)
 			std::vector<std::pair<std::shared_ptr<EventCore>, uint64_t>> eventSignals;
 			std::vector<VkSemaphoreSubmitInfo> signals;
+			std::vector<std::shared_ptr<Texture>> readOnlyTextures;
+			std::vector<std::shared_ptr<Texture>> readWriteTextures;
+			std::vector<std::shared_ptr<Texture>> presentableWrites;
 			// a signal has been added; nothing recorded after it joins the batch
 			bool closed = false;
 		};

@@ -12,6 +12,7 @@
 #include <indium/external-image-ownership.private.hpp>
 
 #include <algorithm>
+#include <cassert>
 #include <condition_variable>
 #include <map>
 #include <unordered_set>
@@ -354,6 +355,7 @@ std::shared_ptr<Indium::RenderCommandEncoder> Indium::PrivateCommandBuffer::rend
 	{
 		std::scoped_lock lock(_mutex);
 		_commandEncoders.push_back(encoder);
+		_encoderSegmentPositions.push_back(_finishedSegments.size());
 		_encoderActive = true;
 	}
 	return encoder;
@@ -373,6 +375,7 @@ std::shared_ptr<Indium::BlitCommandEncoder> Indium::PrivateCommandBuffer::blitCo
 	{
 		std::scoped_lock lock(_mutex);
 		_commandEncoders.push_back(encoder);
+		_encoderSegmentPositions.push_back(_finishedSegments.size());
 		_encoderActive = true;
 	}
 	return encoder;
@@ -384,6 +387,7 @@ std::shared_ptr<Indium::BlitCommandEncoder> Indium::PrivateCommandBuffer::blitCo
 	{
 		std::scoped_lock lock(_mutex);
 		_commandEncoders.push_back(encoder);
+		_encoderSegmentPositions.push_back(_finishedSegments.size());
 		_encoderActive = true;
 	}
 	return encoder;
@@ -399,6 +403,7 @@ std::shared_ptr<Indium::ComputeCommandEncoder> Indium::PrivateCommandBuffer::com
 	{
 		std::scoped_lock lock(_mutex);
 		_commandEncoders.push_back(encoder);
+		_encoderSegmentPositions.push_back(_finishedSegments.size());
 		_encoderActive = true;
 	}
 	return encoder;
@@ -785,6 +790,61 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
 		infos.reserve(end - submission.next);
 		for (size_t i = submission.next; i < end; ++i) {
 			auto& batch = submission.batches[i];
+
+			// Acquire per-texture timeline semaphores right when this batch is submitted, so a batch
+			// waiting on an event never holds or delays texture semaphores across event boundaries.
+			const auto handleTextureSemaphores = [&](const std::shared_ptr<PrivateTexture>& privateTexture) {
+				uint64_t waitValue;
+				std::shared_ptr<BinarySemaphore> extraWaitSema;
+				uint64_t signalValue;
+				const auto& sema = privateTexture->acquire(waitValue, extraWaitSema, signalValue);
+
+				if (extraWaitSema) {
+					_retainedSemaphores.push_back(extraWaitSema);
+					VkSemaphoreSubmitInfo extraWaitInfo {};
+					extraWaitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+					extraWaitInfo.semaphore = extraWaitSema->semaphore;
+					extraWaitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+					batch.waits.push_back(extraWaitInfo);
+				}
+
+				VkSemaphoreSubmitInfo waitInfo {};
+				waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+				waitInfo.semaphore = sema.semaphore;
+				waitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				waitInfo.value = waitValue;
+				batch.waits.push_back(waitInfo);
+
+				if (signalValue != 0) {
+					VkSemaphoreSubmitInfo signalInfo {};
+					signalInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+					signalInfo.semaphore = sema.semaphore;
+					signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+					signalInfo.value = signalValue;
+					batch.signals.push_back(signalInfo);
+				}
+			};
+
+			for (const auto& texture: batch.readOnlyTextures) {
+				handleTextureSemaphores(std::dynamic_pointer_cast<PrivateTexture>(texture));
+			}
+			for (const auto& texture: batch.readWriteTextures) {
+				handleTextureSemaphores(std::dynamic_pointer_cast<PrivateTexture>(texture));
+			}
+			for (const auto& texture: batch.presentableWrites) {
+				auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture);
+				auto sema = _privateDevice->getWrappedBinarySemaphore(privateTexture->presentationSemaphoreExport());
+				privateTexture->beginUpdatingPresentationSemaphore(sema);
+				VkSemaphoreSubmitInfo signalInfo {};
+				signalInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+				signalInfo.semaphore = sema->semaphore;
+				signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				batch.signals.push_back(signalInfo);
+				_retainedSemaphores.push_back(sema);
+				submission.readWriteTextures.push_back(texture);
+				submission.presentationSemaphores.push_back(std::move(sema));
+			}
+
 			// A signal that does not raise the value (another command buffer or the host got there first) is
 			// dropped; the order of the submissions decides.
 			for (const auto& [core, value]: batch.eventSignals) {
@@ -797,6 +857,20 @@ bool Indium::PrivateCommandBuffer::submitReady(std::vector<std::function<void()>
 					batch.signals.push_back(signalInfo);
 				}
 			}
+
+			if (i + 1 == submission.batches.size()) {
+				// Assigning _completionValue when the last batch is submitted is safe because
+				// PrivateCommandQueue::drain() submits one command buffer at a time in FIFO order and
+				// holds back later command buffers until submitReady() returns true; nothing reads
+				// completionValue() (or releases waitUntilScheduled()) until after submitReady() returns true.
+				VkSemaphoreSubmitInfo completionInfo {};
+				completionInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+				completionInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				_privateCommandQueue->nextCompletion(completionInfo.semaphore, _completionValue);
+				completionInfo.value = _completionValue;
+				batch.signals.push_back(completionInfo);
+			}
+
 			VkSubmitInfo2 info {};
 			info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
 			info.commandBufferInfoCount = batch.commandBuffers.size();
@@ -871,14 +945,55 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 	auto submissionPtr = std::make_unique<Submission>();
 	auto& submission = *submissionPtr;
 
-	// to keep ourselves alive until we're done
-	auto self = shared_from_this();
+	// One batch per stretch between event operations. A signal ends its batch, so that nothing recorded after it
+	// delays it; a wait starts one, so that it only holds back what is recorded after it.
+	std::vector<VkCommandBuffer> segments = _finishedSegments;
+	segments.push_back(_commandBuffer);
 
-	std::vector<std::shared_ptr<Texture>> readOnlyTextures;
-	std::vector<std::shared_ptr<Texture>>& readWriteTextures = submission.readWriteTextures;
-	std::vector<std::shared_ptr<BinarySemaphore>>& presentationSemaphores = submission.presentationSemaphores;
+	auto& batches = submission.batches;
+	batches.emplace_back();
+	std::vector<size_t> segmentToBatch(segments.size(), 0);
+	size_t nextOperation = 0;
+	for (size_t i = 0; i < segments.size(); ++i) {
+		for (; nextOperation < _eventOperations.size() && _eventOperations[nextOperation].position <= i; ++nextOperation) {
+			const auto& operation = _eventOperations[nextOperation];
 
-	for (const auto& encoder: _commandEncoders) {
+			if (operation.signal) {
+				// whether it is submitted is decided when its batch is
+				batches.back().eventSignals.emplace_back(operation.core, operation.value);
+				batches.back().closed = true;
+			} else {
+				if (batches.back().closed || !batches.back().commandBuffers.empty() || !batches.back().signals.empty() || !batches.back().eventSignals.empty()) {
+					batches.emplace_back();
+				}
+				VkSemaphoreSubmitInfo info {};
+				info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+				info.semaphore = operation.core->semaphore();
+				info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				info.value = operation.value;
+				batches.back().waits.push_back(info);
+				batches.back().eventWaits.emplace_back(operation.core, operation.value);
+			}
+		}
+
+		if (batches.back().closed) {
+			batches.emplace_back();
+		}
+		segmentToBatch[i] = batches.size() - 1;
+		batches.back().commandBuffers.push_back(VkCommandBufferSubmitInfo { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, segments[i], 0 });
+	}
+
+	// Partition each encoder's textures into the batch that executes it. Texture semaphores are
+	// acquired per batch when submitReady() actually submits that batch.
+	assert(_encoderSegmentPositions.size() == _commandEncoders.size());
+	for (size_t k = 0; k < _commandEncoders.size(); ++k) {
+		const auto& encoder = _commandEncoders[k];
+		const size_t segPos = _encoderSegmentPositions[k];
+		assert(segPos < segmentToBatch.size());
+		auto& batch = batches[segmentToBatch[segPos]];
+		auto& readOnlyTextures = batch.readOnlyTextures;
+		auto& readWriteTextures = batch.readWriteTextures;
+
 		if (auto renderEncoder = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(encoder)) {
 			for (const auto& tex : renderEncoder->readOnlyTextures()) {
 				if (std::find(readOnlyTextures.begin(), readOnlyTextures.end(), tex) == readOnlyTextures.end()) {
@@ -916,7 +1031,7 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 
 	// A view shares its synchronization state with the texture it was made from, so acquiring a
 	// texture and a view of it separately would make this submission wait for its own signal.
-	// Synchronize each underlying texture once, and only as written if any use of it writes.
+	// Synchronize each underlying texture once per batch, and only as written if any use in the batch writes.
 	const auto toRoots = [&](std::vector<std::shared_ptr<Texture>>& textures) {
 		std::vector<std::shared_ptr<Texture>> roots;
 		for (const auto& texture: textures) {
@@ -927,139 +1042,28 @@ void Indium::PrivateCommandBuffer::prepareSubmission() {
 		}
 		textures = std::move(roots);
 	};
-	toRoots(readWriteTextures);
-	toRoots(readOnlyTextures);
-	readOnlyTextures.erase(std::remove_if(readOnlyTextures.begin(), readOnlyTextures.end(), [&](const auto& texture) {
-		return std::find(readWriteTextures.begin(), readWriteTextures.end(), texture) != readWriteTextures.end();
-	}), readOnlyTextures.end());
 
-	for (const auto& texture: readWriteTextures) {
-		auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture);
-		// Only textures something else presents consume the presentation semaphore. Signaling
-		// one that is never waited on would leave it signaled when it is reused.
-		std::shared_ptr<BinarySemaphore> sema;
-		if (privateTexture->isPresentable()) {
-			sema = _privateDevice->getWrappedBinarySemaphore(privateTexture->presentationSemaphoreExport());
-			privateTexture->beginUpdatingPresentationSemaphore(sema);
-		}
-		presentationSemaphores.push_back(sema);
-	}
+	std::map<std::shared_ptr<Texture>, size_t> lastPresentableBatch;
+	for (size_t b = 0; b < batches.size(); ++b) {
+		auto& batch = batches[b];
+		toRoots(batch.readWriteTextures);
+		toRoots(batch.readOnlyTextures);
+		batch.readOnlyTextures.erase(std::remove_if(batch.readOnlyTextures.begin(), batch.readOnlyTextures.end(), [&](const auto& texture) {
+			return std::find(batch.readWriteTextures.begin(), batch.readWriteTextures.end(), texture) != batch.readWriteTextures.end();
+		}), batch.readOnlyTextures.end());
 
-	std::vector<VkSemaphoreSubmitInfo> signalInfos;
-	std::vector<VkSemaphoreSubmitInfo> waitInfos;
-
-	std::vector<std::shared_ptr<BinarySemaphore>> extraWaitSemaphores;
-
-	const auto handleTextureSemaphores = [&](const std::shared_ptr<PrivateTexture>& privateTexture) {
-		uint64_t waitValue;
-		std::shared_ptr<BinarySemaphore> extraWaitSema;
-		uint64_t signalValue;
-		const auto& sema = privateTexture->acquire(waitValue, extraWaitSema, signalValue);
-
-		if (extraWaitSema) {
-			extraWaitSemaphores.push_back(extraWaitSema);
-			VkSemaphoreSubmitInfo extraWaitInfo {};
-			extraWaitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-			extraWaitInfo.semaphore = extraWaitSema->semaphore;
-			extraWaitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-			waitInfos.push_back(extraWaitInfo);
-		}
-
-		VkSemaphoreSubmitInfo waitInfo {};
-		waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-		waitInfo.semaphore = sema.semaphore;
-		waitInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-		waitInfo.value = waitValue;
-		waitInfos.push_back(waitInfo);
-
-		if (signalValue != 0) {
-			VkSemaphoreSubmitInfo signalInfo {};
-			signalInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-			signalInfo.semaphore = sema.semaphore;
-			signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-			signalInfo.value = signalValue;
-			signalInfos.push_back(signalInfo);
-		}
-	};
-
-	for (const auto& texture: readOnlyTextures) {
-		handleTextureSemaphores(std::dynamic_pointer_cast<PrivateTexture>(texture));
-	}
-
-	for (size_t i = 0; i < readWriteTextures.size(); ++i) {
-		const auto& texture = readWriteTextures[i];
-		auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture);
-		const auto& presentSema = presentationSemaphores[i];
-
-		if (presentSema) {
-			VkSemaphoreSubmitInfo signalInfo {};
-			signalInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-			signalInfo.semaphore = presentSema->semaphore;
-			signalInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-			signalInfos.push_back(signalInfo);
-		}
-
-		handleTextureSemaphores(privateTexture);
-	}
-
-	// One batch per stretch between event operations. A signal ends its batch, so that nothing recorded after it
-	// delays it; a wait starts one, so that it only holds back what is recorded after it.
-	std::vector<VkCommandBuffer> segments = _finishedSegments;
-	segments.push_back(_commandBuffer);
-
-	auto& batches = submission.batches;
-	batches.emplace_back();
-	size_t nextOperation = 0;
-	for (size_t i = 0; i < segments.size(); ++i) {
-		for (; nextOperation < _eventOperations.size() && _eventOperations[nextOperation].position <= i; ++nextOperation) {
-			const auto& operation = _eventOperations[nextOperation];
-
-			if (operation.signal) {
-				// whether it is submitted is decided when its batch is
-				batches.back().eventSignals.emplace_back(operation.core, operation.value);
-				batches.back().closed = true;
-			} else {
-				if (batches.back().closed || !batches.back().commandBuffers.empty() || !batches.back().signals.empty() || !batches.back().eventSignals.empty()) {
-					batches.emplace_back();
-				}
-				VkSemaphoreSubmitInfo info {};
-				info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-				info.semaphore = operation.core->semaphore();
-				info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-				info.value = operation.value;
-				batches.back().waits.push_back(info);
-				batches.back().eventWaits.emplace_back(operation.core, operation.value);
+		for (const auto& texture: batch.readWriteTextures) {
+			auto privateTexture = std::dynamic_pointer_cast<PrivateTexture>(texture);
+			if (privateTexture && privateTexture->isPresentable()) {
+				lastPresentableBatch[texture] = b;
 			}
 		}
-
-		if (batches.back().closed) {
-			batches.emplace_back();
-		}
-		batches.back().commandBuffers.push_back(VkCommandBufferSubmitInfo { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, segments[i], 0 });
+	}
+	for (const auto& [texture, batchIdx]: lastPresentableBatch) {
+		batches[batchIdx].presentableWrites.push_back(texture);
 	}
 
-	batches.front().waits.insert(batches.front().waits.begin(), waitInfos.begin(), waitInfos.end());
-	batches.back().signals.insert(batches.back().signals.end(), signalInfos.begin(), signalInfos.end());
 	appendExternalTransfers(submission);
-
-	// the queue watches this signal of the last batch (see commit() for why it comes after the others): its
-	// timeline semaphore reaches the value once the GPU has finished the command buffer
-	VkSemaphoreSubmitInfo completionInfo {};
-	completionInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-	completionInfo.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-	_privateCommandQueue->nextCompletion(completionInfo.semaphore, _completionValue);
-	completionInfo.value = _completionValue;
-	batches.back().signals.push_back(completionInfo);
-
-	// what the submission waits on and signals has to outlive the GPU's use of it
-	for (const auto& semaphore: extraWaitSemaphores) {
-		_retainedSemaphores.push_back(semaphore);
-	}
-	for (const auto& semaphore: presentationSemaphores) {
-		if (semaphore) {
-			_retainedSemaphores.push_back(semaphore);
-		}
-	}
 
 	_submission = std::move(submissionPtr);
 };
@@ -1219,6 +1223,7 @@ void Indium::PrivateCommandBuffer::retire() {
 		_referencedTextureRoots.clear();
 		_referencedPeerRoots.clear();
 		encoders.swap(_commandEncoders);
+		_encoderSegmentPositions.clear();
 		drawables.swap(_drawablesToPresent);
 		eventOperations.swap(_eventOperations);
 		segments.swap(_allSegments);
