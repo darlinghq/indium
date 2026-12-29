@@ -2583,6 +2583,15 @@ static unsigned addressAlignment(unsigned alignment) {
 	return 8;
 }
 
+// Whether a 64-bit number at an address of `alignment` bytes has to be moved as two 32-bit words: SPIR-V wants an
+// access through a physical address aligned to the largest scalar in it, and AIR can be aligned to 4 only.
+static bool accessedAsWords(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID type, unsigned alignment) {
+	using namespace Iridium::SPIRV;
+	auto info = builder.reverseLookupType(type);
+	return alignment == 4 && info && info->scalarWidth == 64
+		&& (info->backingType == Type::BackingType::Integer || info->backingType == Type::BackingType::FloatingPoint);
+}
+
 // `physical` is set for a type laid out in device or constant memory, where a device or constant pointer is an address
 // and becomes a physicalPointerType. Elsewhere a bare pointer type can't be lowered: it could name a variable, a
 // texture or a sampler (textures are addrspace(1) and samplers addrspace(2) as well).
@@ -12849,6 +12858,15 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						}
 					}
 
+					if (!logical && accessedAsWords(builder, type, alignment)) {
+						auto u32Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, false));
+						auto wordsType = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 2, u32Type));
+						auto wordsPointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, opType.pointerStorageClass, wordsType, 8));
+						auto words = builder.encodeBitcast(wordsPointerType, op);
+						builder.setResultType(words, wordsPointerType);
+						reinterpretedVal = builder.encodeBitcast(type, builder.encodeLoad(wordsType, words, alignment));
+					}
+
 					auto resID = (reinterpretedVal != SPIRV::ResultIDInvalid)
 						? reinterpretedVal
 						: builder.encodeLoad(type, op, alignment);
@@ -12909,6 +12927,16 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						auto casted = builder.encodeBitcast(storePtrType, ptr);
 						builder.setResultType(casted, storePtrType);
 						ptr = casted;
+					}
+
+					if (!stored && !logical && accessedAsWords(builder, valSpirvType, alignment)) {
+						auto u32Type = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, false));
+						auto wordsType = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 2, u32Type));
+						auto wordsPointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, opType.pointerStorageClass, wordsType, 8));
+						auto words = builder.encodeBitcast(wordsPointerType, ptr);
+						builder.setResultType(words, wordsPointerType);
+						builder.encodeStore(words, builder.encodeBitcast(wordsType, val), alignment);
+						stored = true;
 					}
 
 					if (!stored)
