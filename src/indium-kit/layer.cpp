@@ -470,7 +470,7 @@ IndiumKit::PrivateLayer::PrivateLayer(VkSurfaceKHR surface, std::shared_ptr<Indi
 			throw std::runtime_error("Device cannot present to the surface");
 		}
 
-		_state = createSwapchain(VK_NULL_HANDLE);
+		_state = createSwapchain(nullptr);
 		if (!_state) {
 			throw std::runtime_error("Cannot create a swapchain for the surface");
 		}
@@ -494,7 +494,7 @@ bool IndiumKit::PrivateLayer::waitsForPresents() {
 void IndiumKit::PrivateLayer::callWhenPresented(std::shared_ptr<SwapchainState> state, uint64_t id, std::function<void(bool)> callback) {
 	{
 		std::scoped_lock lock(_waiterState->mutex);
-		_waiterState->pending.push_back({ std::move(state), id, std::move(callback) });
+		_waiterState->pending.push_back({ std::move(state), id, PresentClock::now() + 2 * presentWaitInterval, std::move(callback) });
 	}
 	_waiterState->condition.notify_one();
 };
@@ -512,18 +512,23 @@ void IndiumKit::PrivateLayer::runWaiter(std::shared_ptr<Waiter> waiter, std::sha
 			waiter->pending.pop_front();
 		}
 
-		// A presentation engine that is not showing frames (a hidden window) never completes a present; the
-		// wait gives up after a while and the present counts as done, as it does without present_wait.
-		for (int attempt = 0; attempt < 2; ++attempt) {
-			auto result = DynamicVK::vkWaitForPresentKHR(privateDevice->device(), pending.state->swapchain, pending.id, 500000000ULL);
-			if (result != VK_TIMEOUT) {
-				break;
+		const VkResult result = waitForDisplay(pending.expires, [&](uint64_t timeout) {
+			// Once replacement asks for the lock, stop competing for it.
+			if (pending.state->retired) {
+				return VK_ERROR_OUT_OF_DATE_KHR;
 			}
+			std::scoped_lock lock(pending.state->displayWaitMutex);
+			if (pending.state->retired) {
+				return VK_ERROR_OUT_OF_DATE_KHR;
+			}
+			return DynamicVK::vkWaitForPresentKHR(privateDevice->device(), pending.state->swapchain, pending.id, timeout);
+		});
+		if (result == VK_TIMEOUT || result == VK_SUCCESS) {
+			pending.state->displayStalled = result == VK_TIMEOUT;
 		}
 
-		// Drop the waiter's swapchain reference before invoking the callback, which may release the last Layer reference.
-		pending.state.reset();
-		pending.callback(true);
+		// The callback may release the last Layer reference.
+		pending.callback(result == VK_SUCCESS);
 	}
 };
 
@@ -826,7 +831,7 @@ bool IndiumKit::PrivateLayer::createExtendedRangePresentation(const std::shared_
 	return true;
 };
 
-std::shared_ptr<IndiumKit::SwapchainState> IndiumKit::PrivateLayer::createSwapchain(VkSwapchainKHR oldSwapchain) {
+std::shared_ptr<IndiumKit::SwapchainState> IndiumKit::PrivateLayer::createSwapchain(const std::shared_ptr<SwapchainState>& oldState) {
 	auto privateDevice = std::dynamic_pointer_cast<Indium::PrivateDevice>(_device);
 	auto physicalDevice = privateDevice->physicalDevice();
 
@@ -930,7 +935,6 @@ std::shared_ptr<IndiumKit::SwapchainState> IndiumKit::PrivateLayer::createSwapch
 	swapchainInfo.compositeAlpha = compositeAlpha;
 	swapchainInfo.presentMode = presentMode;
 	swapchainInfo.clipped = VK_TRUE;
-	swapchainInfo.oldSwapchain = oldSwapchain;
 
 	auto state = std::make_shared<SwapchainState>();
 	state->device = privateDevice;
@@ -941,7 +945,20 @@ std::shared_ptr<IndiumKit::SwapchainState> IndiumKit::PrivateLayer::createSwapch
 	state->width = extent.width;
 	state->height = extent.height;
 
-	if (DynamicVK::vkCreateSwapchainKHR(privateDevice->device(), &swapchainInfo, nullptr, &state->swapchain) != VK_SUCCESS) {
+	VkResult created;
+	{
+		std::unique_lock<std::mutex> waitLock;
+		if (oldState) {
+			const bool firstRetirement = !oldState->retired.exchange(true);
+			waitLock = std::unique_lock(oldState->displayWaitMutex);
+			if (firstRetirement) {
+				swapchainInfo.oldSwapchain = oldState->swapchain;
+			}
+			state->displayStalled = oldState->displayStalled.load();
+		}
+		created = DynamicVK::vkCreateSwapchainKHR(privateDevice->device(), &swapchainInfo, nullptr, &state->swapchain);
+	}
+	if (created != VK_SUCCESS) {
 		state->swapchain = VK_NULL_HANDLE;
 		return nullptr;
 	}
@@ -993,20 +1010,88 @@ std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable() {
 	return nextDrawable(1000000000ULL);
 };
 
-std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable(uint64_t timeoutNanoseconds) {
-	using Clock = std::chrono::steady_clock;
+void IndiumKit::PrivateLayer::setDisplayRefreshRate(uint32_t millihertz) {
+	const uint64_t rate = millihertz ? millihertz : 60000;
+	_displayIntervalNs = (1000000000000ULL + rate - 1) / rate;
+}
 
-	auto privateDevice = std::dynamic_pointer_cast<Indium::PrivateDevice>(_device);
-	std::scoped_lock lock(_acquireMutex);
+bool IndiumKit::PrivateLayer::displayStalled() {
+	std::scoped_lock lock(_stateMutex);
+	return _state && _state->displayStalled;
+}
+
+std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextUndisplayedDrawable(const std::shared_ptr<SwapchainState>& state, PresentClock::time_point due) {
+	if (!state || !state->displayStalled || PresentClock::now() < due) {
+		return nullptr;
+	}
+	auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(state->pixelFormat, state->width, state->height, false);
+	descriptor.resourceOptions = Indium::ResourceOptions::StorageModePrivate;
+	descriptor.usage = Indium::TextureUsage::RenderTarget;
+	if (!state->framebufferOnly) {
+		descriptor.usage = descriptor.usage | Indium::TextureUsage::ShaderRead | Indium::TextureUsage::ShaderWrite;
+	}
+	try {
+		std::shared_ptr<Indium::Texture> texture;
+		for (auto& cached: _undisplayedTextures) {
+			if (cached && (cached->width() != descriptor.width || cached->height() != descriptor.height ||
+					cached->pixelFormat() != descriptor.pixelFormat || cached->usage() != descriptor.usage)) {
+				cached.reset();
+			}
+			// Drawables, separately retained textures and pending commands all keep their own references.
+			if (!texture && cached.use_count() == 1) {
+				texture = cached;
+			}
+		}
+		if (!texture) {
+			texture = _device->newTexture(descriptor);
+			if (!texture) {
+				return nullptr;
+			}
+			auto freeSlot = std::find(_undisplayedTextures.begin(), _undisplayedTextures.end(), nullptr);
+			if (freeSlot != _undisplayedTextures.end()) {
+				*freeSlot = texture;
+			}
+		}
+		auto drawable = std::make_shared<UndisplayedDrawable>(std::move(texture));
+		_lastUndisplayedDrawable = PresentClock::now();
+		return drawable;
+	} catch (const std::runtime_error&) {
+		return nullptr;
+	}
+}
+
+std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable(uint64_t timeoutNanoseconds) {
+	using Clock = PresentClock;
 
 	// A wait without limit is still bounded here, so that the call cannot overflow the clock's range;
 	// the caller asked for "as long as it takes", and a year is that for a display.
 	const uint64_t limit = std::min<uint64_t>(timeoutNanoseconds, 365ULL * 24 * 3600 * 1000000000ULL);
 	const auto deadline = Clock::now() + std::chrono::nanoseconds(limit);
-	auto remainingNs = [&]() -> uint64_t {
-		auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now()).count();
+	std::unique_lock lock(_acquireMutex, std::defer_lock);
+	if (!(limit ? lock.try_lock_until(deadline) : lock.try_lock())) {
+		return nullptr;
+	}
+	const auto due = _lastUndisplayedDrawable + std::chrono::nanoseconds(_displayIntervalNs.load());
+	auto remainingNs = [](Clock::time_point until) -> uint64_t {
+		auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(until - Clock::now()).count();
 		return remaining > 0 ? static_cast<uint64_t>(remaining) : 0;
 	};
+	// When WSI stalls, offer one undisplayed drawable per display interval, so that hidden rendering stays paced.
+	// An image becoming ready ends the wait. Test: surface-lifetime.
+	auto acquireTimeout = [&](const SwapchainState& state) {
+		return remainingNs(state.displayStalled ? std::min(deadline, due) : deadline);
+	};
+	auto waitToRetryStalledSurface = [&](const SwapchainState* state) {
+		const auto now = Clock::now();
+		const auto until = std::min(deadline, due);
+		if (!state || !state->displayStalled || now >= until) {
+			return false;
+		}
+		// Without a usable swapchain there is no acquire to wait on. Check for recovery before the next frame.
+		std::this_thread::sleep_until(std::min(until, now + std::chrono::milliseconds(2)));
+		return true;
+	};
+	auto privateDevice = std::dynamic_pointer_cast<Indium::PrivateDevice>(_device);
 
 	if (_acquireFence == VK_NULL_HANDLE) {
 		VkFenceCreateInfo fenceInfo {};
@@ -1038,40 +1123,60 @@ std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable(uint6
 		}
 	}
 
+	bool wasOutOfDate = false;
 	while (!_acquirePending) {
+		bool replacementFailed = false;
 		// the swapchain in use, replaced first when the settings or the surface changed since it was made
 		{
 			std::scoped_lock stateLock(_stateMutex);
 			if (_outdated || !_state) {
-				auto replacement = createSwapchain(_state ? _state->swapchain : VK_NULL_HANDLE);
-				if (!replacement) {
-					return nullptr;
+				auto replacement = createSwapchain(_state);
+				if (replacement) {
+					replacement->replacesSuboptimal = _outdatedBySuboptimal;
+					_state = std::move(replacement);
+					_outdated = false;
+					_outdatedBySuboptimal = false;
+					_returnedImages.clear();
+				} else {
+					replacementFailed = true;
 				}
-				replacement->replacesSuboptimal = _outdatedBySuboptimal;
-				_state = std::move(replacement);
-				_outdated = false;
-				_outdatedBySuboptimal = false;
-				_returnedImages.clear();
 			}
 			state = _state;
 		}
 
+		if (replacementFailed) {
+			if (waitToRetryStalledSurface(state.get())) {
+				continue;
+			}
+			return nextUndisplayedDrawable(state, due);
+		}
+
 		uint32_t index;
-		auto result = DynamicVK::vkAcquireNextImageKHR(privateDevice->device(), state->swapchain, remainingNs(), VK_NULL_HANDLE, _acquireFence, &index);
+		const uint64_t timeout = acquireTimeout(*state);
+		auto result = DynamicVK::vkAcquireNextImageKHR(privateDevice->device(), state->swapchain, timeout, VK_NULL_HANDLE, _acquireFence, &index);
 
 		if (result == VK_ERROR_OUT_OF_DATE_KHR) {
 			// The surface changed under the swapchain (a window system reports a new size a little after the
 			// window got it), so make another one for what the surface is now. Nothing was acquired, and
 			// the fence was not used.
 			markOutdated(state);
-			if (remainingNs() == 0) {
-				return nullptr;
+			if (state->displayStalled && wasOutOfDate) {
+				if (waitToRetryStalledSurface(state.get())) {
+					continue;
+				}
+				return nextUndisplayedDrawable(state, due);
 			}
+			if (remainingNs(deadline) == 0) {
+				return nextUndisplayedDrawable(state, due);
+			}
+			wasOutOfDate = true;
 			continue;
 		}
 
+		if (result == VK_TIMEOUT || result == VK_NOT_READY) {
+			return nextUndisplayedDrawable(state, due);
+		}
 		if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
-			// none was available
 			return nullptr;
 		}
 
@@ -1088,8 +1193,10 @@ std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable(uint6
 	// returned an index (a window that is hidden or minimized gets no frames, so its images are not given back).
 	// Waiting here avoids stalling the GPU queue and makes a second wait on an acquisition semaphore redundant.
 	// If the fence does not signal within the time limit, the next call keeps waiting for the same image.
-	if (DynamicVK::vkWaitForFences(privateDevice->device(), 1, &_acquireFence, VK_TRUE, remainingNs()) != VK_SUCCESS) {
-		return nullptr;
+	const uint64_t timeout = acquireTimeout(*_acquiredState);
+	const VkResult ready = DynamicVK::vkWaitForFences(privateDevice->device(), 1, &_acquireFence, VK_TRUE, timeout);
+	if (ready != VK_SUCCESS) {
+		return ready == VK_TIMEOUT ? nextUndisplayedDrawable(_acquiredState, due) : nullptr;
 	}
 	DynamicVK::vkResetFences(privateDevice->device(), 1, &_acquireFence);
 	_acquirePending = false;
@@ -1101,7 +1208,7 @@ std::shared_ptr<IndiumKit::Drawable> IndiumKit::PrivateLayer::nextDrawable(uint6
 
 bool IndiumKit::PrivateLayer::isCurrent(const std::shared_ptr<SwapchainState>& state) {
 	std::scoped_lock lock(_stateMutex);
-	return state == _state;
+	return state == _state && !state->retired;
 };
 
 void IndiumKit::PrivateLayer::markOutdated(const std::shared_ptr<SwapchainState>& state) {

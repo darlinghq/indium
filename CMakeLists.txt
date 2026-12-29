@@ -53,6 +53,7 @@ set(indium_sources
 	src/indium/buffer.cpp
 	src/indium/cache-files.cpp
 	src/indium/command-buffer.cpp
+	src/indium/command-timestamps.cpp
 	src/indium/command-encoder.cpp
 	src/indium/command-queue.cpp
 	src/indium/compute-command-encoder.cpp

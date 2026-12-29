@@ -8,6 +8,7 @@
 #include <indium/types.private.hpp>
 #include <indium/hazard-tracker.private.hpp>
 #include <indium/peer-texture-admission.private.hpp>
+#include <indium/command-timestamps.private.hpp>
 
 #include <vector>
 #include <atomic>
@@ -98,6 +99,7 @@ namespace Indium {
 		virtual std::shared_ptr<CommandQueue> commandQueue() override;
 		virtual std::shared_ptr<Device> device() override;
 		virtual void waitUntilScheduled() override;
+		bool gpuTimeRange(uint64_t* startNanoseconds, uint64_t* endNanoseconds) const;
 
 		/**
 		 * Submits what can be submitted now: the batches up to the first one that waits for an event value nothing
@@ -287,5 +289,7 @@ namespace Indium {
 		std::condition_variable _scheduledCondvar;
 		bool _scheduledHandlersFinished = false;
 		bool _completedHandlersFinished = false;
+		// QuartzCore uses the offsets of the existing command buffer members.
+		std::shared_ptr<CommandTimestamps> _timestamps;
 	};
 };

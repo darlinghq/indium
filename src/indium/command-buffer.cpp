@@ -49,6 +49,12 @@ Indium::PrivateCommandBuffer::PrivateCommandBuffer(std::shared_ptr<PrivateComman
 
 	_commandPool = _privateCommandQueue->acquireCommandPool();
 	_commandBuffer = newSegment();
+	if (auto* pool = _privateDevice->commandTimestampPool()) {
+		_timestamps = pool->acquire();
+		if (_timestamps) {
+			_timestamps->recordStart(_commandBuffer);
+		}
+	}
 };
 
 VkCommandBuffer Indium::PrivateCommandBuffer::newSegment() {
@@ -581,6 +587,9 @@ VkResult Indium::PrivateCommandBuffer::finishRecording() {
 		_hazards.fullBarrier(_commandBuffer);
 	}
 
+	if (_timestamps) {
+		_timestamps->recordEnd(_commandBuffer);
+	}
 	return DynamicVK::vkEndCommandBuffer(_commandBuffer);
 }
 
@@ -1030,13 +1039,18 @@ void Indium::PrivateCommandBuffer::recordDeviceLoss() {
 
 void Indium::PrivateCommandBuffer::markCompleted() {
 	std::vector<std::shared_ptr<PrivateBuffer>> invalidated;
+	std::shared_ptr<CommandTimestamps> timestamps;
 	bool submittedWork;
 	{
 		std::unique_lock lock(_mutex);
 		submittedWork = _submittedWork;
 		invalidated.swap(_hostInvalidatedBuffers);
+		timestamps = _timestamps;
 	}
 	if (submittedWork) {
+		if (timestamps) {
+			timestamps->resolve();
+		}
 		// the caller's memory gets what the GPU wrote before anything learns that the command buffer is done
 		_privateDevice->syncShadowBuffers(false);
 		for (const auto& buffer: invalidated) {
@@ -1213,3 +1227,14 @@ void Indium::PrivateCommandBuffer::waitUntilScheduled() {
 		_scheduledCondvar.wait(lock);
 	}
 };
+
+bool Indium::PrivateCommandBuffer::gpuTimeRange(uint64_t* startNanoseconds, uint64_t* endNanoseconds) const
+{
+	return _timestamps && _timestamps->timeRange(startNanoseconds, endNanoseconds);
+}
+
+bool Indium::CommandBuffer::gpuTimeRange(uint64_t* startNanoseconds, uint64_t* endNanoseconds) const
+{
+	auto buffer = dynamic_cast<const PrivateCommandBuffer*>(this);
+	return buffer && buffer->gpuTimeRange(startNanoseconds, endNanoseconds);
+}

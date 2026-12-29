@@ -409,6 +409,9 @@ namespace Indium {
 		virtual bool supportsTessellation() const = 0;
 		virtual uint32_t maxPerStageDescriptorSamplers() const = 0;
 		virtual Size sparseTileSize(TextureType textureType, PixelFormat pixelFormat, uint32_t sampleCount, size_t tileSizeInBytes) const = 0;
+
+		/** Whether shaders can both load from and store to a texture of `format`. */
+		bool supportsPixelFormatReadWrite(PixelFormat format) const;
 	};
 
 	std::shared_ptr<Device> createSystemDefaultDevice();

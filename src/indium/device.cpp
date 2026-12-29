@@ -25,6 +25,7 @@
 #include <indium/translation-store.private.hpp>
 #include <indium/translation-cache.private.hpp>
 #include <indium/spirv-scan.private.hpp>
+#include <indium/command-timestamps.private.hpp>
 
 #include <iridium/iridium.hpp>
 
@@ -811,12 +812,21 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		}
 	}
 
-	// Lets the device's timestamps be correlated with the host clock (sampleTimestamps()).
-	if (std::any_of(extProps.begin(), extProps.end(), [](const VkExtensionProperties& prop) {
+	// Calibration needs both the device clock and the monotonic host clock.
+	if (DynamicVK::vkGetPhysicalDeviceCalibrateableTimeDomainsEXT.isAvailable() &&
+	    std::any_of(extProps.begin(), extProps.end(), [](const VkExtensionProperties& prop) {
 		return strcmp(prop.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0;
 	})) {
-		_enabledExtensions.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
-		_calibratedTimestamps = true;
+		uint32_t count = 0;
+		if (DynamicVK::vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(_physicalDevice, &count, nullptr) == VK_SUCCESS) {
+			std::vector<VkTimeDomainEXT> domains(count);
+			if (DynamicVK::vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(_physicalDevice, &count, domains.data()) == VK_SUCCESS &&
+			    std::find(domains.begin(), domains.end(), VK_TIME_DOMAIN_DEVICE_EXT) != domains.end() &&
+			    std::find(domains.begin(), domains.end(), VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT) != domains.end()) {
+				_enabledExtensions.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+				_calibratedTimestamps = true;
+			}
+		}
 	}
 
 	// 32-bit float atomics (atomic_float in Metal): load, store, exchange and add on buffers and shared memory. The
@@ -1125,6 +1135,7 @@ Indium::PrivateDevice::~PrivateDevice() {
 	_resourceHeap.reset();
 	_extendedRangeKernel.reset();
 	_timestampConvertKernel.reset();
+	_commandTimestampPool.reset();
 	// every buffer and texture holds a reference to the device, so none is left
 	_memoryPool.releaseAll(_device);
 	// saves the cache; every pipeline made with it is gone with the pipeline states, which hold the device
@@ -1144,6 +1155,16 @@ Indium::PrivateDevice::~PrivateDevice() {
 	DynamicVK::vkDestroySemaphore(_device, _eventLoopSemaphores[0], nullptr);
 	DynamicVK::vkDestroyDevice(_device, nullptr);
 };
+
+Indium::CommandTimestampPool* Indium::PrivateDevice::commandTimestampPool()
+{
+	ensureLogicalDevice();
+	std::lock_guard<std::mutex> lock(_commandTimestampPoolMutex);
+	if (!_commandTimestampPool && _timestampValidBits != 0) {
+		_commandTimestampPool = std::make_unique<CommandTimestampPool>(*this);
+	}
+	return _commandTimestampPool.get();
+}
 
 Indium::ResourceHeap& Indium::PrivateDevice::resourceHeap() {
 	std::call_once(_resourceHeapOnce, [&]() {
@@ -1225,6 +1246,34 @@ bool Indium::PrivateDevice::supportsPixelFormatSampling(PixelFormat format, bool
 		required |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
 	}
 	return (properties.optimalTilingFeatures & required) == required;
+};
+
+bool Indium::Device::supportsPixelFormatReadWrite(PixelFormat format) const {
+	auto device = dynamic_cast<const PrivateDevice*>(this);
+	return device && device->supportsPixelFormatReadWrite(format);
+};
+
+bool Indium::PrivateDevice::supportsPixelFormatReadWrite(PixelFormat format) const {
+	VkFormat vkFormat = VK_FORMAT_UNDEFINED;
+	try {
+		vkFormat = textureVkFormat(format);
+	} catch (const BadEnumValue&) {
+		return false;
+	}
+	if (vkFormat == VK_FORMAT_UNDEFINED) {
+		return false;
+	}
+	VkFormatProperties3 properties3 {};
+	properties3.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3;
+	VkFormatProperties2 properties {};
+	properties.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+	properties.pNext = &properties3;
+	DynamicVK::vkGetPhysicalDeviceFormatProperties2(_physicalDevice, vkFormat, &properties);
+
+	// Both Metal shader frontends use storage images with SPIR-V image format Unknown.
+	constexpr VkFormatFeatureFlags2 required = VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+		VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT | VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+	return (properties3.optimalTilingFeatures & required) == required;
 };
 
 bool Indium::PrivateDevice::supportsPixelFormatMSAA(PixelFormat format, uint32_t sampleCount) const {
@@ -2725,34 +2774,37 @@ std::shared_ptr<Indium::CounterSampleBuffer> Indium::PrivateDevice::newCounterSa
 	return std::make_shared<PrivateCounterSampleBuffer>(shared_from_this(), pool, descriptor.sampleCount, std::move(ticks));
 };
 
+bool Indium::PrivateDevice::sampleCalibratedTimestamps(uint64_t& hostNanoseconds, uint64_t& deviceTicks) {
+	if (!_calibratedTimestamps || _timestampValidBits == 0 || !DynamicVK::vkGetCalibratedTimestampsEXT.isAvailable()) {
+		return false;
+	}
+	VkCalibratedTimestampInfoEXT infos[2] {};
+	infos[0].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
+	infos[0].timeDomain = VK_TIME_DOMAIN_DEVICE_EXT;
+	infos[1].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
+	infos[1].timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT;
+	uint64_t values[2] = {};
+	uint64_t deviation = 0;
+	if (DynamicVK::vkGetCalibratedTimestampsEXT(device(), 2, infos, values, &deviation) != VK_SUCCESS) {
+		return false;
+	}
+	const uint64_t mask = _timestampValidBits >= 64 ? ~0ull : ((1ull << _timestampValidBits) - 1);
+	deviceTicks = values[0] & mask;
+	hostNanoseconds = values[1];
+	return true;
+}
+
 void Indium::PrivateDevice::sampleTimestamps(uint64_t* cpuTimestamp, uint64_t* gpuTimestamp) {
-	auto hostNanoseconds = []() {
+	uint64_t cpu = 0;
+	uint64_t gpuTicks = 0;
+	uint64_t gpu;
+	if (sampleCalibratedTimestamps(cpu, gpuTicks)) {
+		gpu = static_cast<uint64_t>(static_cast<double>(gpuTicks) * _properties.limits.timestampPeriod);
+	} else {
+		// The clocks cannot be correlated, so return the same host clock for both.
 		timespec ts {};
 		clock_gettime(CLOCK_MONOTONIC, &ts);
-		return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-	};
-
-	uint64_t cpu = 0;
-	uint64_t gpu = 0;
-
-	if (_calibratedTimestamps && _timestampValidBits != 0 && DynamicVK::vkGetCalibratedTimestampsEXT.isAvailable()) {
-		VkCalibratedTimestampInfoEXT infos[2] {};
-		infos[0].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
-		infos[0].timeDomain = VK_TIME_DOMAIN_DEVICE_EXT;
-		infos[1].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
-		infos[1].timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT;
-		uint64_t values[2] = {};
-		uint64_t deviation = 0;
-		if (DynamicVK::vkGetCalibratedTimestampsEXT(device(), 2, infos, values, &deviation) == VK_SUCCESS) {
-			const uint64_t mask = _timestampValidBits >= 64 ? ~0ull : ((1ull << _timestampValidBits) - 1);
-			gpu = static_cast<uint64_t>(static_cast<double>(values[0] & mask) * _properties.limits.timestampPeriod);
-			cpu = values[1];
-		}
-	}
-
-	if (cpu == 0) {
-		// the clocks cannot be correlated, so the device's is the host's
-		cpu = gpu = hostNanoseconds();
+		cpu = gpu = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
 	}
 
 	if (cpuTimestamp) {

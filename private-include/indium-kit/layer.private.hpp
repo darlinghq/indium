@@ -1,6 +1,7 @@
 #pragma once
 
 #include <indium-kit/layer.hpp>
+#include <indium-kit/present-feedback.private.hpp>
 
 #include <indium-kit/hdr.private.hpp>
 
@@ -8,6 +9,7 @@
 #include <indium/indium.private.hpp>
 
 #include <atomic>
+#include <array>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -56,6 +58,10 @@ namespace IndiumKit {
 		// suboptimal, it cannot do better (a surface that never matches the swapchain exactly), and replacing the
 		// swapchain again on each frame would not help.
 		bool replacesSuboptimal = false;
+		std::atomic<bool> displayStalled { false };
+		// Retirement and vkWaitForPresentKHR must not overlap.
+		std::mutex displayWaitMutex;
+		std::atomic<bool> retired { false };
 
 		// A layer in an extended-range pixel format (see indium/extended-range.private.hpp) has no swapchain image of
 		// its format: it renders to a texture of its own for each image and converts that into the image when presenting.
@@ -144,17 +150,21 @@ namespace IndiumKit {
 
 		// An image that has been acquired from the swapchain but is not usable yet (the presentation engine still
 		// holds it), which the next nextDrawable() call goes on waiting for; see nextDrawable().
-		std::mutex _acquireMutex;
+		std::timed_mutex _acquireMutex;
 		VkFence _acquireFence = VK_NULL_HANDLE;
 		bool _acquirePending = false;
 		uint32_t _acquiredIndex = 0;
 		std::shared_ptr<SwapchainState> _acquiredState;
+		std::atomic<uint64_t> _displayIntervalNs { 16666667 }; // 60 Hz, rounded up
+		PresentClock::time_point _lastUndisplayedDrawable {};
+		std::array<std::shared_ptr<Indium::Texture>, 3> _undisplayedTextures;
 
 		// Presents that VK_KHR_present_wait can tell about: the waiter thread waits for each in turn and then runs the
 		// presenter's callback, so that it runs when the image reached the display.
 		struct PendingPresent {
 			std::shared_ptr<SwapchainState> state;
 			uint64_t id;
+			PresentClock::time_point expires;
 			std::function<void(bool)> callback;
 		};
 		std::atomic<uint64_t> _presentCounter { 0 };
@@ -171,6 +181,8 @@ namespace IndiumKit {
 		std::thread _waiter;
 
 		static void runWaiter(std::shared_ptr<Waiter> waiter, std::shared_ptr<Indium::PrivateDevice> device);
+
+		std::shared_ptr<Drawable> nextUndisplayedDrawable(const std::shared_ptr<SwapchainState>& state, PresentClock::time_point due);
 
 		/** The color space the requested HDR transfer function needs, or sRGB for SDR content. */
 		static VkColorSpaceKHR hdrColorSpace(HdrTransferFunction transfer);
@@ -205,7 +217,7 @@ namespace IndiumKit {
 		void applyHdrMetadata(const std::shared_ptr<SwapchainState>& state);
 
 		// Builds a swapchain for the current settings, or returns null when the surface cannot present them.
-		std::shared_ptr<SwapchainState> createSwapchain(VkSwapchainKHR oldSwapchain);
+		std::shared_ptr<SwapchainState> createSwapchain(const std::shared_ptr<SwapchainState>& oldState);
 
 	public:
 		PrivateLayer(VkSurfaceKHR surface, std::shared_ptr<Indium::Device> device, size_t framebufferWidth, size_t framebufferHeight, std::function<void()> onSurfaceDestroyed = nullptr);
@@ -223,6 +235,8 @@ namespace IndiumKit {
 		virtual void setDisplaySyncEnabled(bool enabled) override;
 		virtual void setHdrMetadata(const HdrMetadata& metadata) override;
 		virtual bool setColorSpace(ColorSpace colorSpace, bool extendedDynamicRange) override;
+		virtual void setDisplayRefreshRate(uint32_t millihertz) override;
+		virtual bool displayStalled() override;
 
 		std::shared_ptr<Indium::Device> device();
 
@@ -233,7 +247,7 @@ namespace IndiumKit {
 		// Numbers a present for VkPresentIdKHR.
 		uint64_t nextPresentID() { return ++_presentCounter; }
 
-		// Runs `callback(true)` once present `id` of `state` reached the display (or its wait gave up).
+		// Reports whether display of this present was confirmed.
 		void callWhenPresented(std::shared_ptr<SwapchainState> state, uint64_t id, std::function<void(bool)> callback);
 
 		// Whether `state` is the layer's current swapchain, not one that a resize or a setting replaced.

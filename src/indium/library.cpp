@@ -1707,6 +1707,7 @@ std::shared_ptr<Indium::Function> Indium::PrivateLibrary::newFunction(const std:
 	}
 	if (missing & stageIOFeatureBit(StageIOFeature::SampleInterlock)) {
 		if (errorMessage) *errorMessage = "fragmentShaderSampleInterlock (VK_EXT_fragment_shader_interlock) is not supported";
+		return nullptr;
 	}
 
 	if (auto reason = unavailableFunctionFeature(info->second.functionType, *_privateDevice)) {

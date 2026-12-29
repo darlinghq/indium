@@ -14,6 +14,8 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <optional>
+#include <set>
 #include <thread>
 
 #include <unistd.h>
@@ -282,6 +284,260 @@ int testFourArgCompatibility(const std::shared_ptr<Indium::Device>& device) {
 	return 0;
 }
 
+int testRetiringSwapchainDiscardsPendingFeedback(const std::shared_ptr<Indium::Device>& device) {
+	fakeResetState();
+	auto layer = makeTrackedLayer(fakeAllocSurface(), device);
+	auto first = layer ? layer->nextDrawable() : nullptr;
+	auto second = layer ? layer->nextDrawable() : nullptr;
+	if (!first || !second) {
+		return 1;
+	}
+
+	auto& st = fakeVulkanState();
+	{
+		std::scoped_lock lock(st.mutex);
+		st.blockWait = true;
+	}
+
+	struct Feedback {
+		bool replaced = false;
+		bool called = false;
+		bool displayed = false;
+	};
+	auto feedback = std::make_shared<Feedback>();
+	first->setPresentCallback([layer, feedback](bool) {
+		layer->setFramebufferSize(128, 128);
+		feedback->replaced = layer->nextDrawable() != nullptr;
+	});
+	second->setPresentCallback([feedback](bool displayed) {
+		auto& st = fakeVulkanState();
+		std::scoped_lock lock(st.mutex);
+		feedback->displayed = displayed;
+		feedback->called = true;
+		st.cv.notify_all();
+	});
+	first->present();
+	second->present();
+	std::unique_lock lock(st.mutex);
+	st.blockWait = false;
+	st.cv.notify_all();
+	if (!st.cv.wait_for(lock, std::chrono::seconds(3), [&]() { return feedback->called; }) ||
+		!feedback->replaced || feedback->displayed || findVulkanEvent(st.events, "wait_present_2") >= 0) {
+		std::puts("FAIL retired swapchain must drop pending feedback without a Vulkan wait");
+		return 1;
+	}
+	return 0;
+}
+
+class PresentTestDevice final: public Indium::PrivateDevice {
+public:
+	using PrivateDevice::PrivateDevice;
+
+	std::shared_ptr<Indium::Texture> substitute;
+	unsigned allocated = 0;
+
+	std::shared_ptr<Indium::Texture> newTexture(const Indium::TextureDescriptor& desc) override {
+		if (desc.width != 64 || desc.height != 64 || desc.pixelFormat != Indium::PixelFormat::BGRA8Unorm) {
+			return nullptr;
+		}
+		++allocated;
+		// Model a new allocation with its own lifetime, without creating a Vulkan image.
+		return { std::make_shared<std::shared_ptr<Indium::Texture>>(substitute), substitute.get() };
+	}
+};
+
+int testTimedOutPresentReleasesDrawable(const std::shared_ptr<PresentTestDevice>& device) {
+	using Clock = FakeVulkanState::Clock;
+	using namespace std::chrono_literals;
+	fakeResetState();
+	device->allocated = 0;
+	auto layer = makeTrackedLayer(fakeAllocSurface(), device);
+	auto native = layer ? layer->nextDrawable() : nullptr;
+	auto spareLayer = makeTrackedLayer(fakeAllocSurface(), device);
+	auto spare = spareLayer ? spareLayer->nextDrawable() : nullptr;
+	if (!native || !spare) {
+		return 1;
+	}
+	device->substitute = spare->texture();
+
+	auto& st = fakeVulkanState();
+	{
+		std::scoped_lock lock(st.mutex);
+		st.timeoutPresentWait = true;
+		st.acquireFenceReadyAt = Clock::time_point::max();
+	}
+
+	auto feedback = std::make_shared<std::vector<bool>>();
+	native->setPresentCallback([feedback](bool displayed) {
+		auto& st = fakeVulkanState();
+		std::scoped_lock lock(st.mutex);
+		feedback->push_back(displayed);
+		st.cv.notify_all();
+	});
+	const auto submitted = Clock::now();
+	native->present();
+	native.reset();
+	bool correctFeedback;
+	{
+		std::unique_lock lock(st.mutex);
+		correctFeedback = st.cv.wait_for(lock, std::chrono::seconds(3), [&]() { return !feedback->empty(); }) &&
+			*feedback == std::vector<bool>{ false } &&
+			Clock::now() - submitted >= 900ms;
+	}
+
+	bool continued = true;
+	unsigned drops = 0;
+	std::vector<std::shared_ptr<Indium::Texture>> held;
+	for (unsigned frame = 0; frame < 5; ++frame) {
+		auto next = layer->nextDrawable();
+		if (!next || next->texture() != device->substitute) {
+			continued = false;
+			break;
+		}
+		next->setPresentCallback([&](bool displayed) {
+			drops += !displayed;
+		});
+		next->present();
+		next->present();
+		held.push_back(next->texture());
+	}
+	// The default time limit is one second. The first undisplayed drawable must not wait past it either.
+	bool boundedWaits;
+	{
+		std::scoped_lock lock(st.mutex);
+		boundedWaits = st.longestAcquireWait <= 1000000000ULL;
+	}
+	std::printf("%s waits for an image keep to the time limit (%.0f ms)\n", boundedWaits ? "PASS" : "FAIL", st.longestAcquireWait / 1e6);
+	const bool heldTexturesWereNotReused = device->allocated == 5;
+	held.clear();
+
+	const auto started = Clock::now();
+	const auto allocatedBefore = device->allocated;
+	std::set<std::weak_ptr<Indium::Texture>, std::owner_less<>> textures;
+	unsigned frames = 0;
+	for (; frames < 60; ++frames) {
+		auto next = layer->nextDrawable();
+		if (!next || next->texture() != device->substitute) {
+			break;
+		}
+		textures.insert(next->texture());
+		next->present();
+	}
+	const auto elapsed = Clock::now() - started;
+	const auto allocations = device->allocated - allocatedBefore;
+	const bool paced = frames == 60 && elapsed >= 900ms && elapsed <= 1500ms && textures.size() <= 3 && allocations <= 3;
+	std::printf("%s undisplayed pacing: %u frames in %.1f ms, %zu textures (%u new)\n", paced ? "PASS" : "FAIL",
+		frames, std::chrono::duration<double, std::milli>(elapsed).count(), textures.size(), allocations);
+	const auto shortWait = Clock::now();
+	const bool shortTimeout = !layer->nextDrawable(1000000) && Clock::now() - shortWait < 5ms;
+	std::printf("%s a 1 ms acquire timeout returns before the next undisplayed frame\n", shortTimeout ? "PASS" : "FAIL");
+	Clock::time_point ready;
+	{
+		std::scoped_lock lock(st.mutex);
+		ready = st.acquireFenceReadyAt = Clock::now() + 6ms;
+	}
+	auto resumed = layer->nextDrawable();
+	const auto returned = Clock::now();
+	const bool resumedNative = resumed && resumed->texture() != device->substitute && returned >= ready && returned - ready <= 5ms;
+	std::printf("%s native recovery during acquire wait, delay %.1f ms\n", resumedNative ? "PASS" : "FAIL",
+		std::chrono::duration<double, std::milli>(returned - ready).count());
+
+	// Consume the image and make the next acquisition wait for the WSI itself.
+	if (resumed) {
+		resumed->present();
+	}
+	{
+		std::scoped_lock lock(st.mutex);
+		st.acquireReadyAt = Clock::time_point::max();
+	}
+	auto offscreen = layer->nextDrawable();
+	{
+		std::scoped_lock lock(st.mutex);
+		ready = st.acquireReadyAt = Clock::now() + 6ms;
+	}
+	auto acquired = layer->nextDrawable();
+	const auto acquiredAt = Clock::now();
+	const bool resumedAcquire = offscreen && offscreen->texture() == device->substitute && acquired &&
+		acquired->texture() != device->substitute && acquiredAt >= ready && acquiredAt - ready <= 5ms;
+	std::printf("%s native recovery during WSI acquisition, delay %.1f ms\n", resumedAcquire ? "PASS" : "FAIL",
+		std::chrono::duration<double, std::milli>(acquiredAt - ready).count());
+	device->substitute.reset();
+	if (!correctFeedback || !continued || drops != 5 || !heldTexturesWereNotReused || !shortTimeout || !boundedWaits || !resumedNative ||
+		!resumedAcquire || !paced) {
+		std::puts("FAIL timed-out present, offscreen progress or native recovery");
+		return 1;
+	}
+	std::puts("PASS timed-out present reports one drop and rendering can continue");
+	return 0;
+}
+
+int testPresentWaitSlices(const std::shared_ptr<Indium::Device>& device) {
+	using Clock = FakeVulkanState::Clock;
+	using namespace std::chrono_literals;
+	fakeResetState();
+	auto layer = makeTrackedLayer(fakeAllocSurface(), device);
+	auto drawable = layer ? layer->nextDrawable() : nullptr;
+	if (!drawable) {
+		return 1;
+	}
+
+	auto& st = fakeVulkanState();
+	{
+		std::scoped_lock lock(st.mutex);
+		st.presentReadyAt = Clock::now() + 16ms;
+	}
+	auto displayed = std::make_shared<std::optional<bool>>();
+	drawable->setPresentCallback([&st, displayed](bool shown) {
+		std::scoped_lock lock(st.mutex);
+		*displayed = shown;
+		st.cv.notify_all();
+	});
+	drawable->present();
+	bool visible;
+	{
+		std::unique_lock lock(st.mutex);
+		const bool called = st.cv.wait_for(lock, 2s, [&]() { return displayed->has_value(); });
+		visible = called && **displayed && st.waitEnteredCount < 6;
+		std::printf("%s visible feedback: %d wait calls\n", visible ? "PASS" : "FAIL", st.waitEnteredCount);
+		st.presentReadyAt = Clock::time_point::max();
+	}
+	if (!visible) {
+		return 1;
+	}
+	drawable = layer->nextDrawable();
+	if (!drawable) {
+		return 1;
+	}
+	auto retired = std::make_shared<std::optional<bool>>();
+	int calls;
+	{
+		std::scoped_lock lock(st.mutex);
+		calls = st.waitEnteredCount;
+	}
+	drawable->setPresentCallback([&st, retired](bool shown) {
+		std::scoped_lock lock(st.mutex);
+		*retired = !shown;
+		st.cv.notify_all();
+	});
+	drawable->present();
+	{
+		std::unique_lock lock(st.mutex);
+		if (!st.cv.wait_for(lock, 2s, [&]() { return st.waitEnteredCount > calls; })) {
+			return 1;
+		}
+	}
+	const auto started = Clock::now();
+	layer->setFramebufferSize(128, 128);
+	auto resized = layer->nextDrawable();
+	const auto elapsed = Clock::now() - started;
+	std::unique_lock lock(st.mutex);
+	const bool ok = st.cv.wait_for(lock, 2s, [&]() { return retired->has_value(); }) && **retired && resized &&
+		resized->texture()->width() == 128 && elapsed < 20ms && st.longestPresentWait <= 4000000;
+	std::printf("%s replacement during present wait: %.1f ms, longest slice %.1f ms\n", ok ? "PASS" : "FAIL",
+		std::chrono::duration<double, std::milli>(elapsed).count(), st.longestPresentWait / 1e6);
+	return !ok;
+}
+
 } // namespace
 
 int main() {
@@ -298,7 +554,7 @@ int main() {
 	int failures = 0;
 	std::weak_ptr<Indium::Device> weakDevice;
 	{
-		auto device = std::make_shared<Indium::PrivateDevice>(fakeDispatchable<VkPhysicalDevice>(0x5678));
+		auto device = std::make_shared<PresentTestDevice>(fakeDispatchable<VkPhysicalDevice>(0x5678));
 		weakDevice = device;
 		failures += testWaiterDropsLastLayerRef(device);
 		failures += testTwoQueuedPresentsFirstDropsLastLayerRef(device);
@@ -306,6 +562,9 @@ int main() {
 		failures += testPendingAcquireTimeoutTeardown(device);
 		failures += testMakeFailurePathsLeaveSurfaceAndSkipCallback(device);
 		failures += testFourArgCompatibility(device);
+		failures += testTimedOutPresentReleasesDrawable(device);
+		failures += testRetiringSwapchainDiscardsPendingFeedback(device);
+		failures += testPresentWaitSlices(device);
 	}
 
 	// Detached waiter threads hold a shared_ptr<PrivateDevice>; wait until ~PrivateDevice finishes

@@ -205,6 +205,7 @@ namespace Indium {
 			_macro(vkGetMemoryFdKHR) \
 			_macro(vkGetMemoryHostPointerPropertiesEXT) \
 			_macro(vkGetPipelineCacheData) \
+			_macro(vkGetPhysicalDeviceCalibrateableTimeDomainsEXT) \
 			_macro(vkGetPhysicalDeviceFeatures2) \
 			_macro(vkGetPhysicalDeviceFormatProperties) \
 			_macro(vkGetPhysicalDeviceFormatProperties2) \

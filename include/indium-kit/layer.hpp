@@ -19,10 +19,9 @@ namespace IndiumKit {
 		virtual std::shared_ptr<Indium::Texture> texture() = 0;
 
 		/**
-		 * Sets a function to call once after present() has handed the image to the presentation
-		 * engine. The argument is true when the image was queued for display and false when the
-		 * presentation failed (for example because the surface was lost). It runs on the thread
-		 * that called present().
+		 * Sets a callback for the outcome of a present. With present-wait a worker
+		 * reports display feedback. Otherwise a successful handoff reports true
+		 * on the presenting thread. A failed or unconfirmed present reports false.
 		 */
 		virtual void setPresentCallback(std::function<void(bool presented)> callback) = 0;
 	};
@@ -121,8 +120,8 @@ namespace IndiumKit {
 
 		/**
 		 * Waits up to `timeoutNanoseconds` (UINT64_MAX waits without limit) for the presentation
-		 * engine to hand out an image. Returns null when none became available in time, or when
-		 * the surface is no longer usable.
+		 * engine to hand out an image. A stalled surface can supply a drawable that will be dropped.
+		 * Returns null when no drawable is available in time.
 		 */
 		virtual std::shared_ptr<Drawable> nextDrawable(uint64_t timeoutNanoseconds) = 0;
 
@@ -197,5 +196,10 @@ namespace IndiumKit {
 		 * does not offer them. An HDR transfer function from setHdrMetadata() takes precedence.
 		 */
 		virtual bool setColorSpace(ColorSpace colorSpace, bool extendedDynamicRange) = 0;
+
+		/** The output refresh rate for pacing undisplayed drawables, or zero when unknown. */
+		virtual void setDisplayRefreshRate(uint32_t millihertz) = 0;
+		/** Whether acquisition is pacing undisplayed drawables after display feedback stalled. */
+		virtual bool displayStalled() = 0;
 	};
 };

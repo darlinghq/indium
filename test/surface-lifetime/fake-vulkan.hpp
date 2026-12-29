@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include <vector>
 
 struct FakeVulkanState {
+	using Clock = std::chrono::steady_clock;
 	std::mutex mutex;
 	std::condition_variable cv;
 
@@ -28,8 +30,14 @@ struct FakeVulkanState {
 	bool failCreateSwapchain = false;
 	bool failCanPresent = false;
 	bool timeoutAcquireFence = false;
+	bool timeoutPresentWait = false;
+	Clock::time_point presentReadyAt = Clock::time_point::min();
+	Clock::time_point acquireReadyAt = Clock::time_point::min();
+	Clock::time_point acquireFenceReadyAt = Clock::time_point::min();
 	bool blockWait = false;
 	int waitEnteredCount = 0;
+	uint64_t longestPresentWait = 0;
+	uint64_t longestAcquireWait = 0;
 	uint64_t allowThroughId = 0;
 
 	bool surfaceDestroyedWhileSwapchainAlive = false;
@@ -79,8 +87,14 @@ inline void fakeResetState() {
 	st.failCreateSwapchain = false;
 	st.failCanPresent = false;
 	st.timeoutAcquireFence = false;
+	st.timeoutPresentWait = false;
+	st.presentReadyAt = FakeVulkanState::Clock::time_point::min();
+	st.acquireReadyAt = FakeVulkanState::Clock::time_point::min();
+	st.acquireFenceReadyAt = FakeVulkanState::Clock::time_point::min();
 	st.blockWait = false;
 	st.waitEnteredCount = 0;
+	st.longestPresentWait = 0;
+	st.longestAcquireWait = 0;
 	st.allowThroughId = 0;
 	st.surfaceDestroyedWhileSwapchainAlive = false;
 	st.waitCalledOnDestroyedObject = false;
@@ -265,32 +279,58 @@ VKAPI_ATTR inline VkResult VKAPI_CALL createImageView(VkDevice, const VkImageVie
 VKAPI_ATTR inline void VKAPI_CALL noopDestroyImageView(VkDevice, VkImageView, const VkAllocationCallbacks*) {}
 VKAPI_ATTR inline VkResult VKAPI_CALL createFence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence* f) { *f = allocFakeHandle<VkFence>(); return VK_SUCCESS; }
 VKAPI_ATTR inline VkResult VKAPI_CALL waitForFences(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t timeout) {
-	std::scoped_lock lock(fakeVulkanState().mutex);
-	return (fakeVulkanState().timeoutAcquireFence && timeout == 0) ? VK_TIMEOUT : VK_SUCCESS;
+	auto& st = fakeVulkanState();
+	std::unique_lock lock(st.mutex);
+	st.longestAcquireWait = std::max(st.longestAcquireWait, timeout);
+	if (st.timeoutAcquireFence && timeout == 0) {
+		return VK_TIMEOUT;
+	}
+	const auto deadline = FakeVulkanState::Clock::now() + std::chrono::nanoseconds(timeout);
+	while (FakeVulkanState::Clock::now() < st.acquireFenceReadyAt) {
+		if (FakeVulkanState::Clock::now() >= deadline) {
+			return VK_TIMEOUT;
+		}
+		st.cv.wait_until(lock, std::min(deadline, st.acquireFenceReadyAt));
+	}
+	return VK_SUCCESS;
 }
 VKAPI_ATTR inline VkResult VKAPI_CALL resetFences(VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; }
 VKAPI_ATTR inline void VKAPI_CALL noopDestroyFence(VkDevice, VkFence, const VkAllocationCallbacks*) {}
-VKAPI_ATTR inline VkResult VKAPI_CALL acquireNextImage(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t* idx) {
+VKAPI_ATTR inline VkResult VKAPI_CALL acquireNextImage(VkDevice, VkSwapchainKHR, uint64_t timeout, VkSemaphore, VkFence, uint32_t* idx) {
+	auto& st = fakeVulkanState();
+	std::unique_lock lock(st.mutex);
+	st.longestAcquireWait = std::max(st.longestAcquireWait, timeout);
+	const auto deadline = FakeVulkanState::Clock::now() + std::chrono::nanoseconds(timeout);
+	while (FakeVulkanState::Clock::now() < st.acquireReadyAt) {
+		if (FakeVulkanState::Clock::now() >= deadline) {
+			return timeout == 0 ? VK_NOT_READY : VK_TIMEOUT;
+		}
+		st.cv.wait_until(lock, std::min(deadline, st.acquireReadyAt));
+	}
 	static std::atomic<uint32_t> next { 0 };
 	*idx = next.fetch_add(1) % 2;
 	return VK_SUCCESS;
 }
 VKAPI_ATTR inline VkResult VKAPI_CALL queuePresent(VkQueue, const VkPresentInfoKHR*) { return VK_SUCCESS; }
 
-VKAPI_ATTR inline VkResult VKAPI_CALL waitForPresent(VkDevice, VkSwapchainKHR swapchain, uint64_t presentId, uint64_t) {
+VKAPI_ATTR inline VkResult VKAPI_CALL waitForPresent(VkDevice, VkSwapchainKHR swapchain, uint64_t presentId, uint64_t timeout) {
 	auto& st = fakeVulkanState();
 	std::unique_lock lock(st.mutex);
 	++st.waitEnteredCount;
+	st.longestPresentWait = std::max(st.longestPresentWait, timeout);
 	st.cv.notify_all();
 	if (st.blockWait) {
 		st.cv.wait(lock, [&]() { return !st.blockWait || presentId <= st.allowThroughId; });
 	}
+	const auto deadline = FakeVulkanState::Clock::now() + std::chrono::nanoseconds(timeout);
+	const auto readyAt = st.timeoutPresentWait ? FakeVulkanState::Clock::time_point::max() : st.presentReadyAt;
+	st.cv.wait_until(lock, std::min(deadline, readyAt), [&]() { return FakeVulkanState::Clock::now() >= readyAt; });
 	auto it = st.swapchainSurface.find(swapchain);
 	if (!st.liveSwapchains.count(swapchain) || it == st.swapchainSurface.end() || !st.liveSurfaces.count(it->second)) {
 		st.waitCalledOnDestroyedObject = true;
 	}
 	st.record("wait_present_" + std::to_string(presentId));
-	return VK_SUCCESS;
+	return FakeVulkanState::Clock::now() >= readyAt ? VK_SUCCESS : VK_TIMEOUT;
 }
 
 VKAPI_ATTR inline VkResult VKAPI_CALL deviceWaitIdle(VkDevice) { return VK_SUCCESS; }

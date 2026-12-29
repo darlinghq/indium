@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <functional>
+#include <cstdint>
 
 #include <indium/render-command-encoder.hpp>
 #include <indium/parallel-render-command-encoder.hpp>
@@ -71,5 +72,8 @@ namespace Indium {
 		virtual std::shared_ptr<CommandQueue> commandQueue() = 0;
 		virtual std::shared_ptr<Device> device() = 0;
 		virtual void waitUntilScheduled() = 0;
+
+		/** GPU execution bounds on the host monotonic clock, in nanoseconds, after completion. */
+		bool gpuTimeRange(uint64_t* startNanoseconds, uint64_t* endNanoseconds) const;
 	};
 };

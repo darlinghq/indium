@@ -32,6 +32,7 @@
 namespace Indium {
 	class PrivateDevice;
 	class PrivateBuffer;
+	class CommandTimestampPool;
 
 	extern std::vector<std::shared_ptr<PrivateDevice>> globalDeviceList;
 
@@ -238,6 +239,8 @@ namespace Indium {
 		// for the tests, which check both ways on any device
 		void setRendersLinearAttachmentsThroughCopies(bool copies) { _rendersLinearAttachmentsThroughCopies = copies; }
 		uint32_t timestampValidBits() const { return _timestampValidBits; }
+		CommandTimestampPool* commandTimestampPool();
+		bool sampleCalibratedTimestamps(uint64_t& hostNanoseconds, uint64_t& deviceTicks);
 
 		/** Heaps are counted here (see DeviceStatistics); called by PrivateHeap. */
 		void noteHeapCreated(uint64_t size);
@@ -248,6 +251,7 @@ namespace Indium {
 		virtual bool supportsShaderBarycentricCoordinates() const override;
 		virtual bool supportsRasterOrderGroups() const override;
 		virtual bool supportsPixelFormatSampling(PixelFormat format, bool filtered) const override;
+		bool supportsPixelFormatReadWrite(PixelFormat format) const;
 		virtual PixelFormatCapability pixelFormatCapabilities(PixelFormat format) const override;
 		virtual size_t minimumLinearTextureAlignment(PixelFormat format) const override;
 		virtual bool supportsTextureSampleCount(uint32_t sampleCount) const override;
@@ -598,5 +602,7 @@ namespace Indium {
 		ShaderCapabilityFeatures _shaderCapabilityFeatures {};
 		std::once_flag _timestampConvertKernelOnce;
 		std::unique_ptr<TimestampConvertKernel> _timestampConvertKernel;
+		std::mutex _commandTimestampPoolMutex;
+		std::unique_ptr<CommandTimestampPool> _commandTimestampPool;
 	};
 };
