@@ -82,11 +82,20 @@ namespace Iridium {
 				size_t elementSize;
 			};
 			std::vector<ThreadgroupArgument> _threadgroupArguments;
+			// An explicit imageblock becomes one dispatch-sized workgroup array.
+			struct Imageblock {
+				LLVMValueRef global = nullptr;
+				size_t elementSize = 0;
+			};
+			Imageblock _imageblock;
+			bool _implicitImageblock = false;
+			LLVMValueRef _implicitImageblockDescription = nullptr;
 			// see FunctionInfo::externalFunctions and callsThroughAddresses
 			std::vector<std::string> _externalFunctions;
 			bool _callsThroughAddresses = false;
 
 			void bindProgramScopeResources();
+			void lowerImageblock();
 			void lowerThreadgroupArguments();
 
 		public:

@@ -1,4 +1,6 @@
 #include <indium/render-command-encoder.private.hpp>
+#include <indium/tile-render-pipeline.private.hpp>
+#include <indium/tile-attachment-copy.private.hpp>
 #include <indium/command-buffer.private.hpp>
 #include <indium/render-pass.hpp>
 #include <indium/command-queue.private.hpp>
@@ -499,6 +501,7 @@ void Indium::PrivateRenderCommandEncoder::applyDefaultState() {
 
 void Indium::PrivateRenderCommandEncoder::resetState() {
 	_privatePSO.reset();
+	_tilePSO.reset();
 	// endEncoding() syncs the textures any earlier command of the pass used, so those survive the reset.
 	for (auto& resources: _functionResources) {
 		auto used = std::move(resources.usedTextures);
@@ -590,6 +593,10 @@ bool Indium::PrivateRenderCommandEncoder::readsInputAttachments() const {
 void Indium::PrivateRenderCommandEncoder::setRenderPipelineState(const std::shared_ptr<RenderPipelineState>& renderPipelineState) {
 	if (!_renderPass) return;
 	auto buf = _privateCommandBuffer.lock();
+	if (auto tile = std::dynamic_pointer_cast<PrivateTileRenderPipelineState>(renderPipelineState)) {
+		_tilePSO = tile;
+		return;
+	}
 	auto pipeline = std::dynamic_pointer_cast<PrivateRenderPipelineState>(renderPipelineState);
 	if (pipeline) {
 		// before the pipeline is made: it is made for the render pass it is first used in
@@ -1355,6 +1362,7 @@ void Indium::PrivateRenderCommandEncoder::endEncoding() {
 
 	auto used = _functionResources[0].usedTextures;
 	used.insert(used.end(), _functionResources[1].usedTextures.begin(), _functionResources[1].usedTextures.end());
+	used.insert(used.end(), _tileFunctionResources.usedTextures.begin(), _tileFunctionResources.usedTextures.end());
 	used.insert(used.end(), _readOnlyTextures.begin(), _readOnlyTextures.end());
 	used.insert(used.end(), _scratch.arguments.textures().begin(), _scratch.arguments.textures().end());
 	buf->endEncoderSegment(used, _readWriteTextures, barriers);
@@ -1486,6 +1494,199 @@ void Indium::PrivateRenderCommandEncoder::setFragmentTextures(std::vector<std::s
 		setFragmentTexture(textures[i], range.start + i);
 	}
 };
+
+void Indium::PrivateRenderCommandEncoder::setTileBytes(const void* bytes, size_t length, size_t index) {
+	_tileFunctionResources.setBytes(_privateDevice, _scratch, _keepAliveBuffers, bytes, length, index);
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) {
+	_tileFunctionResources.setBuffer(buffer, offset, index);
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) {
+		setTileBuffer(buffers[i], offsets[i], range.start + i);
+	}
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileBufferOffset(size_t offset, size_t index) {
+	_tileFunctionResources.setBufferOffset(offset, index);
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileTexture(const std::shared_ptr<Texture>& texture, size_t index) {
+	_tileFunctionResources.setTexture(texture, index);
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) {
+		setTileTexture(textures[i], range.start + i);
+	}
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) {
+	_tileFunctionResources.setSamplerState(state, std::nullopt, index);
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) {
+	_tileFunctionResources.setSamplerState(state, std::make_pair(lodMinClamp, lodMaxClamp), index);
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) {
+		setTileSamplerState(states[i], range.start + i);
+	}
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) {
+		setTileSamplerState(states[i], lodMinClamps[i], lodMaxClamps[i], range.start + i);
+	}
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileThreadgroupMemoryLength(size_t length, size_t offset, size_t index) {
+	if (offset > SIZE_MAX - length) {
+		throw std::invalid_argument("Tile threadgroup memory range overflows size_t");
+	}
+	_tileThreadgroupMemoryLengths[index] = offset + length;
+}
+
+size_t Indium::PrivateRenderCommandEncoder::tileWidth() const {
+	return _descriptor.tileWidth ? _descriptor.tileWidth : std::min<size_t>(32, _defaultWidth);
+}
+
+size_t Indium::PrivateRenderCommandEncoder::tileHeight() const {
+	return _descriptor.tileHeight ? _descriptor.tileHeight : std::min<size_t>(32, _defaultHeight);
+}
+
+void Indium::PrivateRenderCommandEncoder::dispatchThreadsPerTile(Size threadsPerTile) {
+	if (!_renderPass || !_tilePSO) {
+		throw std::invalid_argument("A tile pipeline must be set before dispatchThreadsPerTile");
+	}
+	if (!threadsPerTile.width || !threadsPerTile.height || threadsPerTile.depth != 1) {
+		throw std::invalid_argument("Tile threadgroup dimensions must be nonzero and two-dimensional");
+	}
+	if (_descriptor.renderTargetArrayLength > 1) {
+		throw std::invalid_argument("Layered tile render passes are not covered by the Metal tile-function documentation");
+	}
+	const size_t width = tileWidth();
+	const size_t height = tileHeight();
+	if (_tilePSO->threadgroupSizeMatchesTileSize() &&
+		(threadsPerTile.width != width || threadsPerTile.height != height)) {
+		throw std::invalid_argument("The tile pipeline requires its threadgroup size to match the render-pass tile size");
+	}
+	// The lowered shader uses the workgroup size to locate each tile in the attachments.
+	if ((threadsPerTile.width != width && _defaultWidth > width) ||
+		(threadsPerTile.height != height && _defaultHeight > height)) {
+		throw std::invalid_argument("Implicit imageblocks require matching dispatch and tile dimensions along axes with multiple tiles");
+	}
+
+	auto compute = _tilePSO->computePipeline();
+	const auto& function = compute->functionInfo();
+	std::vector<std::pair<std::shared_ptr<PrivateTexture>, std::shared_ptr<PrivateTexture>>> copies;
+	for (const auto& attachment: function.tileAttachments) {
+		if (attachment.attachment >= _descriptor.colorAttachments.size() || !_descriptor.colorAttachments[attachment.attachment].texture) {
+			throw std::invalid_argument("The render pass does not have tile attachment " + std::to_string(attachment.attachment));
+		}
+		auto texture = std::dynamic_pointer_cast<PrivateTexture>(_descriptor.colorAttachments[attachment.attachment].texture);
+		if (texture->textureType() != TextureType::e2D || texture->sampleCount() != 1) {
+			throw std::invalid_argument("Tile attachments require a single-sample 2D image view");
+		}
+		if (texture->pixelFormat() != _tilePSO->colorAttachments()[attachment.attachment]) {
+			throw std::invalid_argument("The render pass and tile pipeline must use the same attachment format");
+		}
+		const auto required = _tilePSO->storageRequirements();
+		if (!(texture->imageUsage() & VK_IMAGE_USAGE_STORAGE_BIT) || (required & ~texture->storageImageFormatFeatures())) {
+			auto& scratch = _tileAttachmentScratch[attachment.attachment];
+			if (!scratch) scratch = newTileAttachmentScratch(*_privateDevice, *texture, required);
+			copies.emplace_back(texture, scratch);
+			texture = scratch;
+		}
+		_tileFunctionResources.setTexture(texture, attachment.textureIndex);
+	}
+	auto variant = compute->createPipeline(threadsPerTile, _tileThreadgroupMemoryLengths);
+	std::array<VkDescriptorSet, 1> sets = createDescriptorSets(compute->descriptorSetLayouts().layouts, _descriptorPools, _privateDevice,
+		{ _tileFunctionResources }, { function }, _keepAliveBuffers, _scratch, nullptr, compute->imageblockStorageFormatRequirements());
+	_savedTilePipelines.push_back(variant);
+
+	auto buf = _privateCommandBuffer.lock();
+	auto commandBuffer = buf->commandBuffer();
+	if (_visibilityResults) {
+		_visibilityResults->end(commandBuffer);
+	}
+	if (_timer) {
+		_timer->end(commandBuffer);
+		_timer.reset();
+	}
+	DynamicVK::vkCmdEndRenderPass(commandBuffer);
+
+	VkMemoryBarrier before {};
+	before.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+	before.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	VkPipelineStageFlags destinationStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	if (!copies.empty()) {
+		before.dstAccessMask |= VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		destinationStages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+	}
+	DynamicVK::vkCmdPipelineBarrier(commandBuffer,
+		VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+		destinationStages, 0, 1, &before, 0, nullptr, 0, nullptr);
+	for (const auto& [attachment, scratch]: copies) {
+		copyTileAttachment(commandBuffer, *attachment, *scratch);
+	}
+	if (!copies.empty()) {
+		tileAttachmentCopyBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+	}
+
+	DynamicVK::vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, variant->pipeline);
+	DynamicVK::vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, compute->layout(), 0, sets.size(), sets.data(), 0, nullptr);
+	if (compute->usesResourceHeap()) {
+		auto heap = _privateDevice->resourceHeap().set();
+		DynamicVK::vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, compute->layout(), Iridium::resourceHeapSet, 1, &heap, 0, nullptr);
+	}
+	pushTextureFlags(commandBuffer, compute->layout(), VK_SHADER_STAGE_COMPUTE_BIT, compute->functionInfo(), _tileFunctionResources);
+
+	auto roundedUp = [](size_t value, size_t divisor) { return value / divisor + (value % divisor != 0); };
+	DynamicVK::vkCmdDispatch(commandBuffer, roundedUp(_defaultWidth, width), roundedUp(_defaultHeight, height), 1);
+	_savedTileFunctionResources.save(_tileFunctionResources);
+	if (_tracked) {
+		forEachBoundResource(_tileFunctionResources, function, [&](const HazardRange& range, VkAccessFlags2 access) {
+			_accesses.add(range, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, access);
+		});
+		for (const auto& copy: copies) {
+			_accesses.add(copy.first->hazardRange(), VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+		}
+	}
+	if (!copies.empty()) {
+		// Unwritten texels still hold the data from the incoming copy.
+		tileAttachmentCopyBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+			VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+		for (const auto& [attachment, scratch]: copies) {
+			copyTileAttachment(commandBuffer, *scratch, *attachment);
+		}
+	}
+
+	VkMemoryBarrier after {};
+	after.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	after.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	after.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+		VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	VkPipelineStageFlags sourceStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	if (!copies.empty()) {
+		after.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+		sourceStages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+	}
+	DynamicVK::vkCmdPipelineBarrier(commandBuffer, sourceStages,
+		VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
+
+	beginRenderPass(_inputAttachmentPass, true);
+	if (_visibilityResults && _visibilityMode != VisibilityResultMode::Disabled) {
+		_visibilityResults->setMode(commandBuffer, _visibilityMode, _visibilityOffset);
+	}
+}
 
 void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset, size_t instanceCount, int64_t baseVertex, size_t baseInstance) {
 	if (!_renderPass) return;

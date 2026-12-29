@@ -8,11 +8,14 @@
 namespace Indium {
 	// SPIR-V OpCapability operands checked when pipeline creation fails.
 	namespace SpirvCapability {
+		static constexpr uint32_t Float16 = 9;
 		static constexpr uint32_t Float64 = 10;
 		static constexpr uint32_t Int64 = 11;
 		static constexpr uint32_t Int64Atomics = 12;
 		static constexpr uint32_t Int16 = 22;
 		static constexpr uint32_t Int8 = 39;
+		static constexpr uint32_t StorageImageReadWithoutFormat = 55;
+		static constexpr uint32_t StorageImageWriteWithoutFormat = 56;
 		static constexpr uint32_t StorageBuffer8BitAccess = 4448;
 		static constexpr uint32_t UniformAndStorageBuffer8BitAccess = 4449;
 		static constexpr uint32_t StoragePushConstant8 = 4450;
@@ -29,11 +32,11 @@ namespace Indium {
 		bool shaderInt16 = false;
 		bool shaderInt64 = false;
 		bool shaderFloat64 = false;
+		bool shaderFloat16 = false;
 	};
 
 	// Returns human-readable descriptions of capabilities declared by a SPIR-V module that are
-	// unconditionally unsupported by the device. Used only after pipeline creation fails so working
-	// pipelines on any driver are unaffected.
+	// unconditionally unsupported by the device.
 	inline std::vector<std::string> missingShaderCapabilities(const std::set<uint32_t>& capabilities, const ShaderCapabilityFeatures& features) {
 		std::vector<std::string> missing;
 		auto checkCapability = [&](uint32_t capability, bool supported, const char* description) {
@@ -54,6 +57,7 @@ namespace Indium {
 		checkCapability(SpirvCapability::Int16, features.shaderInt16, "Int16 (requires shaderInt16)");
 		checkCapability(SpirvCapability::Int64, features.shaderInt64, "Int64 (requires shaderInt64)");
 		checkCapability(SpirvCapability::Float64, features.shaderFloat64, "Float64 (requires shaderFloat64)");
+		checkCapability(SpirvCapability::Float16, features.shaderFloat16, "Float16 (requires Vulkan 1.2 shaderFloat16)");
 		return missing;
 	}
 

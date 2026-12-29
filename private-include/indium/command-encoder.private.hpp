@@ -530,7 +530,7 @@ namespace Indium {
 	}
 
 	template<size_t setCount>
-	std::array<VkDescriptorSet, setCount> createDescriptorSets(std::array<VkDescriptorSetLayout, setCount>& setLayouts, DescriptorPoolChain& pools, std::shared_ptr<PrivateDevice> privateDevice, const std::array<std::reference_wrapper<const FunctionResources>, setCount>& funcResources, const std::array<std::reference_wrapper<const FunctionInfo>, setCount>& functionInfos, std::vector<std::shared_ptr<Buffer>>& keepAliveBuffers, ScratchArena& scratch, const std::vector<std::shared_ptr<Texture>>* inputAttachments = nullptr) {
+	std::array<VkDescriptorSet, setCount> createDescriptorSets(std::array<VkDescriptorSetLayout, setCount>& setLayouts, DescriptorPoolChain& pools, std::shared_ptr<PrivateDevice> privateDevice, const std::array<std::reference_wrapper<const FunctionResources>, setCount>& funcResources, const std::array<std::reference_wrapper<const FunctionInfo>, setCount>& functionInfos, std::vector<std::shared_ptr<Buffer>>& keepAliveBuffers, ScratchArena& scratch, const std::vector<std::shared_ptr<Texture>>* inputAttachments = nullptr, VkFormatFeatureFlags2 imageblockStorageRequirements = 0) {
 		std::array<VkDescriptorSet, setCount> descriptorSets {};
 
 		pools.allocate(setLayouts.data(), descriptorSets.size(), descriptorSets.data(), descriptorCounts(functionInfos));
@@ -657,6 +657,16 @@ namespace Indium {
 					// through). A texture of the other kind has no such view, which is left unwritten like an unbound one.
 					bool sampled = bindingInfo.textureAccessType == TextureAccessType::Sample
 						|| bindingInfo.textureAccessType == TextureAccessType::Fetch;
+					if (imageblockStorageRequirements && privateTexture && !sampled && !bindingInfo.texelBuffer) {
+						auto access = bindingInfo.textureAccessType;
+						auto reads = access == TextureAccessType::Read || access == TextureAccessType::ReadWrite;
+						auto writes = access == TextureAccessType::Write || access == TextureAccessType::ReadWrite;
+						VkFormatFeatureFlags2 required = 0;
+						if (reads) required |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+						if (writes) required |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+						required &= imageblockStorageRequirements;
+						if (required) privateTexture->requireFormatlessStorageAccess(required);
+					}
 					VkImageView imageView = VK_NULL_HANDLE;
 					VkBufferView bufferView = VK_NULL_HANDLE;
 					if (bindingInfo.arraySize > 1 && (privateTexture || bindingInfo.arrayLength > 1)) {

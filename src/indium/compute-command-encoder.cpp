@@ -28,7 +28,7 @@ Indium::PrivateComputeCommandEncoder::PrivateComputeCommandEncoder(std::shared_p
 Indium::PrivateComputeCommandEncoder::~PrivateComputeCommandEncoder() {};
 
 VkPipeline Indium::PrivateComputeCommandEncoder::bindPipeline(VkCommandBuffer commandBuffer, Size threadsPerThreadgroup, const std::optional<Size>& gridSize) {
-	auto variant = _pso->createPipeline(threadsPerThreadgroup, _threadgroupMemoryLengths, gridSize, _stageInRegion);
+	auto variant = _pso->createPipeline(threadsPerThreadgroup, _threadgroupMemoryLengths, _imageblockSize, gridSize, _stageInRegion);
 	if (std::find(_savedPipelines.begin(), _savedPipelines.end(), variant) == _savedPipelines.end()) {
 		_savedPipelines.push_back(variant);
 	}
@@ -227,7 +227,10 @@ void Indium::PrivateComputeCommandEncoder::dispatchThreads(Size threadsPerGrid, 
 };
 
 void Indium::PrivateComputeCommandEncoder::setImageblockSize(size_t width, size_t height) {
-	throw std::runtime_error("TODO");
+	if (!width || !height) {
+		throw std::invalid_argument("Imageblock width and height must be nonzero");
+	}
+	_imageblockSize = { width, height, 1 };
 };
 
 void Indium::PrivateComputeCommandEncoder::setStageInRegion(Region region) {
@@ -242,7 +245,7 @@ Indium::DispatchType Indium::PrivateComputeCommandEncoder::dispatchType() {
 void Indium::PrivateComputeCommandEncoder::updateBindings() {
 	auto buf = _privateCommandBuffer.lock();
 
-	std::array<VkDescriptorSet, 1> descriptorSets = createDescriptorSets(_pso->descriptorSetLayouts().layouts, _descriptorPools, _privateDevice, { _functionResources }, { _pso->functionInfo() }, _keepAliveBuffers, _scratch);
+	std::array<VkDescriptorSet, 1> descriptorSets = createDescriptorSets(_pso->descriptorSetLayouts().layouts, _descriptorPools, _privateDevice, { _functionResources }, { _pso->functionInfo() }, _keepAliveBuffers, _scratch, nullptr, _pso->imageblockStorageFormatRequirements());
 
 	DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_COMPUTE, _pso->layout(), 0, descriptorSets.size(), descriptorSets.data(), 0, nullptr);
 	if (_pso->usesResourceHeap()) {

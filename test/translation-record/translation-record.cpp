@@ -69,7 +69,12 @@ Indium::TranslationCache::Entry handMade() {
 	entry.spirv = { 0x03, 0x02, 0x23, 0x07, 0, 0, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
 
 	FunctionInfo vertex;
-	vertex.type = FunctionType::Vertex;
+	vertex.type = FunctionType::PostTessellationVertex;
+	vertex.patchTopology = PatchTopology::Triangle;
+	vertex.patchControlPointCount = 3;
+	vertex.patchIDPatchLocation = 17;
+	vertex.instanceIDPatchLocation = 19;
+	vertex.baseInstancePatchLocation = 20;
 	vertex.functionConstants.push_back(FunctionConstantInfo { "flag", FunctionConstantInfo::Type::Bool, 7, 11, 12 });
 	vertex.functionConstants.push_back(FunctionConstantInfo { "scale", FunctionConstantInfo::Type::Float, 8, 13, 14, { 15, 16 } });
 	vertex.bindings.push_back(BindingInfo { BindingType::Texture, 3, 5, TextureAccessType::ReadWrite, 9, true, 16, false, 5 });
@@ -121,7 +126,14 @@ Indium::TranslationCache::Entry handMade() {
 	kernel.type = FunctionType::Kernel;
 	kernel.threadgroupArguments.push_back(FunctionInfo::ThreadgroupArgumentInfo { 3, 21, 16 });
 	kernel.threadgroupArguments.push_back(FunctionInfo::ThreadgroupArgumentInfo { 0, 18, 4 });
+	kernel.staticThreadgroupMemoryLength = 256;
+	kernel.imageblock = FunctionInfo::ImageblockInfo { 22, 23, 24, 16 };
 	entry.outputInfo.functionInfos["a_kernel"] = kernel;
+	FunctionInfo tile;
+	tile.type = FunctionType::Kernel;
+	tile.implicitImageblock = true;
+	tile.tileAttachments.push_back(FunctionInfo::TileAttachmentInfo { 1, 127, 16, 8, "half4", "color" });
+	entry.outputInfo.functionInfos["tile"] = tile;
 	return entry;
 }
 
@@ -141,7 +153,11 @@ void testHandMade() {
 
 	// spot checks, so that a field left out of both directions cannot hide behind the comparison above
 	const auto& vertex = decoded.outputInfo.functionInfos.at("vertex_main");
-	report(vertex.type == Iridium::FunctionType::Vertex && vertex.functionConstants.size() == 2 && vertex.functionConstants[1].name == "scale" &&
+	report(vertex.type == Iridium::FunctionType::PostTessellationVertex && vertex.patchTopology == Iridium::PatchTopology::Triangle
+		&& vertex.patchControlPointCount == 3 && vertex.patchIDPatchLocation == 17
+		&& vertex.instanceIDPatchLocation == 19 && vertex.baseInstancePatchLocation == 20,
+		"post-tessellation patch information and IDs");
+	report(vertex.functionConstants.size() == 2 && vertex.functionConstants[1].name == "scale" &&
 		vertex.functionConstants[1].type == Iridium::FunctionConstantInfo::Type::Float && vertex.functionConstants[1].index == 8 &&
 		vertex.functionConstants[1].specializationID == 13 && vertex.functionConstants[1].definedSpecializationID == 14 &&
 		vertex.functionConstants[1].componentSpecializationIDs == std::vector<uint32_t>({ 15, 16 }) && vertex.functionConstants[0].componentSpecializationIDs.empty(), "function constants");
@@ -166,7 +182,17 @@ void testHandMade() {
 	report(threadgroupArguments.size() == 2 && threadgroupArguments[0].index == 3 && threadgroupArguments[0].specializationID == 21 &&
 		threadgroupArguments[0].elementSize == 16 && threadgroupArguments[1].index == 0 && vertex.threadgroupArguments.empty(), "threadgroup memory arguments");
 	report(vertex.maxTotalThreadsPerThreadgroup == 1024 && vertex.stageInRegionSpecializationIDs && (*vertex.stageInRegionSpecializationIDs)[5] == 6, "thread limit and stage-in region");
-	report(!decoded.outputInfo.functionInfos.at("a_kernel").stageInRegionSpecializationIDs && decoded.outputInfo.functionInfos.size() == 2, "an absent stage-in region stays absent");
+	const auto& kernel = decoded.outputInfo.functionInfos.at("a_kernel");
+	report(kernel.staticThreadgroupMemoryLength == 256 && kernel.imageblock && kernel.imageblock->sampleLength == 16
+		&& kernel.imageblock->widthSpecializationID == 22 && kernel.imageblock->heightSpecializationID == 23
+		&& kernel.imageblock->wordCountSpecializationID == 24, "explicit imageblock and static threadgroup memory");
+	const auto& tile = decoded.outputInfo.functionInfos.at("tile");
+	report(tile.implicitImageblock && !tile.imageblock && tile.tileAttachments.size() == 1
+		&& tile.tileAttachments[0].attachment == 1 && tile.tileAttachments[0].textureIndex == 127
+		&& tile.tileAttachments[0].offset == 16 && tile.tileAttachments[0].size == 8
+		&& tile.tileAttachments[0].typeName == "half4" && tile.tileAttachments[0].name == "color",
+		"tile imageblock attachment");
+	report(!kernel.stageInRegionSpecializationIDs && decoded.outputInfo.functionInfos.size() == 3, "an absent stage-in region stays absent");
 	report(vertex.textureFlags && vertex.textureFlags->pushConstantOffset == 32 && vertex.textureFlags->pushConstantSize == 48 && vertex.textureFlags->nullMaskOffset == 36 &&
 		vertex.textureFlags->srgbWriteMaskOffset == 64 && !decoded.outputInfo.functionInfos.at("a_kernel").textureFlags, "texture flags survive and absent ones stay absent");
 	report(vertex.gridSizeSpecializationIDs && (*vertex.gridSizeSpecializationIDs)[2] == 9 && !decoded.outputInfo.functionInfos.at("a_kernel").gridSizeSpecializationIDs, "grid size constants survive and absent ones stay absent");

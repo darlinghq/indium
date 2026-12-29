@@ -48,6 +48,7 @@ namespace Iridium {
 			Binding = 33,
 			DescriptorSet = 34,
 			Offset = 35,
+			NoContraction = 42,
 			InputAttachmentIndex = 43,
 			NonUniform = 5300,
 		};

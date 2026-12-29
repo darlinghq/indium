@@ -92,6 +92,9 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 		_fragmentFunction = std::dynamic_pointer_cast<PrivateFunction>(linkPipelineFunction(_privateDevice,
 			descriptor.fragmentFunction, descriptor.fragmentLinkedFunctions, descriptor.fragmentPreloadedLibraries));
 	}
+	if (_fragmentFunction && _fragmentFunction->functionInfo().fragmentImageblock) {
+		throw std::invalid_argument("Fragment functions with imageblock_data require ordered fragment imageblock access, which is not supported");
+	}
 	_vertexLinkedFunctions = descriptor.vertexLinkedFunctions;
 	_fragmentLinkedFunctions = descriptor.fragmentLinkedFunctions;
 	for (const auto& function: { _vertexFunction, _fragmentFunction }) {

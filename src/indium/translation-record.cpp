@@ -344,10 +344,20 @@ void write(Writer& out, const Iridium::FunctionInfo::ThreadgroupArgumentInfo& va
 	out.u64(elementSize);
 }
 
+void write(Writer& out, const Iridium::FunctionInfo::TileAttachmentInfo& value) {
+	out.u64(value.attachment);
+	out.u64(value.textureIndex);
+	out.u64(value.offset);
+	out.u64(value.size);
+	out.string(value.typeName);
+	out.string(value.name);
+}
+
 void write(Writer& out, const Iridium::FunctionInfo& value) {
 	const auto& [type, patchTopology, patchControlPointCount, patchIDPatchLocation, instanceIDPatchLocation,
-		baseInstancePatchLocation, functionConstants, bindings, embeddedSamplers, arguments, argumentBuffers,
-		stageInterface, threadgroupArguments, maxTotalThreadsPerThreadgroup,
+		baseInstancePatchLocation, implicitImageblock, fragmentImageblock, imageblock, tileAttachments,
+		functionConstants, bindings, embeddedSamplers, arguments, argumentBuffers,
+		stageInterface, threadgroupArguments, staticThreadgroupMemoryLength, maxTotalThreadsPerThreadgroup,
 		stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions,
 		callsThroughAddresses, usesResourceHeap, textureFlags] = value;
 	out.enumerator(type);
@@ -356,6 +366,19 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 	for (const auto& location: { patchIDPatchLocation, instanceIDPatchLocation, baseInstancePatchLocation }) {
 		out.boolean(location.has_value());
 		if (location) out.u32(*location);
+	}
+	out.boolean(implicitImageblock);
+	out.boolean(fragmentImageblock);
+	out.boolean(imageblock.has_value());
+	if (imageblock) {
+		out.u32(imageblock->widthSpecializationID);
+		out.u32(imageblock->heightSpecializationID);
+		out.u32(imageblock->wordCountSpecializationID);
+		out.u64(imageblock->sampleLength);
+	}
+	out.u32(static_cast<uint32_t>(tileAttachments.size()));
+	for (const auto& item: tileAttachments) {
+		write(out, item);
 	}
 	out.u32(static_cast<uint32_t>(functionConstants.size()));
 	for (const auto& item: functionConstants) {
@@ -385,6 +408,7 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 	for (const auto& item: threadgroupArguments) {
 		write(out, item);
 	}
+	out.u64(staticThreadgroupMemoryLength);
 	out.u64(maxTotalThreadsPerThreadgroup);
 	out.boolean(stageInRegionSpecializationIDs.has_value());
 	if (stageInRegionSpecializationIDs) {
@@ -559,6 +583,25 @@ void read(Reader& in, Iridium::FunctionInfo& value) {
 	if (in.boolean()) value.patchIDPatchLocation = in.u32();
 	if (in.boolean()) value.instanceIDPatchLocation = in.u32();
 	if (in.boolean()) value.baseInstancePatchLocation = in.u32();
+	value.implicitImageblock = in.boolean();
+	value.fragmentImageblock = in.boolean();
+	if (in.boolean()) {
+		Iridium::FunctionInfo::ImageblockInfo imageblock;
+		imageblock.widthSpecializationID = in.u32();
+		imageblock.heightSpecializationID = in.u32();
+		imageblock.wordCountSpecializationID = in.u32();
+		imageblock.sampleLength = in.size();
+		value.imageblock = imageblock;
+	}
+	value.tileAttachments.resize(in.count(40));
+	for (auto& attachment: value.tileAttachments) {
+		attachment.attachment = in.size();
+		attachment.textureIndex = in.size();
+		attachment.offset = in.size();
+		attachment.size = in.size();
+		attachment.typeName = in.string();
+		attachment.name = in.string();
+	}
 	readList(in, value.functionConstants, minFunctionConstantBytes);
 	readList(in, value.bindings, minBindingBytes);
 	readList(in, value.embeddedSamplers, minEmbeddedSamplerBytes);
@@ -569,6 +612,7 @@ void read(Reader& in, Iridium::FunctionInfo& value) {
 	}
 	readList(in, value.stageInterface, minStageInterfaceFieldBytes);
 	readList(in, value.threadgroupArguments, minThreadgroupArgumentBytes);
+	value.staticThreadgroupMemoryLength = in.size();
 	value.maxTotalThreadsPerThreadgroup = in.size();
 	if (in.boolean()) {
 		std::array<uint32_t, 6> ids;

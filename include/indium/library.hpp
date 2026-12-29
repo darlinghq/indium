@@ -456,6 +456,27 @@ namespace Indium {
 		std::optional<uint32_t> instanceIDPatchLocation;
 		std::optional<uint32_t> baseInstancePatchLocation;
 
+		struct ImageblockInfo {
+			uint32_t widthSpecializationID = 0;
+			uint32_t heightSpecializationID = 0;
+			uint32_t wordCountSpecializationID = 0;
+			size_t sampleLength = 0;
+			/** Bytes represented by one element of wordCountSpecializationID. Iridium uses four-byte words. */
+			size_t storageElementSize = 4;
+		};
+		std::optional<ImageblockInfo> imageblock;
+		bool implicitImageblock = false;
+		bool fragmentImageblock = false;
+		struct TileAttachmentInfo {
+			size_t attachment = 0;
+			size_t textureIndex = 0;
+			size_t offset = 0;
+			size_t size = 0;
+			std::string typeName;
+			std::string name;
+		};
+		std::vector<TileAttachmentInfo> tileAttachments;
+
 		/**
 		 * Every resource the function accesses, in either order. indium builds
 		 * the descriptor set layout for the function's stage from this list and
@@ -529,6 +550,8 @@ namespace Indium {
 		 * SpecIds distinct from each other and from the ids above, and not 0 to 2.
 		 */
 		std::vector<ThreadgroupArgumentInfo> threadgroupArguments;
+		/** Bytes of threadgroup storage declared by the function itself. */
+		size_t staticThreadgroupMemoryLength = 0;
 
 		/**
 		 * For a kernel only: the most threads a threadgroup of it may have, as its source declares it (MSL's

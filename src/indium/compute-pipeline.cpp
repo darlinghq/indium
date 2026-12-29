@@ -54,7 +54,7 @@ Indium::ComputePipelineVariant::~ComputePipelineVariant() {
 // the width of the SIMD-groups of Apple GPUs, which Metal code relies on
 static constexpr uint32_t simdgroupWidth = 32;
 
-Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr<PrivateDevice> device, const ComputePipelineDescriptor& descriptor):
+Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr<PrivateDevice> device, const ComputePipelineDescriptor& descriptor, bool tileFunction):
 	_privateDevice(device),
 	_descriptor(descriptor),
 	_descriptorSetLayouts(_privateDevice)
@@ -65,8 +65,20 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 	if (!functionInfo().resourceArrayUnavailableReason.empty()) {
 		throw std::invalid_argument(functionInfo().resourceArrayUnavailableReason);
 	}
+	if (functionInfo().implicitImageblock && !tileFunction) {
+		throw std::invalid_argument("Tile imageblocks require a tile render pipeline");
+	}
 	_descriptor.computeFunction = linkPipelineFunction(_privateDevice, _descriptor.computeFunction,
 		_descriptor.linkedFunctions, _descriptor.preloadedLibraries);
+	if (functionInfo().imageblock || tileFunction) {
+		auto function = std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction);
+		const auto& capabilities = function->library()->capabilities();
+		const auto& features = _privateDevice->shaderCapabilityFeatures();
+		if (!missingShaderCapabilities(capabilities, features).empty()) {
+			throw std::invalid_argument(formatPipelineCreationFailure(
+				tileFunction ? "tile render pipeline" : "explicit imageblock compute pipeline", capabilities, features));
+		}
+	}
 
 	if (_descriptor.stageInputDescriptor) {
 		// TODO
@@ -124,7 +136,7 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 	// where the width cannot be required, a SPIR-V 1.5 module, created without a required subgroup size or stage flags,
 	// runs at the default size
 	_threadExecutionWidth = _requireSimdgroupWidth ? simdgroupWidth : vk11Props.subgroupSize;
-	// Iridium does not report the threadgroup memory a kernel declares, so _staticThreadgroupMemoryLength stays 0
+	_staticThreadgroupMemoryLength = functionInfo().staticThreadgroupMemoryLength;
 
 	_descriptorSetLayouts.processFunction(std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction), 0);
 
@@ -160,7 +172,7 @@ size_t Indium::PrivateComputePipelineState::keptPipelineCount() {
 	return _variants.size();
 };
 
-std::shared_ptr<Indium::ComputePipelineVariant> Indium::PrivateComputePipelineState::createPipeline(Size threadsPerThreadgroup, const std::unordered_map<size_t, size_t>& threadgroupMemoryLengths, const std::optional<Size>& gridSize, const Region& stageInRegion) {
+std::shared_ptr<Indium::ComputePipelineVariant> Indium::PrivateComputePipelineState::createPipeline(Size threadsPerThreadgroup, const std::unordered_map<size_t, size_t>& threadgroupMemoryLengths, Size imageblockSize, const std::optional<Size>& gridSize, const Region& stageInRegion) {
 	VkPipeline pipeline = VK_NULL_HANDLE;
 
 	auto func = std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction);
@@ -174,6 +186,53 @@ std::shared_ptr<Indium::ComputePipelineVariant> Indium::PrivateComputePipelineSt
 		mapEntries[i].constantID = i;
 		mapEntries[i].offset = i * sizeof(uint32_t);
 		mapEntries[i].size = sizeof(uint32_t);
+	}
+
+	size_t threadgroupMemoryLength = _staticThreadgroupMemoryLength;
+	for (const auto& argument: func->functionInfo().threadgroupArguments) {
+		auto length = threadgroupMemoryLengths.find(argument.index);
+		auto value = length == threadgroupMemoryLengths.end() ? 0 : length->second;
+		if (value > SIZE_MAX - threadgroupMemoryLength) {
+			throw std::invalid_argument("Threadgroup memory length overflows size_t");
+		}
+		threadgroupMemoryLength += value;
+	}
+
+	if (auto imageblock = func->functionInfo().imageblock) {
+		if (!imageblockSize.width || !imageblockSize.height || imageblockSize.width > UINT32_MAX || imageblockSize.height > UINT32_MAX ||
+			imageblockSize.width > SIZE_MAX / imageblockSize.height ||
+			imageblockSize.width * imageblockSize.height > SIZE_MAX / imageblock->sampleLength) {
+			throw std::invalid_argument("Imageblock dimensions exceed maxThreadgroupMemoryLength");
+		}
+		auto imageblockMemoryLength = imageblockSize.width * imageblockSize.height * imageblock->sampleLength;
+		if (imageblockMemoryLength > SIZE_MAX - 3) {
+			throw std::invalid_argument("Imageblock storage length overflows size_t");
+		}
+		auto roundedImageblockMemoryLength = (imageblockMemoryLength + 3) & ~size_t { 3 };
+		if (roundedImageblockMemoryLength > SIZE_MAX - threadgroupMemoryLength ||
+			roundedImageblockMemoryLength + threadgroupMemoryLength > _privateDevice->maxThreadgroupMemoryLength()) {
+			throw std::invalid_argument("Imageblock and threadgroup memory exceed maxThreadgroupMemoryLength");
+		}
+		if (!imageblock->storageElementSize || imageblockMemoryLength > SIZE_MAX - (imageblock->storageElementSize - 1)) {
+			throw std::invalid_argument("Imageblock storage length overflows size_t");
+		}
+		auto imageblockStorageElements = (imageblockMemoryLength + imageblock->storageElementSize - 1)
+			/ imageblock->storageElementSize;
+		if (imageblockStorageElements > UINT32_MAX) {
+			throw std::invalid_argument("Imageblock storage exceeds the specialization constant range");
+		}
+		const uint32_t values[] = {
+			static_cast<uint32_t>(imageblockSize.width),
+			static_cast<uint32_t>(imageblockSize.height),
+			static_cast<uint32_t>(imageblockStorageElements),
+		};
+		const uint32_t ids[] = { imageblock->widthSpecializationID, imageblock->heightSpecializationID, imageblock->wordCountSpecializationID };
+		for (size_t i = 0; i < 3; ++i) {
+			mapEntries.push_back({ ids[i], static_cast<uint32_t>(specializationData.size() * sizeof(uint32_t)), sizeof(uint32_t) });
+			specializationData.push_back(values[i]);
+		}
+	} else if (threadgroupMemoryLength > _privateDevice->maxThreadgroupMemoryLength()) {
+		throw std::invalid_argument("Threadgroup memory exceeds maxThreadgroupMemoryLength");
 	}
 
 	if (gridSize) {
@@ -319,12 +378,32 @@ const Indium::FunctionInfo& Indium::PrivateComputePipelineState::functionInfo() 
 	return std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction)->functionInfo();
 };
 
+VkFormatFeatureFlags2 Indium::PrivateComputePipelineState::imageblockStorageFormatRequirements() const {
+	if (!functionInfo().imageblock) return 0;
+	auto function = std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction);
+	const auto& capabilities = function->library()->capabilities();
+	VkFormatFeatureFlags2 required = 0;
+	if (capabilities.count(SpirvCapability::StorageImageReadWithoutFormat)) {
+		required |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+	}
+	if (capabilities.count(SpirvCapability::StorageImageWriteWithoutFormat)) {
+		required |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+	}
+	return required;
+}
+
 std::shared_ptr<Indium::Device> Indium::PrivateComputePipelineState::device() {
 	return _privateDevice;
 };
 
 size_t Indium::PrivateComputePipelineState::imageblockMemoryLength(Size dimensions) {
-	throw std::runtime_error("TODO");
+	auto imageblock = functionInfo().imageblock;
+	if (!imageblock) return 0;
+	if (!dimensions.width || !dimensions.height) return 0;
+	if (dimensions.width > SIZE_MAX / dimensions.height || dimensions.width * dimensions.height > SIZE_MAX / imageblock->sampleLength) {
+		throw std::overflow_error("Imageblock memory length overflows size_t");
+	}
+	return dimensions.width * dimensions.height * imageblock->sampleLength;
 };
 
 std::shared_ptr<Indium::FunctionHandle> Indium::PrivateComputePipelineState::functionHandle(std::shared_ptr<Function> function) {

@@ -20,6 +20,8 @@ namespace Indium {
 	class ConcreteTexture;
 	class DMABufImage;
 
+	VkFormat unormSiblingOfSrgb(VkFormat format);
+
 	/**
 	 * An abstract base class for Indium textures.
 	 *
@@ -119,6 +121,9 @@ namespace Indium {
 
 		/** The Vulkan format `storageImageView()` has. */
 		virtual VkFormat storageImageFormat();
+		VkFormatFeatureFlags2 storageImageFormatFeatures();
+
+		void requireFormatlessStorageAccess(VkFormatFeatureFlags2 required);
 
 		/**
 		 * Whether the texture has an sRGB pixel format and a shader writes it through `storageImageView()`, which
@@ -436,8 +441,7 @@ namespace Indium {
 		bool _shadow = false;
 		// The memory of the image is an imported DMA-BUF, which other users of the buffer read and write directly.
 		bool _imported = false;
-		// The image is laid out linearly: its memory is shared with a buffer or a DMA-BUF.
-		bool _linearImage = false;
+		VkImageTiling _imageTiling = VK_IMAGE_TILING_OPTIMAL;
 		std::unique_ptr<PeerTextureAdmission> _peerAdmission;
 		std::unique_ptr<DMABufImage> _peerExport;
 		HazardTrackingMode _hazardTrackingMode = HazardTrackingMode::HazardTrackingModeTracked;
@@ -456,7 +460,8 @@ namespace Indium {
 		};
 
 		bool isVulkanPeerImage() const { return !!_peerAdmission; }
-		bool hasLinearImage() const { return _linearImage; }
+		bool hasLinearImage() const { return _imageTiling != VK_IMAGE_TILING_OPTIMAL; }
+		VkImageTiling imageTiling() const { return _imageTiling; }
 		PeerTextureAdmission& peerAdmission() const { return *_peerAdmission; }
 		// The backing and its borrowed fd live as long as this root texture. A
 		// transport must obtain its own descriptor before releasing the texture.

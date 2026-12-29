@@ -7,7 +7,9 @@
 #include <iridium/bits.hpp>
 #include <iridium/spirv.hpp>
 #include <iridium/translation-budget.hpp>
+#include <iridium/pixel-formats.hpp>
 #include <iridium/dynamic-llvm.hpp>
+#include <iridium/tile-image-access.hpp>
 
 #include <llvm-c/BitReader.h>
 #include <llvm/Config/llvm-config.h>
@@ -2052,7 +2054,7 @@ public:
 	}
 };
 
-static void keepReinterpretedStorageAsWords(LLVMModuleRef module, LLVMValueRef function);
+static void keepReinterpretedStorageAsWords(LLVMModuleRef module, LLVMValueRef function, LLVMValueRef imageblock);
 
 Iridium::AIR::Function::Function(Type type, const std::string& name, const void* bitcode, size_t bitcodeSize, const LinkContext* link):
 	_name(name),
@@ -2104,6 +2106,7 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 			prepareCallsForInlining(moduleRef, kernel);
 		}
 	}
+	lowerImageblock();
 
 	// SPIR-V requires structured control flow, while AIR may contain any reducible CFG and keeps local
 	// aggregates in memory. Promote locals to SSA values and give every selection and loop its own merge
@@ -2138,7 +2141,7 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 	if (!_function) {
 		throw std::runtime_error("Function not found in LLVM module: " + _name);
 	}
-	keepReinterpretedStorageAsWords(_module.get(), _function);
+	keepReinterpretedStorageAsWords(_module.get(), _function, _imageblock.global);
 
 	bindProgramScopeResources();
 	// once: it would take the elements its own stores extract for thread_elements()
@@ -3294,6 +3297,14 @@ public:
 		DynamicLLVM::LLVMDisposeBuilder(_builder);
 	}
 
+	void placeImageblock(LLVMValueRef global) {
+		_words = global;
+		_wordsType = nullptr;
+		_builder = DynamicLLVM::LLVMCreateBuilderInContext(_context);
+		convertUses(global, number(0, _int64));
+		DynamicLLVM::LLVMDisposeBuilder(_builder);
+	}
+
 	// Chooses what a kernel's threadgroup memory argument is an array of, and moves its uses to `global`, a variable in
 	// threadgroup memory that stands for it. The argument is a bare address: how the function reaches the memory says what
 	// it holds. An element type that every use agrees with is kept. Otherwise the memory is an array of the narrowest
@@ -3812,9 +3823,15 @@ private:
 			switch (opcodeOf(user)) {
 				case LLVMGetElementPtr:
 					convertUses(user, offsetOf(user, offset));
+					if (DynamicLLVM::LLVMGetFirstUse(user)) {
+						instruction = false;
+					}
 					break;
 				case LLVMBitCast:
 					convertUses(user, offset);
+					if (DynamicLLVM::LLVMGetFirstUse(user)) {
+						instruction = false;
+					}
 					break;
 				case LLVMLoad:
 					convertLoad(user, offset);
@@ -3827,6 +3844,14 @@ private:
 						// it stays, and works on the word itself
 						DynamicLLVM::LLVMSetOperand(user, 0, wordAt(offset));
 						instruction = false;
+					} else if (opcodeOf(user) == LLVMCall) {
+						auto callee = DynamicLLVM::LLVMGetCalledValue(user);
+						size_t length = 0;
+						auto name = callee ? DynamicLLVM::LLVMGetValueName2(callee, &length) : nullptr;
+						static constexpr std::string_view slicePrefix = "air.write_imageblock_slice_to_texture_";
+						if (name && std::string_view(name, length).substr(0, slicePrefix.size()) == slicePrefix) {
+							instruction = false;
+						}
 					}
 					// anything else is a lifetime marker
 					break;
@@ -3914,8 +3939,12 @@ private:
 	}
 };
 
-static void keepReinterpretedStorageAsWords(LLVMModuleRef module, LLVMValueRef function) {
-	StorageAsWords(module).run(function);
+static void keepReinterpretedStorageAsWords(LLVMModuleRef module, LLVMValueRef function, LLVMValueRef imageblock) {
+	StorageAsWords storage(module);
+	storage.run(function);
+	if (imageblock) {
+		storage.placeImageblock(imageblock);
+	}
 }
 
 // The type of the elements of a buffer or threadgroup memory argument, by the name of the type in its description; nullptr
@@ -3949,6 +3978,517 @@ static LLVMTypeRef declaredElementType(LLVMModuleRef module, LLVMValueRef parame
 		}
 	}
 	return DynamicLLVM::LLVMGetTypeByName(module, ("struct." + std::string(name)).c_str());
+}
+
+static std::vector<Iridium::StructMemberInfo> airStructMembers(LLVMValueRef node);
+
+static size_t imageblockMemberOffset(LLVMValueRef value, LLVMTargetDataRef dataLayout, size_t elementSize) {
+	int64_t offset = 0;
+	auto addOffset = [&](int64_t index, uint64_t stride) {
+		int64_t step;
+		if (stride > INT64_MAX || __builtin_mul_overflow(index, static_cast<int64_t>(stride), &step)
+			|| __builtin_add_overflow(offset, step, &offset)) {
+			throw ImpossibleResultID("explicit imageblock slice member offset overflows");
+		}
+	};
+	for (;;) {
+		if (DynamicLLVM::LLVMGetValueKind(value) != LLVMInstructionValueKind) {
+			throw ImpossibleResultID("explicit imageblock slice pointer does not come from imageblock data()");
+		}
+		auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(value);
+		if (opcode == LLVMCall) {
+			size_t length = 0;
+			auto called = DynamicLLVM::LLVMGetValueName2(DynamicLLVM::LLVMGetCalledValue(value), &length);
+			if (!called || std::string_view(called, length) != "air.imageblock_data") {
+				throw ImpossibleResultID("explicit imageblock slice pointer does not come from imageblock data()");
+			}
+			break;
+		}
+		if (opcode == LLVMPHI || opcode == LLVMSelect) {
+			throw ImpossibleResultID("explicit imageblock slice pointer through phi or select is unsupported");
+		}
+		if (opcode == LLVMBitCast || opcode == LLVMAddrSpaceCast) {
+			value = DynamicLLVM::LLVMGetOperand(value, 0);
+			continue;
+		}
+		if (opcode != LLVMGetElementPtr) {
+			throw ImpossibleResultID("explicit imageblock slice pointer has an unsupported operation");
+		}
+		auto type = DynamicLLVM::LLVMGetGEPSourceElementType(value);
+		for (unsigned i = 1; i < DynamicLLVM::LLVMGetNumOperands(value); ++i) {
+			auto index = DynamicLLVM::LLVMGetOperand(value, i);
+			if (!DynamicLLVM::LLVMIsAConstantInt(index)) {
+				throw ImpossibleResultID("explicit imageblock slice member offset is not constant");
+			}
+			if (DynamicLLVM::LLVMGetIntTypeWidth(DynamicLLVM::LLVMTypeOf(index)) > 64) {
+				throw ImpossibleResultID("explicit imageblock slice member index is wider than 64 bits");
+			}
+			auto step = DynamicLLVM::LLVMConstIntGetSExtValue(index);
+			if (i == 1) {
+				addOffset(step, DynamicLLVM::LLVMABISizeOfType(dataLayout, type));
+				continue;
+			}
+			switch (DynamicLLVM::LLVMGetTypeKind(type)) {
+				case LLVMStructTypeKind: {
+					if (step < 0 || static_cast<uint64_t>(step) >= DynamicLLVM::LLVMCountStructElementTypes(type)) {
+						throw ImpossibleResultID("explicit imageblock slice member index is out of range");
+					}
+					addOffset(1, DynamicLLVM::LLVMOffsetOfElement(dataLayout, type, static_cast<unsigned>(step)));
+					type = DynamicLLVM::LLVMStructGetTypeAtIndex(type, static_cast<unsigned>(step));
+					break;
+				}
+				case LLVMArrayTypeKind:
+				case LLVMVectorTypeKind:
+					type = DynamicLLVM::LLVMGetElementType(type);
+					addOffset(step, DynamicLLVM::LLVMABISizeOfType(dataLayout, type));
+					break;
+				default:
+					throw ImpossibleResultID("explicit imageblock slice pointer indexes a non-aggregate value");
+			}
+		}
+		value = DynamicLLVM::LLVMGetOperand(value, 0);
+	}
+	if (offset < 0 || static_cast<size_t>(offset) >= elementSize) {
+		throw ImpossibleResultID("explicit imageblock slice member offset is outside the element");
+	}
+	return static_cast<size_t>(offset);
+}
+
+static constexpr std::string_view pixelSrgbUnpack = "air.unpack.srgba8unorm.";
+static constexpr std::string_view srgbUnpack = "air.unpack.unorm4x8.srgb.";
+
+// Replaces explicit imageblock data pointers with addresses in one workgroup array. The array's
+// dispatch-sized SPIR-V type is declared in analyze().
+void Iridium::AIR::Function::lowerImageblock() {
+	auto module = _module.get();
+	LLVMValueRef parameters = nullptr;
+	std::vector<LLVMValueRef> entries(DynamicLLVM::LLVMGetNamedMetadataNumOperands(module, "air.kernel"));
+	DynamicLLVM::LLVMGetNamedMetadataOperands(module, "air.kernel", entries.data());
+	for (auto entry: entries) {
+		std::vector<LLVMValueRef> info(DynamicLLVM::LLVMGetMDNodeNumOperands(entry));
+		DynamicLLVM::LLVMGetMDNodeOperands(entry, info.data());
+		if (info.size() >= 3 && info[0] && info[2]) {
+			size_t length = 0;
+			auto name = DynamicLLVM::LLVMGetValueName2(info[0], &length);
+			if (name && std::string_view(name, length) == _name) {
+				parameters = info[2];
+				break;
+			}
+		}
+	}
+	if (!parameters) {
+		return;
+	}
+
+	std::vector<LLVMValueRef> descriptions(DynamicLLVM::LLVMGetMDNodeNumOperands(parameters));
+	DynamicLLVM::LLVMGetMDNodeOperands(parameters, descriptions.data());
+	std::vector<StructMemberInfo> members;
+	for (auto description: descriptions) {
+		auto info = airParameterOperands(description);
+		if (airParameterKind(info) != "air.imageblock") {
+			continue;
+		}
+		auto layout = info.size() > 2 && info[2] && DynamicLLVM::LLVMIsAMDString(info[2])
+			? llvmMDStringToStringView(info[2]) : std::string_view();
+		if (layout != "explicit") {
+			_implicitImageblock = true;
+			_implicitImageblockDescription = description;
+			continue;
+		}
+		auto size = findAIMDValue(description, "air.imageblock_data_size");
+		if (!size || !DynamicLLVM::LLVMIsAConstantInt(size)) {
+			throw ImpossibleResultID("explicit imageblock has no data size");
+		}
+		size_t elementSize = DynamicLLVM::LLVMConstIntGetZExtValue(size);
+		if (elementSize == 0) {
+			throw ImpossibleResultID("explicit imageblock data size is zero");
+		}
+		if (_imageblock.elementSize && _imageblock.elementSize != elementSize) {
+			throw ImpossibleResultID("kernel declares explicit imageblocks with different data sizes");
+		}
+		_imageblock.elementSize = elementSize;
+		if (auto layout = findAIMDValue(description, "air.struct_type_info"); layout && !DynamicLLVM::LLVMIsAMDString(layout)) {
+			auto fields = airStructMembers(layout);
+			members.insert(members.end(), fields.begin(), fields.end());
+		}
+	}
+	if (!_imageblock.elementSize) {
+		return;
+	}
+
+	auto context = DynamicLLVM::LLVMGetModuleContext(module);
+	auto i16 = DynamicLLVM::LLVMIntTypeInContext(context, 16);
+	auto i32 = DynamicLLVM::LLVMInt32TypeInContext(context);
+	auto byteType = DynamicLLVM::LLVMIntTypeInContext(context, 8);
+	_imageblock.global = DynamicLLVM::LLVMAddGlobalInAddressSpace(module, byteType, "", 4);
+	auto width = DynamicLLVM::LLVMGetNamedFunction(module, "air.get_imageblock_width");
+	if (!width) {
+		auto widthType = DynamicLLVM::LLVMFunctionType(i16, nullptr, 0, false);
+		width = DynamicLLVM::LLVMAddFunction(module, "air.get_imageblock_width", widthType);
+	}
+	auto height = DynamicLLVM::LLVMGetNamedFunction(module, "air.get_imageblock_height");
+	if (!height) {
+		auto heightType = DynamicLLVM::LLVMFunctionType(i16, nullptr, 0, false);
+		height = DynamicLLVM::LLVMAddFunction(module, "air.get_imageblock_height", heightType);
+	}
+
+	auto dataLayout = DynamicLLVM::LLVMGetModuleDataLayout(module);
+	const auto srgbMemberLoad = [&](LLVMValueRef value) {
+		if (DynamicLLVM::LLVMGetValueKind(value) != LLVMInstructionValueKind
+			|| DynamicLLVM::LLVMGetInstructionOpcode(value) != LLVMLoad) return false;
+		try {
+			auto offset = imageblockMemberOffset(DynamicLLVM::LLVMGetOperand(value, 0), dataLayout, _imageblock.elementSize);
+			return std::any_of(members.begin(), members.end(), [&](const StructMemberInfo& member) {
+				return member.offset == offset && std::string_view(member.typeName).substr(0, 12) == "srgba8unorm<";
+			});
+		} catch (const ImpossibleResultID&) {
+			return false;
+		}
+	};
+	const auto unpackPixel = [&](LLVMTypeRef functionType, const std::string& name) {
+		auto function = DynamicLLVM::LLVMGetNamedFunction(module, name.c_str());
+		return function ? function : DynamicLLVM::LLVMAddFunction(module, name.c_str(), functionType);
+	};
+	std::vector<LLVMValueRef> calls;
+	// QUIRK: the slice ABI passes a cell pointer, but the operation reads a member plane.
+	// Evidence: ibshared shares that pointer with ordinary cell access. Test: explicit-imageblock.
+	constexpr std::string_view slicePrefix = "air.write_imageblock_slice_to_texture_";
+	std::vector<LLVMValueRef> slices;
+	for (auto function = DynamicLLVM::LLVMGetFirstFunction(module); function; function = DynamicLLVM::LLVMGetNextFunction(function)) {
+		for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+			for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+				if (DynamicLLVM::LLVMGetInstructionOpcode(inst) != LLVMCall) continue;
+				size_t length = 0;
+				auto called = DynamicLLVM::LLVMGetValueName2(DynamicLLVM::LLVMGetCalledValue(inst), &length);
+				if (!called) continue;
+				auto name = std::string_view(called, length);
+				// QUIRK: the sRGB pixel load and the ordinary unpack builtin share an AIR name.
+				// Evidence: ibtypes compiler layout and calls. Test: explicit-imageblock-ibtypes.
+				if (name.substr(0, srgbUnpack.size()) == srgbUnpack && DynamicLLVM::LLVMGetNumArgOperands(inst) == 1
+					&& srgbMemberLoad(DynamicLLVM::LLVMGetOperand(inst, 0))) {
+					auto builtin = DynamicLLVM::LLVMGetCalledValue(inst);
+					auto pixelName = std::string(pixelSrgbUnpack) + std::string(name.substr(srgbUnpack.size()));
+					auto function = unpackPixel(DynamicLLVM::LLVMGlobalGetValueType(builtin), pixelName);
+					DynamicLLVM::LLVMSetOperand(inst, DynamicLLVM::LLVMGetNumOperands(inst) - 1, function);
+				}
+				if (name == "air.imageblock_data") calls.push_back(inst);
+				if (name.substr(0, slicePrefix.size()) == slicePrefix) slices.push_back(inst);
+			}
+		}
+	}
+	auto builder = DynamicLLVM::LLVMCreateBuilderInContext(context);
+	auto disposeBuilder = [](LLVMBuilderRef value) { DynamicLLVM::LLVMDisposeBuilder(value); };
+	std::unique_ptr<std::remove_pointer_t<LLVMBuilderRef>, decltype(disposeBuilder)> builderOwner(builder, disposeBuilder);
+	std::unordered_map<LLVMValueRef, size_t> memberOffsets;
+	for (auto slice: slices) {
+		if (DynamicLLVM::LLVMGetNumArgOperands(slice) < 6) {
+			throw ImpossibleResultID("explicit imageblock slice write has too few arguments");
+		}
+		auto value = DynamicLLVM::LLVMGetOperand(slice, 1);
+		auto offset = imageblockMemberOffset(value, dataLayout, _imageblock.elementSize);
+		DynamicLLVM::LLVMPositionBuilderBefore(builder, slice);
+		LLVMValueRef plane = _imageblock.global;
+		if (offset != 0) {
+			auto byteOffset = DynamicLLVM::LLVMConstInt(DynamicLLVM::LLVMInt64TypeInContext(context), static_cast<uint64_t>(offset), false);
+			plane = DynamicLLVM::LLVMBuildGEP2(builder, byteType, _imageblock.global, &byteOffset, 1, "");
+		}
+		if (DynamicLLVM::LLVMTypeOf(plane) != DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(slice, 1))) {
+			throw ImpossibleResultID("explicit imageblock slice member pointer has the wrong address space");
+		}
+		DynamicLLVM::LLVMSetOperand(slice, 1, plane);
+		memberOffsets.emplace(slice, static_cast<size_t>(offset));
+	}
+	for (auto call: calls) {
+		if (DynamicLLVM::LLVMGetNumArgOperands(call) < 3) {
+			throw ImpossibleResultID("air.imageblock_data has too few arguments");
+		}
+		for (unsigned argument: { 1u, 2u }) {
+			auto value = DynamicLLVM::LLVMGetOperand(call, argument);
+			if (!DynamicLLVM::LLVMIsAConstantInt(value) || DynamicLLVM::LLVMConstIntGetZExtValue(value) != 0) {
+				throw ImpossibleResultID("multisample explicit imageblocks are not supported");
+			}
+		}
+		DynamicLLVM::LLVMPositionBuilderBefore(builder, call);
+		auto coordinate = DynamicLLVM::LLVMGetOperand(call, 0);
+		auto zero = DynamicLLVM::LLVMConstInt(i32, 0, false);
+		auto one = DynamicLLVM::LLVMConstInt(i32, 1, false);
+		auto x = DynamicLLVM::LLVMBuildZExt(builder, DynamicLLVM::LLVMBuildExtractElement(builder, coordinate, zero, ""), i32, "");
+		auto y = DynamicLLVM::LLVMBuildZExt(builder, DynamicLLVM::LLVMBuildExtractElement(builder, coordinate, one, ""), i32, "");
+		auto imageblockWidth16 = DynamicLLVM::LLVMBuildCall2(builder, DynamicLLVM::LLVMGlobalGetValueType(width), width, nullptr, 0, "");
+		auto imageblockWidth = DynamicLLVM::LLVMBuildZExt(builder, imageblockWidth16, i32, "");
+		auto cell = DynamicLLVM::LLVMBuildAdd(builder, DynamicLLVM::LLVMBuildMul(builder, y, imageblockWidth, ""), x, "");
+		auto byteOffset = DynamicLLVM::LLVMBuildMul(builder, cell,
+			DynamicLLVM::LLVMConstInt(i32, _imageblock.elementSize, false), "");
+		auto pointer = DynamicLLVM::LLVMBuildGEP2(builder, byteType, _imageblock.global, &byteOffset, 1, "");
+		DynamicLLVM::LLVMReplaceAllUsesWith(call, pointer);
+		DynamicLLVM::LLVMInstructionEraseFromParent(call);
+	}
+
+	for (auto call: slices) {
+		size_t length = 0;
+		auto sliceFunction = DynamicLLVM::LLVMGetCalledValue(call);
+		auto rawName = DynamicLLVM::LLVMGetValueName2(sliceFunction, &length);
+		auto name = rawName ? std::string_view(rawName, length) : std::string_view();
+		auto suffix = name.substr(slicePrefix.size());
+		if (suffix.substr(0, 5) == "2d_ms") {
+			throw ImpossibleResultID("multisampled explicit imageblock slice destinations are not supported");
+		}
+		enum class TextureKind { D1, D1Array, D2, D2Array, D3, Cube };
+		TextureKind textureKind;
+		std::string textureClass;
+		auto takeClass = [&](std::string_view spelling, TextureKind kind, const char* airClass) {
+			if (suffix.substr(0, spelling.size()) != spelling || suffix.size() <= spelling.size()
+				|| suffix[spelling.size()] != '.') return false;
+			textureKind = kind;
+			textureClass = airClass;
+			suffix.remove_prefix(spelling.size());
+			return true;
+		};
+		if (!takeClass("1d_array", TextureKind::D1Array, "texture_1d_array")
+			&& !takeClass("2d_array", TextureKind::D2Array, "texture_2d_array")
+			&& !takeClass("1d", TextureKind::D1, "texture_1d")
+			&& !takeClass("2d", TextureKind::D2, "texture_2d")
+			&& !takeClass("3d", TextureKind::D3, "texture_3d")
+			&& !takeClass("cube", TextureKind::Cube, "texture_cube")) {
+			throw ImpossibleResultID("unsupported explicit imageblock slice texture type");
+		}
+		bool extraCoordinate = textureKind == TextureKind::D1Array || textureKind == TextureKind::D2Array
+			|| textureKind == TextureKind::Cube;
+		if (DynamicLLVM::LLVMGetNumArgOperands(call) != (extraCoordinate ? 10 : 9)) {
+			throw ImpossibleResultID("explicit imageblock slice write has an unsupported argument count");
+		}
+		const unsigned dimensions = textureKind == TextureKind::D1 || textureKind == TextureKind::D1Array ? 1
+			: textureKind == TextureKind::D3 ? 3 : 2;
+		auto destinationType = dimensions == 1 ? i32 : DynamicLLVM::LLVMVectorType(i32, dimensions);
+		auto coordinateType = DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(call, 5));
+		auto coordinateToken = airTypeToken(coordinateType);
+		auto shortType = dimensions == 1 ? i16 : DynamicLLVM::LLVMVectorType(i16, dimensions);
+		const bool shortCoordinates = coordinateType == shortType;
+		if (!shortCoordinates && coordinateType != destinationType) {
+			throw ImpossibleResultID("explicit imageblock slice has an unsupported destination coordinate type " + coordinateToken);
+		}
+		if (extraCoordinate && DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(call, 6)) != i16
+			&& DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(call, 6)) != i32) {
+			throw ImpossibleResultID("explicit imageblock slice layer or face must be i16 or i32");
+		}
+		// QUIRK: a final i16 denotes an integer member. The coordinate width is in the operand.
+		// Evidence: s_ushort and s_short compiler fixtures. Test: explicit-imageblock.
+		auto elementToken = suffix.substr(suffix.rfind('.') + 1);
+		auto pixel = findPixelFormat(elementToken);
+		unsigned componentCount = pixel ? pixel->channels : 1;
+		LLVMTypeRef scalarType = nullptr;
+		auto memberOffset = memberOffsets.at(call);
+		if (pixel) {
+			for (const auto& member: members) {
+				if (member.offset != memberOffset ||
+					member.typeName.compare(0, pixel->name.size(), pixel->name) != 0) continue;
+				auto aluType = std::string_view(member.typeName).substr(pixel->name.size());
+				auto type = aluType.substr(0, 5) == "<half" ? DynamicLLVM::LLVMHalfTypeInContext(context)
+					: aluType.substr(0, 6) == "<float" ? DynamicLLVM::LLVMFloatTypeInContext(context) : nullptr;
+				if (scalarType && scalarType != type) {
+					throw ImpossibleResultID("explicit imageblock slice has ambiguous pixel data type metadata");
+				}
+				scalarType = type;
+			}
+			if (!scalarType) {
+				throw ImpossibleResultID("explicit imageblock slice has no ALU type for pixel data type " + std::string(pixel->name));
+			}
+		} else {
+			if (elementToken.size() > 2 && elementToken[0] == 'v') {
+				if (elementToken[1] != '2' && elementToken[1] != '4') {
+					throw ImpossibleResultID("explicit imageblock slice member must be a scalar, 2-vector or 4-vector");
+				}
+				componentCount = elementToken[1] - '0';
+				elementToken.remove_prefix(2);
+			}
+			if (elementToken == "f16") scalarType = DynamicLLVM::LLVMHalfTypeInContext(context);
+			if (elementToken == "f32") scalarType = DynamicLLVM::LLVMFloatTypeInContext(context);
+			if (elementToken == "i16") scalarType = i16;
+			if (elementToken == "i32") scalarType = i32;
+			if (!scalarType) {
+				throw ImpossibleResultID("unsupported explicit imageblock slice member type " + std::string(elementToken));
+			}
+		}
+		auto valueType = componentCount == 1 ? scalarType : DynamicLLVM::LLVMVectorType(scalarType, componentCount);
+		auto storageType = pixel ? DynamicLLVM::LLVMIntTypeInContext(context, pixel->wordBits) : valueType;
+		if (DynamicLLVM::LLVMABISizeOfType(dataLayout, storageType) > _imageblock.elementSize - memberOffset) {
+			throw ImpossibleResultID("explicit imageblock slice member extends outside the element");
+		}
+		auto typeToken = airTypeToken(valueType);
+		auto writeName = std::string("air.write_") + textureClass + "." + typeToken;
+		auto writeFunction = DynamicLLVM::LLVMGetNamedFunction(module, writeName.c_str());
+		if (!writeFunction) {
+			std::vector<LLVMTypeRef> writeParameters { DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(call, 0)), destinationType };
+			if (extraCoordinate) writeParameters.push_back(i32);
+			writeParameters.insert(writeParameters.end(), { valueType, i32, i32 });
+			auto writeType = DynamicLLVM::LLVMFunctionType(DynamicLLVM::LLVMGetReturnType(DynamicLLVM::LLVMGlobalGetValueType(sliceFunction)),
+				writeParameters.data(), static_cast<unsigned>(writeParameters.size()), false);
+			writeFunction = DynamicLLVM::LLVMAddFunction(module, writeName.c_str(), writeType);
+		}
+
+		auto helperType = DynamicLLVM::LLVMGlobalGetValueType(sliceFunction);
+		auto helperName = std::string("__iridium_write_imageblock_slice_") + textureClass + "_" + typeToken;
+		auto helper = DynamicLLVM::LLVMAddFunction(module, helperName.c_str(), helperType);
+		auto textureType = DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(call, 0));
+		auto sizeQuery = [&](const std::string& queryName, bool takesLevel) {
+			auto function = DynamicLLVM::LLVMGetNamedFunction(module, queryName.c_str());
+			if (function) return function;
+			std::vector<LLVMTypeRef> parameters { textureType };
+			if (takesLevel) parameters.push_back(i32);
+			auto functionType = DynamicLLVM::LLVMFunctionType(i32, parameters.data(),
+				static_cast<unsigned>(parameters.size()), false);
+			return DynamicLLVM::LLVMAddFunction(module, queryName.c_str(), functionType);
+		};
+		auto getWidth = sizeQuery(std::string("air.get_width_") + textureClass, true);
+		auto getHeight = textureKind == TextureKind::D1 || textureKind == TextureKind::D1Array ? nullptr
+			: sizeQuery(std::string("air.get_height_") + textureClass, true);
+		auto getDepth = textureKind == TextureKind::D3 ? sizeQuery("air.get_depth_texture_3d", true) : nullptr;
+		auto getArraySize = textureKind == TextureKind::D1Array || textureKind == TextureKind::D2Array
+			? sizeQuery(std::string("air.get_array_size_") + textureClass, false) : nullptr;
+		auto alwaysInline = DynamicLLVM::LLVMGetEnumAttributeKindForName("alwaysinline", 12);
+		DynamicLLVM::LLVMAddAttributeAtIndex(helper, LLVMAttributeFunctionIndex,
+			DynamicLLVM::LLVMCreateEnumAttribute(context, alwaysInline, 0));
+		auto entry = DynamicLLVM::LLVMAppendBasicBlockInContext(context, helper, "entry");
+		auto header = DynamicLLVM::LLVMAppendBasicBlockInContext(context, helper, "header");
+		auto body = DynamicLLVM::LLVMAppendBasicBlockInContext(context, helper, "body");
+		auto write = DynamicLLVM::LLVMAppendBasicBlockInContext(context, helper, "write");
+		auto nextBlock = DynamicLLVM::LLVMAppendBasicBlockInContext(context, helper, "next");
+		auto done = DynamicLLVM::LLVMAppendBasicBlockInContext(context, helper, "done");
+
+		DynamicLLVM::LLVMPositionBuilderAtEnd(builder, entry);
+		DynamicLLVM::LLVMBuildBr(builder, header);
+		DynamicLLVM::LLVMPositionBuilderAtEnd(builder, header);
+		auto index = DynamicLLVM::LLVMBuildPhi(builder, i32, "index");
+		auto zero32 = DynamicLLVM::LLVMConstInt(i32, 0, false);
+		auto one32 = DynamicLLVM::LLVMConstInt(i32, 1, false);
+		auto imageblockWidth16 = DynamicLLVM::LLVMBuildCall2(builder, DynamicLLVM::LLVMGlobalGetValueType(width), width, nullptr, 0, "");
+		auto imageblockHeight16 = DynamicLLVM::LLVMBuildCall2(builder, DynamicLLVM::LLVMGlobalGetValueType(height), height, nullptr, 0, "");
+		auto imageblockWidth = DynamicLLVM::LLVMBuildZExt(builder, imageblockWidth16, i32, "");
+		auto imageblockHeight = DynamicLLVM::LLVMBuildZExt(builder, imageblockHeight16, i32, "");
+		auto sourceCoordinateType = DynamicLLVM::LLVMVectorType(i32, 2);
+		auto zeroCoordinate = DynamicLLVM::LLVMConstNull(sourceCoordinateType);
+		auto fullExtent = DynamicLLVM::LLVMGetUndef(sourceCoordinateType);
+		fullExtent = DynamicLLVM::LLVMBuildInsertElement(builder, fullExtent, imageblockWidth, zero32, "");
+		fullExtent = DynamicLLVM::LLVMBuildInsertElement(builder, fullExtent, imageblockHeight, one32, "");
+		auto sourceOrigin = DynamicLLVM::LLVMBuildZExt(builder, DynamicLLVM::LLVMGetParam(helper, 3), sourceCoordinateType, "");
+		auto sourceExtent = DynamicLLVM::LLVMBuildZExt(builder, DynamicLLVM::LLVMGetParam(helper, 4), sourceCoordinateType, "");
+		sourceOrigin = DynamicLLVM::LLVMBuildSelect(builder, DynamicLLVM::LLVMGetParam(helper, 2), sourceOrigin, zeroCoordinate, "");
+		sourceExtent = DynamicLLVM::LLVMBuildSelect(builder, DynamicLLVM::LLVMGetParam(helper, 2), sourceExtent, fullExtent, "");
+		auto extentWidth = DynamicLLVM::LLVMBuildExtractElement(builder, sourceExtent, zero32, "");
+		auto extentHeight = DynamicLLVM::LLVMBuildExtractElement(builder, sourceExtent, one32, "");
+		auto count = DynamicLLVM::LLVMBuildMul(builder, extentWidth, extentHeight, "");
+		auto inside = DynamicLLVM::LLVMBuildICmp(builder, LLVMIntULT, index, count, "");
+		DynamicLLVM::LLVMBuildCondBr(builder, inside, body, done);
+
+		DynamicLLVM::LLVMPositionBuilderAtEnd(builder, body);
+		auto x = DynamicLLVM::LLVMBuildURem(builder, index, extentWidth, "");
+		auto y = DynamicLLVM::LLVMBuildUDiv(builder, index, extentWidth, "");
+		LLVMValueRef coordinate = index;
+		if (dimensions != 1) {
+			coordinate = DynamicLLVM::LLVMGetUndef(destinationType);
+			coordinate = DynamicLLVM::LLVMBuildInsertElement(builder, coordinate, x, zero32, "");
+			coordinate = DynamicLLVM::LLVMBuildInsertElement(builder, coordinate, y, one32, "");
+			if (dimensions == 3) {
+				coordinate = DynamicLLVM::LLVMBuildInsertElement(builder, coordinate, zero32,
+					DynamicLLVM::LLVMConstInt(i32, 2, false), "");
+			}
+		}
+		auto destinationOrigin = DynamicLLVM::LLVMGetParam(helper, 5);
+		if (shortCoordinates) destinationOrigin = DynamicLLVM::LLVMBuildZExt(builder, destinationOrigin, destinationType, "");
+		coordinate = DynamicLLVM::LLVMBuildAdd(builder, coordinate, destinationOrigin, "");
+		auto destinationX = destinationType == i32 ? coordinate
+			: DynamicLLVM::LLVMBuildExtractElement(builder, coordinate, zero32, "");
+		LLVMValueRef sizeArguments[] = { DynamicLLVM::LLVMGetParam(helper, 0), zero32 };
+		auto textureWidth = DynamicLLVM::LLVMBuildCall2(builder, DynamicLLVM::LLVMGlobalGetValueType(getWidth),
+			getWidth, sizeArguments, 2, "");
+		auto destinationInBounds = DynamicLLVM::LLVMBuildICmp(builder, LLVMIntULT, destinationX, textureWidth, "");
+		if (getHeight) {
+			auto destinationY = DynamicLLVM::LLVMBuildExtractElement(builder, coordinate, one32, "");
+			auto textureHeight = DynamicLLVM::LLVMBuildCall2(builder, DynamicLLVM::LLVMGlobalGetValueType(getHeight),
+				getHeight, sizeArguments, 2, "");
+			destinationInBounds = DynamicLLVM::LLVMBuildAnd(builder, destinationInBounds,
+				DynamicLLVM::LLVMBuildICmp(builder, LLVMIntULT, destinationY, textureHeight, ""), "");
+		}
+		if (getDepth) {
+			auto destinationZ = DynamicLLVM::LLVMBuildExtractElement(builder, coordinate,
+				DynamicLLVM::LLVMConstInt(i32, 2, false), "");
+			auto textureDepth = DynamicLLVM::LLVMBuildCall2(builder, DynamicLLVM::LLVMGlobalGetValueType(getDepth),
+				getDepth, sizeArguments, 2, "");
+			destinationInBounds = DynamicLLVM::LLVMBuildAnd(builder, destinationInBounds,
+				DynamicLLVM::LLVMBuildICmp(builder, LLVMIntULT, destinationZ, textureDepth, ""), "");
+		}
+		if (extraCoordinate) {
+			auto layer = DynamicLLVM::LLVMGetParam(helper, 6);
+			auto layerType = DynamicLLVM::LLVMTypeOf(layer);
+			if (DynamicLLVM::LLVMGetTypeKind(layerType) == LLVMIntegerTypeKind
+				&& DynamicLLVM::LLVMGetIntTypeWidth(layerType) < 32) layer = DynamicLLVM::LLVMBuildZExt(builder, layer, i32, "");
+			LLVMValueRef limit = DynamicLLVM::LLVMConstInt(i32, 6, false);
+			if (getArraySize) {
+				LLVMValueRef arrayArguments[] = { DynamicLLVM::LLVMGetParam(helper, 0) };
+				limit = DynamicLLVM::LLVMBuildCall2(builder,
+					DynamicLLVM::LLVMGlobalGetValueType(getArraySize), getArraySize, arrayArguments, 1, "");
+			}
+			destinationInBounds = DynamicLLVM::LLVMBuildAnd(builder, destinationInBounds,
+				DynamicLLVM::LLVMBuildICmp(builder, LLVMIntULT, layer, limit, ""), "");
+		}
+		auto sourceCoordinate = DynamicLLVM::LLVMBuildAdd(builder,
+			DynamicLLVM::LLVMBuildInsertElement(builder,
+				DynamicLLVM::LLVMBuildInsertElement(builder, DynamicLLVM::LLVMGetUndef(sourceCoordinateType), x, zero32, ""), y, one32, ""),
+			sourceOrigin, "");
+		auto sourceX = DynamicLLVM::LLVMBuildExtractElement(builder, sourceCoordinate, zero32, "");
+		auto sourceY = DynamicLLVM::LLVMBuildExtractElement(builder, sourceCoordinate, one32, "");
+		auto sourceInBounds = DynamicLLVM::LLVMBuildAnd(builder,
+			DynamicLLVM::LLVMBuildICmp(builder, LLVMIntULT, sourceX, imageblockWidth, ""),
+			DynamicLLVM::LLVMBuildICmp(builder, LLVMIntULT, sourceY, imageblockHeight, ""), "");
+		auto inBounds = DynamicLLVM::LLVMBuildAnd(builder, sourceInBounds, destinationInBounds, "");
+		DynamicLLVM::LLVMBuildCondBr(builder, inBounds, write, nextBlock);
+
+		DynamicLLVM::LLVMPositionBuilderAtEnd(builder, write);
+		auto sourceIndex = DynamicLLVM::LLVMBuildAdd(builder,
+			DynamicLLVM::LLVMBuildMul(builder, sourceY, imageblockWidth, ""), sourceX, "");
+		auto byteOffset = DynamicLLVM::LLVMBuildMul(builder, sourceIndex,
+			DynamicLLVM::LLVMConstInt(i32, _imageblock.elementSize, false), "");
+		auto source = DynamicLLVM::LLVMBuildGEP2(builder, byteType,
+			DynamicLLVM::LLVMGetParam(helper, 1), &byteOffset, 1, "");
+		auto value = DynamicLLVM::LLVMBuildLoad2(builder, storageType, source, "");
+		DynamicLLVM::LLVMSetAlignment(value, 1);
+		if (pixel) {
+			auto unpackName = pixel->encoding == PixelEncoding::Srgb ? std::string(pixelSrgbUnpack) + typeToken
+				: "air.unpack." + std::string(pixel->air) + "." + typeToken;
+			auto unpackType = DynamicLLVM::LLVMFunctionType(valueType, &storageType, 1, false);
+			auto unpack = unpackPixel(unpackType, unpackName);
+			value = DynamicLLVM::LLVMBuildCall2(builder, DynamicLLVM::LLVMGlobalGetValueType(unpack), unpack, &value, 1, "");
+		}
+		std::vector<LLVMValueRef> writeArguments { DynamicLLVM::LLVMGetParam(helper, 0), coordinate };
+		if (extraCoordinate) {
+			auto layer = DynamicLLVM::LLVMGetParam(helper, 6);
+			auto layerType = DynamicLLVM::LLVMTypeOf(layer);
+			if (DynamicLLVM::LLVMGetTypeKind(layerType) == LLVMIntegerTypeKind
+				&& DynamicLLVM::LLVMGetIntTypeWidth(layerType) < 32) layer = DynamicLLVM::LLVMBuildZExt(builder, layer, i32, "");
+			writeArguments.push_back(layer);
+		}
+		writeArguments.insert(writeArguments.end(), { value, DynamicLLVM::LLVMGetParam(helper, extraCoordinate ? 7 : 6),
+			DynamicLLVM::LLVMGetParam(helper, extraCoordinate ? 9 : 8) });
+		DynamicLLVM::LLVMBuildCall2(builder, DynamicLLVM::LLVMGlobalGetValueType(writeFunction), writeFunction,
+			writeArguments.data(), static_cast<unsigned>(writeArguments.size()), "");
+		DynamicLLVM::LLVMBuildBr(builder, nextBlock);
+
+		DynamicLLVM::LLVMPositionBuilderAtEnd(builder, nextBlock);
+		auto next = DynamicLLVM::LLVMBuildAdd(builder, index, one32, "");
+		DynamicLLVM::LLVMBuildBr(builder, header);
+		LLVMValueRef incomingValues[] = { zero32, next };
+		LLVMBasicBlockRef incomingBlocks[] = { entry, nextBlock };
+		DynamicLLVM::LLVMAddIncoming(index, incomingValues, incomingBlocks, 2);
+
+		DynamicLLVM::LLVMPositionBuilderAtEnd(builder, done);
+		DynamicLLVM::LLVMBuildRetVoid(builder);
+
+		DynamicLLVM::LLVMPositionBuilderBefore(builder, call);
+		std::vector<LLVMValueRef> arguments(extraCoordinate ? 10 : 9);
+		for (unsigned i = 0; i < arguments.size(); ++i) arguments[i] = DynamicLLVM::LLVMGetOperand(call, i);
+		DynamicLLVM::LLVMBuildCall2(builder, helperType, helper, arguments.data(), static_cast<unsigned>(arguments.size()), "");
+		DynamicLLVM::LLVMInstructionEraseFromParent(call);
+	}
 }
 
 // A threadgroup memory argument of a kernel (threadgroup T* [[threadgroup(n)]] in MSL) is described like a buffer, but
@@ -4815,7 +5355,7 @@ static bool tryStoreLogicalReinterpreted(Iridium::SPIRV::Builder& builder, Iridi
 // without such a memory class, so the semantics are none (0) when there is none, e.g. for an execution barrier.
 static uint32_t barrierSemantics(uint64_t memFlags) {
 	// AcquireRelease 0x8, UniformMemory 0x40, WorkgroupMemory 0x100, ImageMemory 0x800
-	uint32_t storage = ((memFlags & 1) ? 0x40 : 0) | ((memFlags & 2) ? 0x100 : 0) | ((memFlags & 4) ? 0x800 : 0);
+	uint32_t storage = ((memFlags & 1) ? 0x40 : 0) | ((memFlags & (2 | 8)) ? 0x100 : 0) | ((memFlags & 4) ? 0x800 : 0);
 	return storage ? 0x8 | storage : 0;
 }
 
@@ -5741,6 +6281,62 @@ static Iridium::SPIRV::ResultID encodeSrgb(Iridium::SPIRV::Builder& builder, Iri
 	return builder.encodeOp(Opcode::CompositeConstruct, vectorType, channels);
 }
 
+// The first three channels of an sRGB storage texel decoded to linear; alpha is left alone.
+static Iridium::SPIRV::ResultID decodeSrgb(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID value) {
+	using namespace Iridium::SPIRV;
+	auto f32 = builder.declareType(Type(Type::FloatTag {}, 32));
+	auto vectorType = builder.declareType(Type(Type::VectorTag {}, 4, f32));
+	auto boolean = builder.declareType(Type(Type::BooleanTag {}));
+	auto threshold = builder.declareConstantScalar<float>(0.04045f);
+	auto linearScale = builder.declareConstantScalar<float>(12.92f);
+	auto offset = builder.declareConstantScalar<float>(0.055f);
+	auto scale = builder.declareConstantScalar<float>(1.055f);
+	auto exponent = builder.declareConstantScalar<float>(2.4f);
+	std::vector<uint32_t> channels;
+	for (uint32_t channel = 0; channel < 4; ++channel) {
+		auto channelValue = builder.encodeCompositeExtract(f32, value, { channel });
+		if (channel < 3) {
+			auto isLinear = builder.encodeOp(Opcode::FOrdLessThanEqual, boolean, { channelValue, threshold });
+			auto linear = builder.encodeArithBinop(Opcode::FDiv, f32, channelValue, linearScale);
+			auto base = builder.encodeArithBinop(Opcode::FDiv, f32,
+				builder.encodeArithBinop(Opcode::FAdd, f32, channelValue, offset), scale);
+			auto curved = builder.encodePow(f32, base, exponent);
+			channelValue = builder.encodeOp(Opcode::Select, f32, { isLinear, linear, curved });
+		}
+		channels.push_back(channelValue);
+	}
+	return builder.encodeOp(Opcode::CompositeConstruct, vectorType, channels);
+}
+
+// Lavapipe can miscompile a constant negative PackSnorm4x8 whose bytes are
+// stored separately. Fold literal SNORM vectors before the driver sees them.
+// Evidence and test: the signed pixel in explicit-imageblock-ibtypes.
+static std::optional<uint32_t> foldSnormPack(const Iridium::PixelFormat& format, LLVMValueRef value) {
+	if (format.encoding != Iridium::PixelEncoding::Snorm || format.wordBits != 32
+		|| !DynamicLLVM::LLVMIsConstant(value)) {
+		return std::nullopt;
+	}
+
+	const unsigned bits = format.bits[0];
+	const unsigned mask = (1u << bits) - 1;
+	uint32_t word = 0;
+	for (unsigned i = 0; i < format.channels; ++i) {
+		auto lane = DynamicLLVM::LLVMGetAggregateElement(value, i);
+		if (!lane || DynamicLLVM::LLVMGetValueKind(lane) != LLVMConstantFPValueKind) {
+			return std::nullopt;
+		}
+		LLVMBool losesInfo = false;
+		const double sample = DynamicLLVM::LLVMConstRealGetDouble(lane, &losesInfo);
+		if (std::isnan(sample)) return std::nullopt;
+		const double scaled = std::clamp(sample, -1.0, 1.0) * (mask >> 1);
+		const auto lower = static_cast<int32_t>(std::floor(scaled));
+		const double fraction = scaled - lower;
+		const auto rounded = lower + (fraction > 0.5 || (fraction == 0.5 && lower % 2 != 0));
+		word |= (static_cast<uint32_t>(rounded) & mask) << (i * bits);
+	}
+	return word;
+}
+
 static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID type, Iridium::SPIRV::ResultID& resID) {
 	using namespace Iridium::SPIRV;
 
@@ -6239,135 +6835,36 @@ static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef
 		return true;
 	}
 
-	// packed integer to float vector: air.unpack.<format>[.srgb].<destination type>, the MSL unpack_*_to_float
-	// and unpack_*_to_half functions. The formats are the ones GLSL.std.450 unpacks; the sRGB variant decodes
-	// the first three channels from sRGB to linear and leaves alpha alone.
-	if (fn == "unpack" && (parts.size() == 4 || parts.size() == 5)) {
-		bool srgb = parts.size() == 5;
-		if (srgb && parts[3] != "srgb") {
+	// QUIRK: AIR spells these pixel conversions as pack/unpack calls on the stored word.
+	// Evidence: ibtypes compiler fixture. Test: explicit-imageblock read-back.
+	if ((fn == "pack" || fn == "unpack") && (parts.size() == 4 || parts.size() == 5)) {
+		auto packing = std::string(parts[2]);
+		if (parts.size() == 5) packing += "." + std::string(parts[3]);
+		const bool pixelSrgb = fn == "unpack" && packing == "srgba8unorm";
+		auto format = pixelSrgb ? Iridium::findPixelFormat(packing) : Iridium::findPixelPacking(packing);
+		if (!format || DynamicLLVM::LLVMGetNumArgOperands(inst) != 1) return false;
+
+		bool pack = fn == "pack";
+		auto inputLLVM = DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(inst, 0));
+		auto outputLLVM = DynamicLLVM::LLVMTypeOf(inst);
+		auto word = pack ? outputLLVM : inputLLVM;
+		auto samples = pack ? inputLLVM : outputLLVM;
+		auto expected = format->channels == 1 ? std::string()
+			: "v" + std::to_string(format->channels);
+		auto token = airTypeToken(samples);
+		if (DynamicLLVM::LLVMGetTypeKind(word) != LLVMIntegerTypeKind
+			|| DynamicLLVM::LLVMGetIntTypeWidth(word) != format->wordBits
+			|| token != parts.back() || (token != expected + "f16" && token != expected + "f32")) {
 			return false;
 		}
-		auto format = parts[2];
-		GLSLOpcode opcode;
-		size_t lanes;
-		if (format == "unorm4x8") {
-			opcode = GLSLOpcode::UnpackUnorm4x8;
-			lanes = 4;
-		} else if (format == "snorm4x8" && !srgb) {
-			opcode = GLSLOpcode::UnpackSnorm4x8;
-			lanes = 4;
-		} else if (format == "unorm2x16" && !srgb) {
-			opcode = GLSLOpcode::UnpackUnorm2x16;
-			lanes = 2;
-		} else if (format == "snorm2x16" && !srgb) {
-			opcode = GLSLOpcode::UnpackSnorm2x16;
-			lanes = 2;
-		} else {
-			return false;
-		}
-
-		auto u32 = builder.declareType(Type(Type::IntegerTag {}, 32, false));
-		auto f32 = builder.declareType(Type(Type::FloatTag {}, 32));
-		auto vectorType = builder.declareType(Type(Type::VectorTag {}, lanes, f32));
-		auto packed = operand(0);
-		if (builder.lookupResultType(packed) != u32) {
-			packed = builder.encodeBitcast(u32, packed);
-		}
-		auto unpacked = builder.encodeGLSLOp(opcode, vectorType, { packed });
-
-		if (srgb) {
-			auto boolean = builder.declareType(Type(Type::BooleanTag {}));
-			auto threshold = builder.declareConstantScalar<float>(0.04045f);
-			auto linearDivisor = builder.declareConstantScalar<float>(12.92f);
-			auto offset = builder.declareConstantScalar<float>(0.055f);
-			auto scale = builder.declareConstantScalar<float>(1.055f);
-			auto exponent = builder.declareConstantScalar<float>(2.4f);
-			std::vector<uint32_t> channels;
-			for (uint32_t channel = 0; channel < 4; ++channel) {
-				auto value = builder.encodeCompositeExtract(f32, unpacked, { channel });
-				if (channel < 3) {
-					auto isLinearSegment = builder.encodeOp(Opcode::FOrdLessThan, boolean, { value, threshold });
-					auto linear = builder.encodeArithBinop(Opcode::FDiv, f32, value, linearDivisor);
-					auto shifted = builder.encodeArithBinop(Opcode::FDiv, f32, builder.encodeArithBinop(Opcode::FAdd, f32, value, offset), scale);
-					value = builder.encodeOp(Opcode::Select, f32, { isLinearSegment, linear, builder.encodePow(f32, shifted, exponent) });
-				}
-				channels.push_back(value);
+		if (pack) {
+			if (auto packed = foldSnormPack(*format, DynamicLLVM::LLVMGetOperand(inst, 0))) {
+				resID = integerConstantOfType(builder, type, *packed);
+				return true;
 			}
-			unpacked = builder.encodeOp(Opcode::CompositeConstruct, vectorType, channels);
 		}
-
-		resID = type == vectorType ? unpacked : builder.encodeFConvert(type, unpacked);
-		return true;
-	}
-
-	// float vector to packed integer: air.pack.<format>[.srgb].<source type>, the MSL pack_float_to_* and
-	// pack_half_to_* functions, the inverse of air.unpack. The sRGB variant encodes the first three channels
-	// from linear to sRGB and leaves alpha alone.
-	if (fn == "pack" && (parts.size() == 4 || parts.size() == 5)) {
-		if (DynamicLLVM::LLVMGetNumOperands(inst) != 2) {
-			return false;
-		}
-		bool srgb = parts.size() == 5;
-		if (srgb && parts[3] != "srgb") {
-			return false;
-		}
-		auto format = parts[2];
-		GLSLOpcode opcode;
-		size_t lanes;
-		if (format == "unorm4x8") {
-			opcode = GLSLOpcode::PackUnorm4x8;
-			lanes = 4;
-		} else if (format == "snorm4x8" && !srgb) {
-			opcode = GLSLOpcode::PackSnorm4x8;
-			lanes = 4;
-		} else if (format == "unorm2x16" && !srgb) {
-			opcode = GLSLOpcode::PackUnorm2x16;
-			lanes = 2;
-		} else if (format == "snorm2x16" && !srgb) {
-			opcode = GLSLOpcode::PackSnorm2x16;
-			lanes = 2;
-		} else {
-			return false;
-		}
-
-		auto srcToken = parts.back();
-		size_t expectedScalarWidth = 0;
-		if ((lanes == 4 && srcToken == "v4f32") || (lanes == 2 && srcToken == "v2f32")) {
-			expectedScalarWidth = 32;
-		} else if ((lanes == 4 && srcToken == "v4f16") || (lanes == 2 && srcToken == "v2f16")) {
-			expectedScalarWidth = 16;
-		} else {
-			return false;
-		}
-
-		auto resTypeInfo = builder.reverseLookupType(type);
-		if (!resTypeInfo || resTypeInfo->backingType != Type::BackingType::Integer || resTypeInfo->scalarWidth != 32) {
-			return false;
-		}
-
-		auto u32 = builder.declareType(Type(Type::IntegerTag {}, 32, false));
-		auto f32 = builder.declareType(Type(Type::FloatTag {}, 32));
-		auto vectorType = builder.declareType(Type(Type::VectorTag {}, lanes, f32));
-		auto value = operand(0);
-		auto valueTypeID = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(inst, 0)));
-		auto valueType = builder.reverseLookupType(valueTypeID);
-		if (!valueType || valueType->backingType != Type::BackingType::Vector || valueType->entryCount != lanes) {
-			return false;
-		}
-		auto elemType = builder.reverseLookupType(valueType->targetType);
-		if (!elemType || elemType->backingType != Type::BackingType::FloatingPoint || elemType->scalarWidth != expectedScalarWidth) {
-			return false;
-		}
-		if (valueTypeID != vectorType) {
-			value = builder.encodeFConvert(vectorType, value);
-		}
-
-		if (srgb) {
-			value = encodeSrgb(builder, value);
-		}
-
-		auto packed = builder.encodeGLSLOp(opcode, u32, { value });
-		resID = type == u32 ? packed : builder.encodeBitcast(type, packed);
+		resID = Iridium::encodePixelPacking(builder, *format, pack, operand(0),
+			llvmTypeToSPIRVType(builder, inputLLVM), type, pixelSrgb);
 		return true;
 	}
 
@@ -6520,6 +7017,40 @@ static Iridium::SPIRV::ResultID signedForDescriptor(Iridium::SPIRV::Builder& bui
 // declarations), and the sign of integer texels can differ.
 static Iridium::SPIRV::ResultID convertTexel(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID value, Iridium::SPIRV::ResultID fromType, Iridium::SPIRV::ResultID toType) {
 	using namespace Iridium::SPIRV;
+	if (fromType == toType) {
+		return value;
+	}
+	auto lanesOf = [&](ResultID type) {
+		auto info = *builder.reverseLookupType(type);
+		return info.backingType == Type::BackingType::Vector ? info.entryCount : size_t(1);
+	};
+	auto componentTypeOf = [&](ResultID type) {
+		auto info = *builder.reverseLookupType(type);
+		return info.backingType == Type::BackingType::Vector ? info.targetType : type;
+	};
+	auto fromLanes = lanesOf(fromType);
+	auto toLanes = lanesOf(toType);
+	if (fromLanes != toLanes) {
+		auto componentType = componentTypeOf(fromType);
+		auto component = *builder.reverseLookupType(componentType);
+		auto zero = component.backingType == Type::BackingType::FloatingPoint
+			? floatConstantOfType(builder, componentType, 0) : integerConstantOfType(builder, componentType, 0);
+		auto one = component.backingType == Type::BackingType::FloatingPoint
+			? floatConstantOfType(builder, componentType, 1) : integerConstantOfType(builder, componentType, 1);
+		if (toLanes == 1) {
+			value = builder.encodeCompositeExtract(componentType, value, { 0 });
+			fromType = componentType;
+		} else {
+			std::vector<uint32_t> channels;
+			for (size_t channel = 0; channel < toLanes; ++channel) {
+				channels.push_back(channel < fromLanes
+					? (fromLanes == 1 ? value : builder.encodeCompositeExtract(componentType, value, { static_cast<uint32_t>(channel) }))
+					: (channel == 3 ? one : zero));
+			}
+			fromType = builder.declareType(Type(Type::VectorTag {}, toLanes, componentType));
+			value = builder.encodeOp(Opcode::CompositeConstruct, fromType, channels);
+		}
+	}
 	if (fromType == toType) {
 		return value;
 	}
@@ -7866,6 +8397,44 @@ std::optional<Iridium::ArgumentBufferInfo> airArgumentBufferInfo(LLVMValueRef de
 
 }
 
+static std::vector<Iridium::FunctionInfo::TileAttachmentInfo> airTileAttachments(LLVMValueRef descriptor) {
+	auto node = findAIMDValue(descriptor, "air.struct_type_info");
+	if (!node || DynamicLLVM::LLVMIsAMDString(node)) {
+		throw ImpossibleResultID("implicit imageblock has no struct metadata");
+	}
+	std::vector<LLVMValueRef> operands(DynamicLLVM::LLVMGetMDNodeNumOperands(node));
+	DynamicLLVM::LLVMGetMDNodeOperands(node, operands.data());
+	std::vector<Iridium::FunctionInfo::TileAttachmentInfo> attachments;
+	for (size_t i = 0; i < operands.size();) {
+		if (i + 4 >= operands.size() || !DynamicLLVM::LLVMIsAConstantInt(operands[i])
+			|| !DynamicLLVM::LLVMIsAConstantInt(operands[i + 1])
+			|| !DynamicLLVM::LLVMIsAMDString(operands[i + 3]) || !DynamicLLVM::LLVMIsAMDString(operands[i + 4])) {
+			throw ImpossibleResultID("implicit imageblock has malformed struct metadata");
+		}
+		Iridium::FunctionInfo::TileAttachmentInfo attachment;
+		attachment.offset = DynamicLLVM::LLVMConstIntGetZExtValue(operands[i]);
+		attachment.size = DynamicLLVM::LLVMConstIntGetZExtValue(operands[i + 1]);
+		attachment.typeName = std::string(llvmMDStringToStringView(operands[i + 3]));
+		attachment.name = std::string(llvmMDStringToStringView(operands[i + 4]));
+		i += 5;
+		bool found = false;
+		while (i < operands.size() && DynamicLLVM::LLVMIsAMDString(operands[i])) {
+			auto key = llvmMDStringToStringView(operands[i++]);
+			if (i >= operands.size()) throw ImpossibleResultID("implicit imageblock metadata key has no value");
+			if (key == "air.render_target" && DynamicLLVM::LLVMIsAConstantInt(operands[i])) {
+				attachment.attachment = DynamicLLVM::LLVMConstIntGetZExtValue(operands[i]);
+				found = true;
+			}
+			++i;
+		}
+		if (!found || attachment.attachment >= 8 || !attachment.size) {
+			throw ImpossibleResultID("implicit imageblock member has no valid air.render_target");
+		}
+		attachments.push_back(std::move(attachment));
+	}
+	return attachments;
+}
+
 // The packed state of a constant sampler, from the initializer of its global variable. The state is one 64-bit
 // integer, or the first of the integers of an array (the compiler also emits a second word, which holds no
 // sampler state this translation uses).
@@ -8089,6 +8658,10 @@ static constexpr uint32_t firstConstantComponentSpecializationID = firstGridSize
 // The length of the threadgroup memory argument with Metal index N, in elements, has SpecId
 // firstThreadgroupArgumentSpecializationID + N; they follow the vector components.
 static constexpr uint32_t firstThreadgroupArgumentSpecializationID = firstConstantComponentSpecializationID + 3 * (maxFunctionConstantIndex + 1);
+// An explicit imageblock's width, height and word count follow the threadgroup memory arguments.
+static constexpr uint32_t imageblockWidthSpecializationID = firstThreadgroupArgumentSpecializationID + maxThreadgroupArgumentIndex + 1;
+static constexpr uint32_t imageblockHeightSpecializationID = imageblockWidthSpecializationID + 1;
+static constexpr uint32_t imageblockWordCountSpecializationID = imageblockHeightSpecializationID + 1;
 
 // Whether the function calls the threadgroup barrier, whose threads must all arrive and so cannot leave early.
 static bool hasWorkgroupBarrier(LLVMValueRef function) {
@@ -8177,6 +8750,15 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	//DynamicLLVM::LLVMDisposeMessage(tmp);
 
 	auto& funcInfo = outputInfo.functionInfos[_name];
+	funcInfo.implicitImageblock = _implicitImageblock;
+	if (_imageblock.global) {
+		funcInfo.imageblock = FunctionInfo::ImageblockInfo {
+			imageblockWidthSpecializationID,
+			imageblockHeightSpecializationID,
+			imageblockWordCountSpecializationID,
+			_imageblock.elementSize,
+		};
+	}
 	funcInfo.externalFunctions = _externalFunctions;
 	funcInfo.callsThroughAddresses = _callsThroughAddresses;
 
@@ -8547,7 +9129,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		builder.referenceGlobalVariable(var);
 		return var;
 	};
-	enum class OutputStoreKind { Ordinary, Position, PointSize, ClipDistance, SampleMask };
+	enum class OutputStoreKind { Ordinary, Position, PointSize, ClipDistance, SampleMask, Ignored };
 	std::vector<OutputStoreKind> outputStoreKinds;
 	std::vector<uint32_t> outputElementCounts;
 
@@ -8573,6 +9155,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto kind = descriptorKind(returnValueOperand);
 			auto llvmType = DynamicLLVM::LLVMStructGetTypeAtIndex(funcRetType, i);
 			auto type = llvmTypeToSPIRVType(builder, llvmType);
+			if (funcInfo.type == FunctionType::Fragment && kind == "air.imageblock_data") {
+				funcInfo.fragmentImageblock = true;
+				_outputValueIDs.push_back(SPIRV::ResultIDInvalid);
+				_outputStoreTypes.push_back(SPIRV::ResultIDInvalid);
+				outputStoreKinds.push_back(OutputStoreKind::Ignored);
+				outputElementCounts.push_back(1);
+				continue;
+			}
 
 			if (isPositionOutput(returnValueOperand)) {
 				if (!isRasterVertex() || type != vec4Type) {
@@ -8821,6 +9411,21 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		funcInfo.threadgroupArguments.push_back({ argument.index, specializationID, argument.elementSize });
 	}
 
+	if (_imageblock.global) {
+		LayoutFreeScope layoutFree(true);
+		auto wordType = builder.declareType(SPIRV::Type(SPIRV::Type::IntegerTag {}, 32, true));
+		SPIRV::Type arrayType(SPIRV::Type::ArrayTag {}, wordType,
+			StorageAsWords::threadgroupMemoryBound / 4, StorageAsWords::threadgroupMemoryBound, 4);
+		arrayType.layoutFree = true;
+		arrayType.arrayLengthSpecializationID = imageblockWordCountSpecializationID;
+		auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Workgroup,
+			builder.declareType(arrayType), 8));
+		auto variable = builder.addGlobalVariable(pointerType, SPIRV::StorageClass::Workgroup);
+		builder.setResultType(variable, pointerType);
+		builder.associateExistingResultID(variable, reinterpret_cast<uintptr_t>(_imageblock.global));
+		builder.referenceGlobalVariable(variable);
+	}
+
 	//
 	// function constants
 	//
@@ -9016,6 +9621,16 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	//   3. textures
 	//   4. samplers
 	size_t internalBindingIndex = 0;
+	struct TileImage {
+		SPIRV::ResultID variable = SPIRV::ResultIDInvalid;
+		SPIRV::ResultID imageType = SPIRV::ResultIDInvalid;
+		SPIRV::ResultID texelType = SPIRV::ResultIDInvalid;
+		std::string typeName;
+	};
+	std::unordered_map<size_t, TileImage> tileImages;
+	std::map<std::pair<SPIRV::ResultID, bool>, SPIRV::FunctionInfo> tileImageAccess;
+	auto tileCoordinateType = _implicitImageblockDescription
+		? builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 2, u32Type)) : SPIRV::ResultIDInvalid;
 
 	if (bufferCount > 0) {
 		// we put all our buffer addresses into a single UBO which occupies a single internal binding
@@ -9571,6 +10186,13 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			builder.associateExistingResultID(target, llparamVal);
 			builder.setResultType(target, resultType);
+		} else if (kind == "air.imageblock_data" && funcInfo.type == FunctionType::Fragment) {
+			funcInfo.fragmentImageblock = true;
+			auto parameterType = airArgumentType(parameterOperands[i]);
+			auto value = builder.declareNullValue(parameterType);
+			builder.associateExistingResultID(value, llparamVal);
+			builder.setResultType(value, parameterType);
+			_parameterIDs.push_back(value);
 		} else if (kind == "air.render_target") {
 			if (funcInfo.type != FunctionType::Fragment) {
 				throw ImpossibleResultID("argument " + std::to_string(i) + " reads a color attachment, and only a fragment function can");
@@ -10063,6 +10685,45 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		}
 	}
 
+	if (_implicitImageblockDescription) {
+		std::set<size_t> usedTextureIndices;
+		for (const auto& binding: funcInfo.bindings) {
+			if (binding.type != BindingType::Texture || binding.index == SIZE_MAX) continue;
+			for (size_t element = 0; element < binding.arrayLength; ++element) usedTextureIndices.insert(binding.index + element);
+		}
+		for (auto attachment: airTileAttachments(_implicitImageblockDescription)) {
+			if (tileImages.count(attachment.attachment)) throw ImpossibleResultID("implicit imageblock repeats an attachment");
+			size_t textureIndex = 128;
+			while (textureIndex && usedTextureIndices.count(textureIndex - 1)) --textureIndex;
+			if (!textureIndex) throw ImpossibleResultID("implicit imageblock attachments leave no texture index available");
+			attachment.textureIndex = --textureIndex;
+			usedTextureIndices.insert(textureIndex);
+
+			std::string_view base;
+			size_t components = 0;
+			if (!splitMetalTypeName(attachment.typeName, base, components) || components < 1 || components > 4
+				|| (base != "half" && base != "float" && base != "int" && base != "uint")) {
+				throw ImpossibleResultID("unsupported implicit imageblock member type " + attachment.typeName);
+			}
+			auto sampled = base == "half" ? std::string_view("float") : base;
+			auto imageType = textureImageType(builder, "texture2d", sampled, TextureAccessType::ReadWrite);
+			auto image = *builder.reverseLookupType(imageType);
+			auto texelType = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 4, image.targetType));
+			auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::UniformConstant, imageType, 8));
+			auto variable = builder.addGlobalVariable(pointerType, SPIRV::StorageClass::UniformConstant);
+			builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::DescriptorSet, { 0 } });
+			builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::Binding, { static_cast<uint32_t>(internalBindingIndex) } });
+			builder.referenceGlobalVariable(variable);
+			builder.setResultType(variable, pointerType);
+			funcInfo.bindings.push_back(BindingInfo { BindingType::Texture, textureIndex, internalBindingIndex,
+				TextureAccessType::ReadWrite });
+			textureBindingOfVariable[variable] = funcInfo.bindings.size() - 1;
+			funcInfo.tileAttachments.push_back(attachment);
+			tileImages.emplace(attachment.attachment, TileImage { variable, imageType, texelType, attachment.typeName });
+			++internalBindingIndex;
+		}
+	}
+
 	// Textures and samplers that are members of an argument buffer are loaded from its memory: the member holds the
 	// resource's ID (gpuResourceID), whose low 32 bits are its element of the resource heap (see resourceHeapSet). The
 	// loads whose value a texture intrinsic takes as its texture or its sampler are found here; each becomes the element
@@ -10251,6 +10912,13 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	// dispatchThreads:) over a grid that is not a multiple of the threadgroup size. The check is the first
 	// thing the function does, so the entry block of the AIR function gets a label of its own after it.
 	const bool masksGrid = funcInfo.type == FunctionType::Kernel && !hasWorkgroupBarrier(_function);
+	if (funcInfo.fragmentImageblock) {
+		// Ordered fragment imageblock storage is deliberately unavailable. Keep a valid entry point so the Metal API
+		// can name the unsupported feature at pipeline creation, but no executable approximation of it.
+		builder.encodeReturn();
+		builder.endFunction();
+		return;
+	}
 
 	// assign an ID to each block
 	bool isFirst = true;
@@ -11110,6 +11778,28 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 							members.push_back(value);
 						}
 						resID = builder.encodeOp(SPIRV::Opcode::CompositeConstruct, type, members);
+					} else if (name == "air.get_imageblock_width" || name == "air.get_imageblock_height") {
+						if (_implicitImageblock) {
+							auto size = name.back() == 'h' ? computeLocalSizeX : computeLocalSizeY;
+							resID = builder.encodeUConvert(type, size);
+						} else if (!_imageblock.global) {
+							throw ImpossibleResultID(std::string(name) + " in a function without an explicit imageblock");
+						} else {
+							auto size = builder.declareConstantScalar<uint32_t>(1,
+								name.back() == 'h' ? imageblockWidthSpecializationID : imageblockHeightSpecializationID);
+							resID = builder.encodeUConvert(type, size);
+						}
+					} else if (name == "air.get_imageblock_samples" || name == "air.get_imageblock_num_colors") {
+						if (!_imageblock.global && !_implicitImageblock) {
+							throw ImpossibleResultID(std::string(name) + " in a function without an explicit imageblock");
+						}
+						resID = integerConstantOfType(builder, type, 1);
+					} else if (name == "air.get_color_coverage_mask" && _implicitImageblock) {
+						resID = integerConstantOfType(builder, type, 1);
+					} else if (name == "air.pack.unorm.rg11b10f.v3f16"
+						&& DynamicLLVM::LLVMGetValueKind(DynamicLLVM::LLVMGetOperand(inst, 0)) == LLVMConstantAggregateZeroValueKind) {
+						// Zero is represented by zero in every channel of the public R11G11B10 floating-point format.
+						resID = integerConstantOfType(builder, type, 0);
 					} else if (name == "air.is_function_constant_defined") {
 						// the argument is the constant's variable, possibly through a pointer cast
 						auto constant = DynamicLLVM::LLVMGetOperand(inst, 0);
@@ -11224,6 +11914,92 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 							throw ImpossibleResultID("a texture from an argument buffer is used before it is loaded");
 						}
 						resID = builder.encodeOp(SPIRV::Opcode::IEqual, type, { index->second, builder.declareConstantScalar<uint32_t>(0) });
+					} else if (name.rfind("air.load.implicit_imageblock.", 0) == 0
+						|| name.rfind("air.store.implicit_imageblock.", 0) == 0) {
+						const bool write = name.rfind("air.store.", 0) == 0;
+						const unsigned attachmentOperand = write ? 1 : 0;
+						const unsigned coordinateOperand = write ? 2 : 1;
+						auto attachmentValue = DynamicLLVM::LLVMGetOperand(inst, attachmentOperand);
+						if (!DynamicLLVM::LLVMIsAConstantInt(attachmentValue)) {
+							throw ImpossibleResultID("implicit imageblock attachment is not constant");
+						}
+						auto found = tileImages.find(DynamicLLVM::LLVMConstIntGetZExtValue(attachmentValue));
+						if (found == tileImages.end()) throw ImpossibleResultID("implicit imageblock accesses an undeclared attachment");
+						const TileImage& tile = found->second;
+						auto coordinateValue = DynamicLLVM::LLVMGetOperand(inst, coordinateOperand);
+						auto coordinate = llvmValueToResultID(builder, coordinateValue);
+						auto coordinateType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(coordinateValue));
+						auto coordinateInfo = *builder.reverseLookupType(coordinateType);
+						if (coordinateInfo.backingType != SPIRV::Type::BackingType::Vector || coordinateInfo.entryCount != 2) {
+							throw ImpossibleResultID("implicit imageblock coordinate is not a two-component integer");
+						}
+						auto coordinateComponent = coordinateInfo.targetType;
+						auto x = builder.encodeCompositeExtract(coordinateComponent, coordinate, { 0 });
+						auto y = builder.encodeCompositeExtract(coordinateComponent, coordinate, { 1 });
+						x = encodeUnsignedResultOp(builder, SPIRV::Opcode::UConvert, u32Type, { x });
+						y = encodeUnsignedResultOp(builder, SPIRV::Opcode::UConvert, u32Type, { y });
+						auto group = computeInput(SPIRV::BuiltinID::WorkgroupId, uvec3Type);
+						auto groupX = builder.encodeCompositeExtract(u32Type, group, { 0 });
+						auto groupY = builder.encodeCompositeExtract(u32Type, group, { 1 });
+						auto globalX = builder.encodeArithBinop(SPIRV::Opcode::IAdd, u32Type, x,
+							builder.encodeArithBinop(SPIRV::Opcode::IMul, u32Type, groupX, computeLocalSizeX));
+						auto globalY = builder.encodeArithBinop(SPIRV::Opcode::IAdd, u32Type, y,
+							builder.encodeArithBinop(SPIRV::Opcode::IMul, u32Type, groupY, computeLocalSizeY));
+						auto global = builder.encodeOp(SPIRV::Opcode::CompositeConstruct, tileCoordinateType, { globalX, globalY });
+						auto image = builder.encodeLoad(tile.imageType, tile.variable);
+						auto key = std::make_pair(tile.imageType, write);
+						auto access = tileImageAccess.find(key);
+						if (access == tileImageAccess.end()) {
+							std::vector<SPIRV::ResultID> parameters { tile.imageType, tileCoordinateType };
+							if (write) parameters.push_back(tile.texelType);
+							auto accessType = builder.declareType(SPIRV::Type(SPIRV::Type::FunctionTag {},
+								write ? voidType : tile.texelType, parameters, 8));
+							access = tileImageAccess.emplace(key, builder.declareFunction(accessType)).first;
+						}
+						std::string_view base;
+						size_t components = 0;
+						splitMetalTypeName(tile.typeName, base, components);
+						auto sampledComponent = builder.reverseLookupType(tile.texelType)->targetType;
+						auto sampledType = components == 1 ? sampledComponent
+							: builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, components, sampledComponent));
+						if (!write) {
+							builder.requireCapability(SPIRV::Capability::StorageImageReadWithoutFormat);
+							auto texel = builder.encodeOp(SPIRV::Opcode::FunctionCall, tile.texelType, { access->second.id, image, global });
+							if (base == "half" || base == "float") {
+								auto flag = srgbWriteFlag(nullptr, tile.variable);
+								if (flag != SPIRV::ResultIDInvalid) {
+									texel = builder.encodeOp(SPIRV::Opcode::Select, tile.texelType, { flag, decodeSrgb(builder, texel), texel });
+								}
+							}
+							auto value = components == 4 ? texel : components == 1
+								? builder.encodeCompositeExtract(sampledComponent, texel, { 0 })
+								: builder.encodeVectorShuffle(sampledType, texel, texel,
+									components == 2 ? std::vector<uint32_t>{ 0, 1 } : std::vector<uint32_t>{ 0, 1, 2 });
+							resID = convertTexel(builder, value, sampledType, type);
+						} else {
+							builder.requireCapability(SPIRV::Capability::StorageImageWriteWithoutFormat);
+							auto value = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 0));
+							auto valueType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(inst, 0)));
+							value = convertTexel(builder, value, valueType, sampledType);
+							std::vector<SPIRV::ResultID> channels;
+							for (size_t component = 0; component < components; ++component) {
+								channels.push_back(components == 1 ? value
+									: builder.encodeCompositeExtract(sampledComponent, value, { static_cast<uint32_t>(component) }));
+							}
+							auto componentInfo = *builder.reverseLookupType(sampledComponent);
+							while (channels.size() < 3) channels.push_back(componentInfo.backingType == SPIRV::Type::BackingType::FloatingPoint
+								? floatConstantOfType(builder, sampledComponent, 0) : integerConstantOfType(builder, sampledComponent, 0));
+							if (channels.size() < 4) channels.push_back(componentInfo.backingType == SPIRV::Type::BackingType::FloatingPoint
+								? floatConstantOfType(builder, sampledComponent, 1) : integerConstantOfType(builder, sampledComponent, 1));
+							auto texel = builder.encodeOp(SPIRV::Opcode::CompositeConstruct, tile.texelType, channels);
+							if (base == "half" || base == "float") {
+								auto flag = srgbWriteFlag(nullptr, tile.variable);
+								if (flag != SPIRV::ResultIDInvalid) {
+									texel = builder.encodeOp(SPIRV::Opcode::Select, tile.texelType, { flag, encodeSrgb(builder, texel), texel });
+								}
+							}
+							builder.encodeOp(SPIRV::Opcode::FunctionCall, voidType, { access->second.id, image, global, texel });
+						}
 					} else if (translateAirTexture(builder, inst, name, type, funcInfo.type, [&](LLVMValueRef sampler) {
 						if (heapSamplerLoads.count(sampler)) {
 							auto samplerType = builder.declareType(SPIRV::Type(SPIRV::Type::SamplerTag {}));
@@ -11642,7 +12418,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 								auto type = llvmTypeToSPIRVType(builder, memberType);
 								auto elm = builder.encodeCompositeExtract(type, val, { static_cast<uint32_t>(i) });
 
-								if (i == pointSizeOutputIndex) {
+								if (outputStoreKinds[i] == OutputStoreKind::Ignored) {
+									continue;
+								} else if (i == pointSizeOutputIndex) {
 									builder.encodeStore(pointSizeVar, elm);
 								} else if (i == _positionOutputIndex) {
 									auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
@@ -11936,6 +12714,11 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		builder.encodeOpWithoutResult(SPIRV::Opcode::EndInvocationInterlockEXT, {});
 		builder.encodeReturn();
 		builder.endFunction();
+	}
+	for (const auto& [key, function]: tileImageAccess) {
+		auto sampledType = builder.reverseLookupType(key.first)->targetType;
+		auto texelType = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 4, sampledType));
+		emitTileImageAccess(builder, function, tileCoordinateType, texelType, key.second);
 	}
 };
 
@@ -12283,7 +13066,11 @@ void Iridium::AIR::Library::buildModule(SPIRV::Builder& builder, OutputInfo& out
 	builder.setVersion(1, 5);
 
 	for (auto& [name, func]: _functions) {
-		func.analyze(builder, _outputInfo);
+		try {
+			func.analyze(builder, _outputInfo);
+		} catch (const std::exception& error) {
+			throw std::runtime_error("function " + name + ": " + error.what());
+		}
 	}
 
 	outputInfo = _outputInfo;

@@ -7,6 +7,7 @@
 #include <indium/render-pipeline.hpp>
 
 #include <memory>
+#include <stdexcept>
 
 namespace Indium {
 	class RenderPassDescriptor;
@@ -142,6 +143,21 @@ namespace Indium {
 		virtual void setFragmentSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) = 0;
 		virtual void setFragmentTexture(const std::shared_ptr<Texture>& texture, size_t index) = 0;
 		virtual void setFragmentTextures(std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) = 0;
+
+		virtual void setTileBytes(const void*, size_t, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileBuffer(const std::shared_ptr<Buffer>&, size_t, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileBuffers(const std::vector<std::shared_ptr<Buffer>>&, const std::vector<size_t>&, Range<size_t>) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileBufferOffset(size_t, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileTexture(const std::shared_ptr<Texture>&, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileTextures(const std::vector<std::shared_ptr<Texture>>&, Range<size_t>) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileSamplerState(const std::shared_ptr<SamplerState>&, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileSamplerState(const std::shared_ptr<SamplerState>&, float, float, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileSamplerStates(const std::vector<std::shared_ptr<SamplerState>>&, Range<size_t>) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileSamplerStates(const std::vector<std::shared_ptr<SamplerState>>&, const std::vector<float>&, const std::vector<float>&, Range<size_t>) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileThreadgroupMemoryLength(size_t, size_t, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void dispatchThreadsPerTile(Size) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual size_t tileWidth() const { return 0; }
+		virtual size_t tileHeight() const { return 0; }
 
 		virtual void useResource(std::shared_ptr<Resource> resource, ResourceUsage usage, RenderStages stages) = 0;
 		virtual void useResources(const std::vector<std::shared_ptr<Resource>>& resources, ResourceUsage usage, RenderStages stages) = 0;

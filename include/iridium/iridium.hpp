@@ -219,6 +219,26 @@ namespace Iridium {
 		std::optional<uint32_t> patchIDPatchLocation;
 		std::optional<uint32_t> instanceIDPatchLocation;
 		std::optional<uint32_t> baseInstancePatchLocation;
+		/** True when this function needs render-pass tile imageblock storage. */
+		bool implicitImageblock = false;
+		/** True for a fragment function with [[imageblock_data]], which tile pipelines must refuse. */
+		bool fragmentImageblock = false;
+		struct ImageblockInfo {
+			uint32_t widthSpecializationID = 0;
+			uint32_t heightSpecializationID = 0;
+			uint32_t wordCountSpecializationID = 0;
+			size_t sampleLength = 0;
+		};
+		std::optional<ImageblockInfo> imageblock;
+		struct TileAttachmentInfo {
+			size_t attachment = 0;
+			size_t textureIndex = 0;
+			size_t offset = 0;
+			size_t size = 0;
+			std::string typeName;
+			std::string name;
+		};
+		std::vector<TileAttachmentInfo> tileAttachments;
 		std::vector<FunctionConstantInfo> functionConstants;
 		std::vector<BindingInfo> bindings;
 		std::vector<EmbeddedSampler> embeddedSamplers;
@@ -257,6 +277,7 @@ namespace Iridium {
 			size_t elementSize = 0;
 		};
 		std::vector<ThreadgroupArgumentInfo> threadgroupArguments;
+		size_t staticThreadgroupMemoryLength = 0;
 
 		/** For a kernel: the most threads a threadgroup may have, as the module declares it, or 0 when it declares none. */
 		size_t maxTotalThreadsPerThreadgroup = 0;

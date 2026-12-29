@@ -120,10 +120,15 @@ namespace Indium {
 		std::optional<std::array<uint32_t, 3>> gridSizeSpecializationIDs;
 		// see FunctionReflection::numSamplesSpecializationID
 		std::optional<uint32_t> numSamplesSpecializationID;
+		std::optional<FunctionReflection::ImageblockInfo> imageblock;
+		bool implicitImageblock = false;
+		bool fragmentImageblock = false;
+		std::vector<FunctionReflection::TileAttachmentInfo> tileAttachments;
 		// see FunctionReflection::textureFlags
 		std::optional<FunctionReflection::TextureFlags> textureFlags;
 		// see FunctionReflection::threadgroupArguments
 		std::vector<ThreadgroupArgumentInfo> threadgroupArguments;
+		size_t staticThreadgroupMemoryLength = 0;
 		// see FunctionReflection::maxTotalThreadsPerThreadgroup
 		size_t maxTotalThreadsPerThreadgroup = 0;
 		// The internalIndex of each sampler binding the function samples a depth comparison through (sample_compare,

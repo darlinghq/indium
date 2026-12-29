@@ -24,3 +24,18 @@ set_target_properties(indium-test-air-unpack
 		CXX_STANDARD_REQUIRED ON
 		CXX_EXTENSIONS OFF
 )
+
+add_test(NAME air-unpack COMMAND indium-test-air-unpack)
+
+add_executable(indium-test-air-packing air-packing.cpp)
+target_link_libraries(indium-test-air-packing PRIVATE indium indium_private)
+set_target_properties(indium-test-air-packing PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+find_program(SPIRV_VAL spirv-val REQUIRED)
+find_program(SPIRV_DIS spirv-dis REQUIRED)
+set(packing_fixture "${CMAKE_CURRENT_SOURCE_DIR}/air-packing.metallib")
+add_test(NAME air-packing-native COMMAND "${CMAKE_COMMAND}"
+	-DTRANSLATE=$<TARGET_FILE:mtl2spv> -DVALIDATE=${SPIRV_VAL} -DDISASSEMBLE=${SPIRV_DIS}
+	-DINPUT=${packing_fixture} -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/air-packing.spv
+	-P "${CMAKE_CURRENT_SOURCE_DIR}/check-packing.cmake")
+add_test(NAME air-packing COMMAND indium-test-air-packing "${packing_fixture}")

@@ -11,10 +11,13 @@
 #include <array>
 #include <variant>
 #include <vector>
+#include <unordered_map>
 
 namespace Indium {
 	class PrivateCommandBuffer;
 	class PrivateRenderPipelineState;
+	class PrivateTileRenderPipelineState;
+	class ComputePipelineVariant;
 	class PrivateDevice;
 	class SamplerState;
 	class VisibilityResults;
@@ -28,6 +31,12 @@ namespace Indium {
 		std::weak_ptr<PrivateCommandBuffer> _privateCommandBuffer;
 		std::shared_ptr<PrivateDevice> _privateDevice;
 		std::shared_ptr<PrivateRenderPipelineState> _privatePSO;
+		std::shared_ptr<PrivateTileRenderPipelineState> _tilePSO;
+		FunctionResources _tileFunctionResources;
+		SavedFunctionResources _savedTileFunctionResources;
+		std::unordered_map<size_t, std::shared_ptr<PrivateTexture>> _tileAttachmentScratch;
+		std::unordered_map<size_t, size_t> _tileThreadgroupMemoryLengths;
+		std::vector<std::shared_ptr<ComputePipelineVariant>> _savedTilePipelines;
 		// made when a pipeline is first set with pipeline timing on (Device::setPipelineTimingEnabled())
 		std::shared_ptr<PipelineTimer> _timer;
 		VkFramebuffer _framebuffer = VK_NULL_HANDLE;
@@ -234,6 +243,20 @@ namespace Indium {
 		virtual void setFragmentSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) override;
 		virtual void setFragmentTexture(const std::shared_ptr<Texture>& texture, size_t index) override;
 		virtual void setFragmentTextures(std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) override;
+		virtual void setTileBytes(const void* bytes, size_t length, size_t index) override;
+		virtual void setTileBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) override;
+		virtual void setTileBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) override;
+		virtual void setTileBufferOffset(size_t offset, size_t index) override;
+		virtual void setTileTexture(const std::shared_ptr<Texture>& texture, size_t index) override;
+		virtual void setTileTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) override;
+		virtual void setTileSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) override;
+		virtual void setTileSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) override;
+		virtual void setTileSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) override;
+		virtual void setTileSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) override;
+		virtual void setTileThreadgroupMemoryLength(size_t length, size_t offset, size_t index) override;
+		virtual void dispatchThreadsPerTile(Size threadsPerTile) override;
+		virtual size_t tileWidth() const override;
+		virtual size_t tileHeight() const override;
 
 		virtual void useResource(std::shared_ptr<Resource> resource, ResourceUsage usage, RenderStages stages) override;
 		virtual void useResources(const std::vector<std::shared_ptr<Resource>>& resources, ResourceUsage usage, RenderStages stages) override;

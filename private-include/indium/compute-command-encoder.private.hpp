@@ -33,6 +33,7 @@ namespace Indium {
 		ScratchArena _scratch;
 		// the length asked for each threadgroup memory argument index (see setThreadgroupMemoryLength())
 		std::unordered_map<size_t, size_t> _threadgroupMemoryLengths;
+		Size _imageblockSize { 1, 1, 1 };
 		// the region setStageInRegion() set; without one, an empty region at the origin
 		Region _stageInRegion {};
 		// whether the commands of the encoder are ordered by what they access (see HazardTracker)

@@ -65,6 +65,16 @@ namespace Indium {
 		std::shared_ptr<LinkedFunctions> fragmentLinkedFunctions;
 	};
 
+	struct TileRenderPipelineDescriptor {
+		std::shared_ptr<Function> tileFunction;
+		std::unordered_map<size_t, PipelineBufferDescriptor> tileBuffers;
+		std::vector<PixelFormat> colorAttachments;
+		size_t rasterSampleCount = 1;
+		bool threadgroupSizeMatchesTileSize = false;
+		size_t maxTotalThreadsPerThreadgroup = 0;
+		Size requiredThreadsPerThreadgroup { 0, 0, 0 };
+	};
+
 	class RenderPipelineState {
 	public:
 		virtual ~RenderPipelineState() = 0;
@@ -78,6 +88,9 @@ namespace Indium {
 		virtual std::shared_ptr<FunctionHandle> functionHandle(std::shared_ptr<Function> function, RenderStages stage) = 0;
 		/** A table of `descriptor.functionCount` entries that name no function yet, for the stage `stage`. */
 		virtual std::shared_ptr<VisibleFunctionTable> newVisibleFunctionTable(const VisibleFunctionTableDescriptor& descriptor, RenderStages stage) = 0;
+		virtual bool isTilePipeline() const { return false; }
+		virtual size_t tileImageblockSampleLength() const { return 0; }
+		virtual size_t tileImageblockMemoryLength(Size dimensions) const { return 0; }
 
 		INDIUM_PROPERTY_READONLY(size_t, m, M,axTotalThreadsPerThreadgroup);
 		INDIUM_PROPERTY_READONLY(bool, t, T,hreadgroupSizeMatchesTileSize);

@@ -10,6 +10,7 @@
 #include <indium/instance.private.hpp>
 #include <indium/command-queue.private.hpp>
 #include <indium/render-pipeline.private.hpp>
+#include <indium/tile-render-pipeline.private.hpp>
 #include <indium/buffer.private.hpp>
 #include <indium/library.private.hpp>
 #include <indium/sampler.private.hpp>
@@ -236,6 +237,22 @@ namespace {
 			functionInfo.externalFunctions = info.externalFunctions;
 			functionInfo.callsThroughAddresses = info.callsThroughAddresses;
 			functionInfo.usesResourceHeap = info.usesResourceHeap;
+			functionInfo.implicitImageblock = info.implicitImageblock;
+			functionInfo.fragmentImageblock = info.fragmentImageblock;
+			for (const auto& attachment: info.tileAttachments) {
+				functionInfo.tileAttachments.push_back(Indium::FunctionReflection::TileAttachmentInfo {
+					attachment.attachment, attachment.textureIndex, attachment.offset, attachment.size,
+					attachment.typeName, attachment.name,
+				});
+			}
+			if (info.imageblock) {
+				functionInfo.imageblock = Indium::FunctionReflection::ImageblockInfo {
+					info.imageblock->widthSpecializationID,
+					info.imageblock->heightSpecializationID,
+					info.imageblock->wordCountSpecializationID,
+					info.imageblock->sampleLength,
+				};
+			}
 
 			for (const auto& binding: info.bindings) {
 				static_assert(static_cast<uint8_t>(Iridium::TextureAccessType::Sample) == static_cast<uint8_t>(Indium::TextureAccessType::Sample));
@@ -285,6 +302,7 @@ namespace {
 
 			functionInfo.stageInRegionSpecializationIDs = info.stageInRegionSpecializationIDs;
 			functionInfo.gridSizeSpecializationIDs = info.gridSizeSpecializationIDs;
+			functionInfo.staticThreadgroupMemoryLength = info.staticThreadgroupMemoryLength;
 			if (const auto& flags = info.textureFlags) {
 				functionInfo.textureFlags = Indium::FunctionReflection::TextureFlags { flags->pushConstantOffset, flags->pushConstantSize, flags->nullMaskOffset, flags->srgbWriteMaskOffset };
 			}
@@ -625,6 +643,7 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		_shaderCapabilityFeatures.shaderInt16 = supported.features.shaderInt16;
 		_shaderCapabilityFeatures.shaderInt64 = supported.features.shaderInt64;
 		_shaderCapabilityFeatures.shaderFloat64 = supported.features.shaderFloat64;
+		_shaderCapabilityFeatures.shaderFloat16 = supported12.shaderFloat16;
 
 		auto add = [&](bool supportedFeature, Feature feature) {
 			if (supportedFeature) {
@@ -1487,6 +1506,11 @@ std::shared_ptr<Indium::RenderPipelineState> Indium::PrivateDevice::newRenderPip
 	return std::make_shared<PrivateRenderPipelineState>(shared_from_this(), descriptor);
 };
 
+std::shared_ptr<Indium::RenderPipelineState> Indium::PrivateDevice::newTileRenderPipelineState(const TileRenderPipelineDescriptor& descriptor) {
+	ensureLogicalDevice();
+	return std::make_shared<PrivateTileRenderPipelineState>(shared_from_this(), descriptor);
+};
+
 std::shared_ptr<Indium::ComputePipelineState> Indium::PrivateDevice::newComputePipelineState(const ComputePipelineDescriptor& descriptor, PipelineOption options, std::shared_ptr<ComputePipelineReflection> reflection) {
 	ensureLogicalDevice();
 	// The reflection options only ask for argument information, which every function carries
@@ -2166,6 +2190,22 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				functionInfo.numSamplesSpecializationID = id;
 			}
 
+			if (auto imageblock = functionReflection.imageblock) {
+				if (functionReflection.functionType != FunctionType::Kernel || imageblock->sampleLength == 0
+					|| imageblock->storageElementSize == 0) {
+					return fail("function '" + name + "' has invalid explicit imageblock reflection");
+				}
+				for (auto id: { imageblock->widthSpecializationID, imageblock->heightSpecializationID, imageblock->wordCountSpecializationID }) {
+					if (id < 3 || !specializationIDs.insert(id).second) {
+						return fail("function '" + name + "' reuses an explicit imageblock specialization ID");
+					}
+				}
+				functionInfo.imageblock = imageblock;
+			}
+			functionInfo.implicitImageblock = functionReflection.implicitImageblock;
+			functionInfo.fragmentImageblock = functionReflection.fragmentImageblock;
+			functionInfo.tileAttachments = functionReflection.tileAttachments;
+
 			if (auto flags = functionReflection.textureFlags) {
 				// the two vectors are 16 bytes each, inside the range, and do not overlap; Vulkan wants whole words
 				const uint32_t vectorBytes = 16;
@@ -2203,10 +2243,14 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				}
 			}
 			functionInfo.threadgroupArguments = functionReflection.threadgroupArguments;
+			functionInfo.staticThreadgroupMemoryLength = functionReflection.staticThreadgroupMemoryLength;
 		}
 
 		if (functionReflection.maxTotalThreadsPerThreadgroup && functionReflection.functionType != FunctionType::Kernel) {
 			return fail("function '" + name + "' is not a kernel and has a threadgroup size limit");
+		}
+		if (functionReflection.staticThreadgroupMemoryLength && functionReflection.functionType != FunctionType::Kernel) {
+			return fail("function '" + name + "' is not a kernel and has static threadgroup memory");
 		}
 		functionInfo.maxTotalThreadsPerThreadgroup = functionReflection.maxTotalThreadsPerThreadgroup;
 
