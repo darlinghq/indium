@@ -14,6 +14,7 @@
 namespace Indium {
 	class PrivateDevice;
 	class PrivateFunction;
+	class TessellationStages;
 	struct FunctionInfo;
 
 	/**
@@ -43,6 +44,9 @@ namespace Indium {
 			std::optional<VertexDescriptor> _vertexDescriptor;
 			std::shared_ptr<LinkedFunctions> _vertexLinkedFunctions;
 			std::shared_ptr<LinkedFunctions> _fragmentLinkedFunctions;
+			std::unique_ptr<TessellationStages> _tessellationStages;
+			TessellationPartitionMode _tessellationPartitionMode = TessellationPartitionMode::Pow2;
+			Winding _tessellationOutputWindingOrder = Winding::Clockwise;
 
 			std::vector<VkVertexInputBindingDescription> _vertexBindingDescs;
 			std::vector<VkVertexInputAttributeDescription> _vertexAttrDescs;
@@ -97,6 +101,9 @@ namespace Indium {
 
 			const FunctionInfo& vertexFunctionInfo();
 			const FunctionInfo& fragmentFunctionInfo();
+			bool tessellation() const { return _tessellationStages != nullptr; }
+			uint32_t tessellationControlPointCount() const;
+			const std::optional<VertexDescriptor>& vertexDescriptor() const { return _vertexDescriptor; }
 
 			INDIUM_PROPERTY_READONLY_OBJECT(PrivateDevice, p, P,rivateDevice);
 

@@ -972,6 +972,7 @@ namespace Indium {
 			case FunctionType::Invalid:      throw BadEnumValue();
 
 			case FunctionType::Vertex:       return VK_SHADER_STAGE_VERTEX_BIT;
+			case FunctionType::PostTessellationVertex: return VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
 			case FunctionType::Fragment:     return VK_SHADER_STAGE_FRAGMENT_BIT;
 			case FunctionType::Kernel:       return VK_SHADER_STAGE_COMPUTE_BIT;
 			case FunctionType::Intersection: return VK_SHADER_STAGE_INTERSECTION_BIT_KHR;

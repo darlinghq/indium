@@ -27,6 +27,17 @@ bool known(Iridium::FunctionType value) {
 		case Iridium::FunctionType::Fragment:
 		case Iridium::FunctionType::Kernel:
 		case Iridium::FunctionType::Visible:
+		case Iridium::FunctionType::PostTessellationVertex:
+			return true;
+	}
+	return false;
+}
+
+bool known(Iridium::PatchTopology value) {
+	switch (value) {
+		case Iridium::PatchTopology::None:
+		case Iridium::PatchTopology::Triangle:
+		case Iridium::PatchTopology::Quad:
 			return true;
 	}
 	return false;
@@ -334,8 +345,18 @@ void write(Writer& out, const Iridium::FunctionInfo::ThreadgroupArgumentInfo& va
 }
 
 void write(Writer& out, const Iridium::FunctionInfo& value) {
-	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, argumentBuffers, stageInterface, threadgroupArguments, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions, callsThroughAddresses, usesResourceHeap, textureFlags] = value;
+	const auto& [type, patchTopology, patchControlPointCount, patchIDPatchLocation, instanceIDPatchLocation,
+		baseInstancePatchLocation, functionConstants, bindings, embeddedSamplers, arguments, argumentBuffers,
+		stageInterface, threadgroupArguments, maxTotalThreadsPerThreadgroup,
+		stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions,
+		callsThroughAddresses, usesResourceHeap, textureFlags] = value;
 	out.enumerator(type);
+	out.enumerator(patchTopology);
+	out.u32(patchControlPointCount);
+	for (const auto& location: { patchIDPatchLocation, instanceIDPatchLocation, baseInstancePatchLocation }) {
+		out.boolean(location.has_value());
+		if (location) out.u32(*location);
+	}
 	out.u32(static_cast<uint32_t>(functionConstants.size()));
 	for (const auto& item: functionConstants) {
 		write(out, item);
@@ -418,7 +439,7 @@ constexpr size_t minArgumentBytes = 1 + 8 + 4 + 4 + 8 + 8 + 4;
 constexpr size_t minArgumentBufferMemberBytes = 4 + 1 + 4 * 8 + 1 + 1 + 1;
 constexpr size_t minArgumentBufferBytes = 8 + 4 + 8 + 8 + 4;
 constexpr size_t minThreadgroupArgumentBytes = 8 + 4 + 8;
-constexpr size_t minFunctionBytes = 1 + 7 * 4 + 8 + 1 + 1 + 4 + 1 + 1 + 1;
+constexpr size_t minFunctionBytes = 1 + 1 + 4 + 1 + 1 + 7 * 4 + 8 + 1 + 1 + 4 + 1 + 1 + 1;
 
 void read(Reader& in, Iridium::FunctionConstantInfo& value) {
 	value.name = in.string();
@@ -533,6 +554,11 @@ void readList(Reader& in, std::vector<T>& list, size_t minimumBytes) {
 
 void read(Reader& in, Iridium::FunctionInfo& value) {
 	value.type = in.enumerator<Iridium::FunctionType>();
+	value.patchTopology = in.enumerator<Iridium::PatchTopology>();
+	value.patchControlPointCount = in.u32();
+	if (in.boolean()) value.patchIDPatchLocation = in.u32();
+	if (in.boolean()) value.instanceIDPatchLocation = in.u32();
+	if (in.boolean()) value.baseInstancePatchLocation = in.u32();
 	readList(in, value.functionConstants, minFunctionConstantBytes);
 	readList(in, value.bindings, minBindingBytes);
 	readList(in, value.embeddedSamplers, minEmbeddedSamplerBytes);

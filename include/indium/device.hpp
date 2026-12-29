@@ -402,6 +402,7 @@ namespace Indium {
 		virtual void wakeupEventLoop() = 0;
 
 		virtual bool supportsPixelFormatMSAA(PixelFormat format, uint32_t sampleCount) const = 0;
+		virtual bool supportsTessellation() const = 0;
 		virtual uint32_t maxPerStageDescriptorSamplers() const = 0;
 		virtual Size sparseTileSize(TextureType textureType, PixelFormat pixelFormat, uint32_t sampleCount, size_t tileSizeInBytes) const = 0;
 	};

@@ -37,6 +37,13 @@ namespace Iridium {
 		// a [[visible]] function: not an entry point, but what a function table entry or a direct call of an entry
 		// function can name. Its FunctionInfo has nothing but the type.
 		Visible = 4,
+		PostTessellationVertex = 5,
+	};
+
+	enum class PatchTopology {
+		None,
+		Triangle,
+		Quad,
 	};
 
 	enum class BindingType {
@@ -206,6 +213,12 @@ namespace Iridium {
 
 	struct FunctionInfo {
 		FunctionType type;
+		PatchTopology patchTopology = PatchTopology::None;
+		// Zero denotes a patch function that does not read control points.
+		uint32_t patchControlPointCount = 0;
+		std::optional<uint32_t> patchIDPatchLocation;
+		std::optional<uint32_t> instanceIDPatchLocation;
+		std::optional<uint32_t> baseInstancePatchLocation;
 		std::vector<FunctionConstantInfo> functionConstants;
 		std::vector<BindingInfo> bindings;
 		std::vector<EmbeddedSampler> embeddedSamplers;

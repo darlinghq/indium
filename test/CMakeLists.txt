@@ -140,6 +140,7 @@ add_subdirectory(render-pipeline-variant-pass)
 add_subdirectory(render-pipeline-topology)
 add_subdirectory(quad-functions)
 add_subdirectory(diagnostics)
+add_subdirectory(tessellation)
 
 # cube, cubemap, lighting and texturing include <glm/gtx/transform.hpp> and
 # <glm/gtx/type_aligned.hpp>, and GLM 1.0.3 hard-errors in every gtx header

@@ -450,6 +450,11 @@ namespace Indium {
 		 * flags and the compute pipeline from it.
 		 */
 		FunctionType functionType = FunctionType::Invalid;
+		PatchType patchType = PatchType::None;
+		uint32_t patchControlPointCount = 0;
+		std::optional<uint32_t> patchIDPatchLocation;
+		std::optional<uint32_t> instanceIDPatchLocation;
+		std::optional<uint32_t> baseInstancePatchLocation;
 
 		/**
 		 * Every resource the function accesses, in either order. indium builds

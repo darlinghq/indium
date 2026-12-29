@@ -27,6 +27,8 @@ namespace Iridium {
 
 		enum class ExecutionModel: uint32_t {
 			Vertex = 0,
+			TessellationControl = 1,
+			TessellationEvaluation = 2,
 			Fragment = 4,
 			GLCompute = 5,
 		};
@@ -38,6 +40,7 @@ namespace Iridium {
 			Builtin = 11,
 			NoPerspective = 13,
 			Flat = 14,
+			Patch = 15,
 			Centroid = 16,
 			Invariant = 18,
 			NonWritable = 24,
@@ -56,6 +59,10 @@ namespace Iridium {
 			CullDistance = 4,
 			VertexID = 5,
 			PrimitiveId = 7,
+			InvocationId = 8,
+			TessLevelOuter = 11,
+			TessLevelInner = 12,
+			TessCoord = 13,
 			Layer = 9,
 			ViewportIndex = 10,
 			FragCoord = 15,
@@ -99,6 +106,7 @@ namespace Iridium {
 			Matrix = 0,
 			Shader = 1,
 			Geometry = 2,
+			Tessellation = 3,
 			Addresses = 4,
 			Float16 = 9,
 			Float64 = 10,
@@ -174,12 +182,20 @@ namespace Iridium {
 		constexpr ResultID ResultIDInvalid = 0;
 
 		enum class ExecutionMode: uint32_t {
+			SpacingEqual = 1,
+			SpacingFractionalEven = 2,
+			SpacingFractionalOdd = 3,
+			VertexOrderCw = 4,
+			VertexOrderCcw = 5,
 			OriginUpperLeft = 7,
 			OriginLowerLeft = 8,
 			EarlyFragmentTests = 9,
 			DepthReplacing = 12,
 			DepthGreater = 14,
 			DepthLess = 15,
+			Triangles = 22,
+			Quads = 24,
+			OutputVertices = 26,
 			LocalSizeId = 38,
 			PostDepthCoverage = 4446,
 			StencilRefReplacingEXT = 5027,

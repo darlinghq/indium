@@ -310,6 +310,7 @@ namespace Indium {
 		Vertex = 1,
 		Fragment = 2,
 		Kernel = 3,
+		PostTessellationVertex = 4,
 		Visible = 5,
 		Intersection = 6,
 		Mesh = 7,

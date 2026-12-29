@@ -281,7 +281,8 @@ struct CallGraphWalk {
 				if (DynamicLLVM::LLVMIsDeclaration(callee)) {
 					// intrinsics are translated one by one later, and an undefined weak function is null (see
 					// resolveUndefinedWeakFunctions); anything else has nothing to inline
-					if (calleeName.compare(0, 4, "air.") != 0 && calleeName.compare(0, 5, "llvm.") != 0 && !isUndefinedWeakFunction(callee)) {
+					if (calleeName.compare(0, 4, "air.") != 0 && calleeName.compare(0, 5, "llvm.") != 0
+						&& calleeName != "_Z2CP.MTL_CONTROL_POINT_FN" && !isUndefinedWeakFunction(callee)) {
 						throw std::runtime_error("Call to function " + calleeName + ", which has no body");
 					}
 					continue;
@@ -8203,6 +8204,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	SPIRV::ResultID globalInvocationIdVar = SPIRV::ResultIDInvalid;
 	std::unordered_map<uint32_t, SPIRV::ResultID> computeInputVars;
 	std::unordered_map<uint32_t, SPIRV::ResultID> stageIntegerInputVars;
+	struct PatchControlPointInput {
+		SPIRV::ResultID valueType;
+		SPIRV::ResultID interfaceType;
+		SPIRV::ResultID variable;
+	};
+	std::vector<PatchControlPointInput> patchControlPointInputs;
+	uint32_t nextPatchBuiltinLocation = 0;
+	bool postTessellationVertex = false;
 
 	// The Input variable of a compute built-in, declared on first use.
 	auto computeInput = [&](SPIRV::BuiltinID builtin, SPIRV::ResultID valueType) {
@@ -8299,18 +8308,65 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				|| isMarked(descriptor, "air.sample");
 		});
 	auto entryFunction = ordered ? builder.declareFunction(funcType) : funcID;
+	LLVMValueRef patch = nullptr;
+	if (selectedStage == 0) {
+		for (size_t i = 3; i < rootInfoOperands.size(); ++i) {
+			auto operand = rootInfoOperands[i];
+			if (!operand || !DynamicLLVM::LLVMIsAMDNode(operand)) continue;
+			std::vector<LLVMValueRef> fields(DynamicLLVM::LLVMGetMDNodeNumOperands(operand));
+			DynamicLLVM::LLVMGetMDNodeOperands(operand, fields.data());
+			if (!fields.empty() && fields[0] && DynamicLLVM::LLVMIsAMDString(fields[0])
+				&& llvmMDStringToStringView(fields[0]) == "air.patch") {
+				if (patch) {
+					throw ImpossibleResultID("entry function has duplicate patch metadata");
+				}
+				patch = operand;
+			}
+		}
+	}
+	if (patch) {
+		std::vector<LLVMValueRef> fields(DynamicLLVM::LLVMGetMDNodeNumOperands(patch));
+		DynamicLLVM::LLVMGetMDNodeOperands(patch, fields.data());
+		if (fields.size() < 2 || !fields[0] || !DynamicLLVM::LLVMIsAMDString(fields[0])
+			|| llvmMDStringToStringView(fields[0]) != "air.patch" || !fields[1] || !DynamicLLVM::LLVMIsAMDString(fields[1])) {
+			throw ImpossibleResultID("entry function has malformed patch metadata");
+		}
+		auto topology = llvmMDStringToStringView(fields[1]);
+		funcInfo.patchTopology = topology == "triangle" ? PatchTopology::Triangle
+			: topology == "quad" ? PatchTopology::Quad : PatchTopology::None;
+		if (funcInfo.patchTopology == PatchTopology::None) {
+			throw ImpossibleResultID("entry function has an unknown patch topology");
+		}
+		if (fields.size() > 2) {
+			if (fields.size() != 4 || !fields[2] || !DynamicLLVM::LLVMIsAMDString(fields[2])
+				|| llvmMDStringToStringView(fields[2]) != "air.patch_control_point" || !fields[3]
+				|| !DynamicLLVM::LLVMIsAConstantInt(fields[3])) {
+				throw ImpossibleResultID("entry function has malformed patch control-point metadata");
+			}
+			funcInfo.patchControlPointCount = DynamicLLVM::LLVMConstIntGetZExtValue(fields[3]);
+			if (funcInfo.patchControlPointCount < 1 || funcInfo.patchControlPointCount > 32) {
+				throw ImpossibleResultID("patch control-point count is outside 1 to 32");
+			}
+		}
+		postTessellationVertex = true;
+	}
 
 	if (selectedStage == 0) {
-		// this is a vertex shader
-
-		funcInfo.type = FunctionType::Vertex;
+		funcInfo.type = postTessellationVertex ? FunctionType::PostTessellationVertex : FunctionType::Vertex;
 
 		builder.addEntryPoint(SPIRV::EntryPoint {
-			SPIRV::ExecutionModel::Vertex,
+			postTessellationVertex ? SPIRV::ExecutionModel::TessellationEvaluation : SPIRV::ExecutionModel::Vertex,
 			entryFunction.id,
 			_name,
 			{},
 		});
+		if (postTessellationVertex) {
+			builder.requireCapability(SPIRV::Capability::Tessellation);
+			builder.addExecutionMode(funcID.id, { funcInfo.patchTopology == PatchTopology::Triangle
+				? SPIRV::ExecutionMode::Triangles : SPIRV::ExecutionMode::Quads, false, {} });
+			builder.addExecutionMode(funcID.id, { SPIRV::ExecutionMode::SpacingEqual, false, {} });
+			builder.addExecutionMode(funcID.id, { SPIRV::ExecutionMode::VertexOrderCw, false, {} });
+		}
 
 		// declare the GLSL PerVertex structure. An output interface block carries no explicit layout.
 		std::unordered_set<SPIRV::Decoration> positionDecorations {
@@ -8338,20 +8394,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 		builder.referenceGlobalVariable(perVertexVar);
 
-		// Indium can draw points with any vertex function, and Vulkan then requires the point size to be
-		// written. Metal's default point size is 1.
-		auto pointSizePtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, floatType, 8));
-		pointSizeVar = builder.addGlobalVariable(pointSizePtrType, SPIRV::StorageClass::Output);
-		builder.addDecoration(pointSizeVar, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::PointSize) } });
-		builder.referenceGlobalVariable(pointSizeVar);
-		builder.encodeStore(pointSizeVar, builder.declareConstantScalar<float>(1.0f));
+		if (!postTessellationVertex) {
+			// Indium can draw points with any vertex function, and Vulkan then requires the point size to be
+			// written. Metal's default point size is 1.
+			auto pointSizePtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, floatType, 8));
+			pointSizeVar = builder.addGlobalVariable(pointSizePtrType, SPIRV::StorageClass::Output);
+			builder.addDecoration(pointSizeVar, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::PointSize) } });
+			builder.referenceGlobalVariable(pointSizeVar);
+			builder.encodeStore(pointSizeVar, builder.declareConstantScalar<float>(1.0f));
 
-		// declare the GLSL VertexIndex input variable
-		vertexIndexVar = builder.addGlobalVariable(ptrIntType, SPIRV::StorageClass::Input);
-
-		builder.addDecoration(vertexIndexVar, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::VertexIndex) } });
-
-		builder.referenceGlobalVariable(vertexIndexVar);
+			vertexIndexVar = builder.addGlobalVariable(ptrIntType, SPIRV::StorageClass::Input);
+			builder.addDecoration(vertexIndexVar, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::VertexIndex) } });
+			builder.referenceGlobalVariable(vertexIndexVar);
+		}
 
 	} else if (selectedStage == 1) {
 		// this is a fragment shader
@@ -8473,6 +8528,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	auto isPositionOutput = [&](LLVMValueRef descriptor) {
 		return isMarked(descriptor, "air.position");
 	};
+	auto isRasterVertex = [&]() {
+		return funcInfo.type == FunctionType::Vertex || funcInfo.type == FunctionType::PostTessellationVertex;
+	};
 	auto descriptorKind = [](LLVMValueRef descriptor) -> std::string_view {
 		std::vector<LLVMValueRef> info(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
 		DynamicLLVM::LLVMGetMDNodeOperands(descriptor, info.data());
@@ -8517,7 +8575,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto type = llvmTypeToSPIRVType(builder, llvmType);
 
 			if (isPositionOutput(returnValueOperand)) {
-				if (funcInfo.type != FunctionType::Vertex || type != vec4Type) {
+				if (!isRasterVertex() || type != vec4Type) {
 					throw ImpossibleResultID("output member " + std::to_string(i) + " has an invalid air.position type");
 				}
 				_positionOutputIndex = i;
@@ -8636,7 +8694,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				continue;
 			}
 
-			bool ordinary = (funcInfo.type == FunctionType::Vertex && kind == "air.vertex_output")
+			bool ordinary = (isRasterVertex() && kind == "air.vertex_output")
 				|| (funcInfo.type == FunctionType::Fragment && kind == "air.render_target");
 			if (!ordinary && kind.substr(0, 4) == "air.") {
 				throw ImpossibleResultID("output member " + std::to_string(i) + " of kind " + std::string(kind) + " is not supported");
@@ -8649,7 +8707,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
 			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { airInterfaceLocation(returnValueOperand, location) } });
-			if (funcInfo.type == FunctionType::Vertex) recordVarying(returnValueOperand, airInterfaceLocation(returnValueOperand, location));
+			if (isRasterVertex()) recordVarying(returnValueOperand, airInterfaceLocation(returnValueOperand, location));
 			++location;
 			_outputValueIDs.push_back(var);
 			_outputStoreTypes.push_back(storeType);
@@ -8660,7 +8718,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	} else if (DynamicLLVM::LLVMGetTypeKind(funcRetType) != LLVMVoidTypeKind) {
 		auto type = llvmTypeToSPIRVType(builder, funcRetType);
 		if (!returnValueOperands.empty() && isPositionOutput(returnValueOperands[0])) {
-			if (funcInfo.type != FunctionType::Vertex || type != vec4Type) {
+			if (!isRasterVertex() || type != vec4Type) {
 				throw ImpossibleResultID("unsupported single position output type");
 			}
 			_positionOutputIndex = 0;
@@ -8671,7 +8729,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		} else {
 			auto kind = returnValueOperands.empty() ? std::string_view() : descriptorKind(returnValueOperands[0]);
 			if (!returnValueOperands.empty() && kind.substr(0, 4) == "air."
-				&& ((funcInfo.type == FunctionType::Vertex && kind != "air.vertex_output")
+				&& ((isRasterVertex() && kind != "air.vertex_output")
 					|| (funcInfo.type == FunctionType::Fragment && kind != "air.render_target"))) {
 				throw ImpossibleResultID("output of kind " + std::string(kind) + " is not supported");
 			}
@@ -8685,7 +8743,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
 			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Output);
 			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { returnValueOperands.empty() ? 0 : airInterfaceLocation(returnValueOperands[0], 0) } });
-			if (!returnValueOperands.empty() && funcInfo.type == FunctionType::Vertex) {
+			if (!returnValueOperands.empty() && isRasterVertex()) {
 				recordVarying(returnValueOperands[0], airInterfaceLocation(returnValueOperands[0], 0));
 			}
 			_outputValueIDs.push_back(var);
@@ -8698,6 +8756,29 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 	// the resources bound at program scope follow the declared parameters
 	parameterOperands.insert(parameterOperands.end(), _programScopeBindings.begin(), _programScopeBindings.end());
+	if (postTessellationVertex) {
+		for (auto parameter: parameterOperands) {
+			auto info = airParameterOperands(parameter);
+			auto kind = airParameterKind(info);
+			auto includeLocation = [&](LLVMValueRef descriptor) {
+				auto location = findAIMDValue(descriptor, "air.location_index");
+				if (location && DynamicLLVM::LLVMIsAConstantInt(location)) {
+					nextPatchBuiltinLocation = std::max(nextPatchBuiltinLocation,
+						static_cast<uint32_t>(DynamicLLVM::LLVMConstIntGetZExtValue(location) + 1));
+				}
+			};
+			if (kind == "air.patch_input") {
+				includeLocation(parameter);
+			} else if (kind == "air.patch_control_point_input") {
+				for (size_t i = 2; i < info.size(); ++i) {
+					if (info[i] && DynamicLLVM::LLVMGetValueKind(info[i]) == LLVMMetadataAsValueValueKind
+						&& !DynamicLLVM::LLVMIsAMDString(info[i])) {
+						includeLocation(info[i]);
+					}
+				}
+			}
+		}
+	}
 
 	auto isThreadgroupArgument = [&](size_t parameter) {
 		return std::any_of(_threadgroupArguments.begin(), _threadgroupArguments.end(), [&](const auto& argument) { return argument.parameter == parameter; });
@@ -8956,6 +9037,100 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		if (isThreadgroupArgument(i)) {
 			// nothing uses the parameter itself any more
 			_parameterIDs.push_back(SPIRV::ResultIDInvalid);
+		} else if (kind == "air.patch_control_point_input") {
+			if (!postTessellationVertex || funcInfo.patchControlPointCount == 0) {
+				throw ImpossibleResultID("patch control-point input has no declared control-point count");
+			}
+			// AIR exposes a patch_control_point<T> through a metadata-described intrinsic instead of an
+			// ordinary parameter value, as shown by the tess fixture.
+			for (size_t member = 2; member < parameterInfo.size(); ++member) {
+				auto descriptor = parameterInfo[member];
+				auto locationNode = descriptor ? findAIMDValue(descriptor, "air.location_index") : nullptr;
+				if (!locationNode) {
+					continue;
+				}
+				if (!DynamicLLVM::LLVMIsAConstantInt(locationNode)) {
+					throw ImpossibleResultID("patch control-point member has a non-integer location");
+				}
+				auto valueType = airArgumentType(descriptor);
+				auto interfaceType = widenedInterfaceType(builder, valueType);
+				if (interfaceType == SPIRV::ResultIDInvalid) interfaceType = valueType;
+				auto element = *builder.reverseLookupType(interfaceType);
+				SPIRV::Type arrayType(SPIRV::Type::ArrayTag {}, interfaceType, 32, element.size * 32, element.alignment);
+				arrayType.layoutFree = true;
+				auto array = builder.declareType(arrayType);
+				auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, array, 8));
+				auto variable = builder.addGlobalVariable(pointer, SPIRV::StorageClass::Input);
+				builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::Location,
+					{ static_cast<uint32_t>(DynamicLLVM::LLVMConstIntGetZExtValue(locationNode)) } });
+				builder.referenceGlobalVariable(variable);
+				patchControlPointInputs.push_back({ valueType, interfaceType, variable });
+			}
+			if (patchControlPointInputs.empty()) {
+				throw ImpossibleResultID("patch control-point input has no members");
+			}
+			_parameterIDs.push_back(SPIRV::ResultIDInvalid);
+		} else if (kind == "air.patch_input") {
+			if (!postTessellationVertex) {
+				throw ImpossibleResultID("patch input is not part of a post-tessellation vertex function");
+			}
+			auto locationNode = findAIMDValue(parameterOperand, "air.location_index");
+			if (!locationNode || !DynamicLLVM::LLVMIsAConstantInt(locationNode)) {
+				throw ImpossibleResultID("patch input has no integer location");
+			}
+			auto type = airArgumentType(parameterOperand);
+			auto interfaceType = widenedInterfaceType(builder, type);
+			if (interfaceType == SPIRV::ResultIDInvalid) interfaceType = type;
+			auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, interfaceType, 8));
+			auto variable = builder.addGlobalVariable(pointer, SPIRV::StorageClass::Input);
+			builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::Patch });
+			builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::Location,
+				{ static_cast<uint32_t>(DynamicLLVM::LLVMConstIntGetZExtValue(locationNode)) } });
+			builder.referenceGlobalVariable(variable);
+			auto value = builder.encodeLoad(interfaceType, variable);
+			if (interfaceType != type) value = convertInterfaceValue(builder, type, value);
+			_parameterIDs.push_back(value);
+			builder.associateExistingResultID(value, llparamVal);
+			builder.setResultType(value, type);
+		} else if (kind == "air.position_in_patch") {
+			if (!postTessellationVertex) {
+				throw ImpossibleResultID("position_in_patch is not part of a post-tessellation vertex function");
+			}
+			auto type = airArgumentType(parameterOperand);
+			auto typeInfo = builder.reverseLookupType(type);
+			size_t expected = funcInfo.patchTopology == PatchTopology::Triangle ? 3 : 2;
+			if (!typeInfo || typeInfo->backingType != SPIRV::Type::BackingType::Vector || typeInfo->entryCount != expected
+				|| builder.reverseLookupType(typeInfo->targetType)->backingType != SPIRV::Type::BackingType::FloatingPoint
+				|| builder.reverseLookupType(typeInfo->targetType)->scalarWidth != 32) {
+				throw ImpossibleResultID("position_in_patch has the wrong type for the patch topology");
+			}
+			auto vec3 = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 3, floatType));
+			auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, vec3, 8));
+			auto variable = builder.addGlobalVariable(pointer, SPIRV::StorageClass::Input);
+			builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::Builtin,
+				{ static_cast<uint32_t>(SPIRV::BuiltinID::TessCoord) } });
+			builder.referenceGlobalVariable(variable);
+			auto value = builder.encodeLoad(vec3, variable);
+			if (expected == 2) value = builder.encodeVectorShuffle(type, value, value, { 0, 1 });
+			_parameterIDs.push_back(value);
+			builder.associateExistingResultID(value, llparamVal);
+			builder.setResultType(value, type);
+		} else if (kind == "air.patch_id") {
+			if (!postTessellationVertex) {
+				throw ImpossibleResultID("patch_id is not part of a post-tessellation vertex function");
+			}
+			auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(llparam));
+			auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, u32Type, 8));
+			auto variable = builder.addGlobalVariable(pointer, SPIRV::StorageClass::Input);
+			uint32_t location = nextPatchBuiltinLocation++;
+			builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::Patch });
+			builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::Location, { location } });
+			builder.referenceGlobalVariable(variable);
+			auto value = asParameterType(builder.encodeLoad(u32Type, variable), type);
+			funcInfo.patchIDPatchLocation = location;
+			_parameterIDs.push_back(value);
+			builder.associateExistingResultID(value, llparamVal);
+			builder.setResultType(value, type);
 		} else if (kind == "air.vertex_id") {
 			_vertexIDInputIndex = i;
 			auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
@@ -8971,6 +9146,22 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.associateExistingResultID(value, llparamVal);
 			builder.setResultType(value, type);
 		} else if (kind == "air.base_vertex" || kind == "air.base_instance") {
+			if (postTessellationVertex && kind == "air.base_instance") {
+				auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
+				auto type = llvmTypeToSPIRVType(builder, parameterType);
+				auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, u32Type, 8));
+				auto variable = builder.addGlobalVariable(pointer, SPIRV::StorageClass::Input);
+				uint32_t location = nextPatchBuiltinLocation++;
+				builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::Patch });
+				builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::Location, { location } });
+				builder.referenceGlobalVariable(variable);
+				auto value = asParameterType(builder.encodeLoad(u32Type, variable), type);
+				funcInfo.baseInstancePatchLocation = location;
+				_parameterIDs.push_back(value);
+				builder.associateExistingResultID(value, llparamVal);
+				builder.setResultType(value, type);
+				continue;
+			}
 			if (funcInfo.type != FunctionType::Vertex) {
 				throw ImpossibleResultID("argument " + std::to_string(i) + " of kind " + std::string(kind) + " is not a vertex input");
 			}
@@ -9028,7 +9219,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				throw ImpossibleResultID("instance_id must be a 16-bit or 32-bit integer");
 			}
 			auto var = builder.addGlobalVariable(ptrIntType, SPIRV::StorageClass::Input);
-			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::InstanceIndex) } });
+			if (postTessellationVertex) {
+				uint32_t location = nextPatchBuiltinLocation++;
+				builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Patch });
+				builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Location, { location } });
+				funcInfo.instanceIDPatchLocation = location;
+			} else {
+				builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(SPIRV::BuiltinID::InstanceIndex) } });
+			}
 			builder.referenceGlobalVariable(var);
 			// the parameter may be a ushort, while InstanceIndex has 32 bits
 			auto type = llvmTypeToSPIRVType(builder, parameterType);
@@ -10890,7 +11088,29 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						throw ImpossibleResultID("call of " + std::string(name) + ": " + error.what());
 					}
 
-					if (name == "air.is_function_constant_defined") {
+					if (name == "_Z2CP.MTL_CONTROL_POINT_FN") {
+						if (!postTessellationVertex || patchControlPointInputs.empty()) {
+							throw ImpossibleResultID("control-point intrinsic is outside a patch function");
+						}
+						auto resultType = builder.reverseLookupType(type);
+						if (!resultType || resultType->backingType != SPIRV::Type::BackingType::Structure
+							|| resultType->structureMembers.size() != patchControlPointInputs.size()) {
+							throw ImpossibleResultID("control-point intrinsic result does not match its patch input");
+						}
+						auto index = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 0));
+						std::vector<SPIRV::ResultID> members;
+						for (const auto& input: patchControlPointInputs) {
+							auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+								SPIRV::StorageClass::Input, input.interfaceType, 8));
+							auto element = builder.encodeAccessChain(pointer, input.variable, { index });
+							auto value = builder.encodeLoad(input.interfaceType, element);
+							if (input.interfaceType != input.valueType) {
+								value = convertInterfaceValue(builder, input.valueType, value);
+							}
+							members.push_back(value);
+						}
+						resID = builder.encodeOp(SPIRV::Opcode::CompositeConstruct, type, members);
+					} else if (name == "air.is_function_constant_defined") {
 						// the argument is the constant's variable, possibly through a pointer cast
 						auto constant = DynamicLLVM::LLVMGetOperand(inst, 0);
 						if (DynamicLLVM::LLVMGetValueKind(constant) == LLVMConstantExprValueKind) {

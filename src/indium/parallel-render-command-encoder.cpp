@@ -176,6 +176,45 @@ void Indium::RecordingRenderCommandEncoder::setVisibilityResultMode(VisibilityRe
 	});
 };
 
+void Indium::RecordingRenderCommandEncoder::setTessellationFactorBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t instanceStride) {
+	record([buffer, offset, instanceStride](RenderCommandEncoder& encoder) { encoder.setTessellationFactorBuffer(buffer, offset, instanceStride); });
+}
+
+void Indium::RecordingRenderCommandEncoder::setTessellationFactorScale(float scale) {
+	record([scale](RenderCommandEncoder& encoder) { encoder.setTessellationFactorScale(scale); });
+}
+
+void Indium::RecordingRenderCommandEncoder::drawPatches(size_t controlPointCount, size_t patchStart, size_t patchCount,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset, size_t instanceCount, size_t baseInstance) {
+	record([=](RenderCommandEncoder& encoder) { encoder.drawPatches(controlPointCount, patchStart, patchCount,
+		patchIndexBuffer, patchIndexBufferOffset, instanceCount, baseInstance); });
+}
+
+void Indium::RecordingRenderCommandEncoder::drawIndexedPatches(size_t controlPointCount, size_t patchStart, size_t patchCount,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset,
+	size_t instanceCount, size_t baseInstance) {
+	record([=](RenderCommandEncoder& encoder) { encoder.drawIndexedPatches(controlPointCount, patchStart, patchCount,
+		patchIndexBuffer, patchIndexBufferOffset, controlPointIndexBuffer, controlPointIndexBufferOffset,
+		instanceCount, baseInstance); });
+}
+
+void Indium::RecordingRenderCommandEncoder::drawPatches(size_t controlPointCount,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) {
+	record([=](RenderCommandEncoder& encoder) { encoder.drawPatches(controlPointCount, patchIndexBuffer,
+		patchIndexBufferOffset, indirectBuffer, indirectBufferOffset); });
+}
+
+void Indium::RecordingRenderCommandEncoder::drawIndexedPatches(size_t controlPointCount,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset,
+	const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) {
+	record([=](RenderCommandEncoder& encoder) { encoder.drawIndexedPatches(controlPointCount, patchIndexBuffer,
+		patchIndexBufferOffset, controlPointIndexBuffer, controlPointIndexBufferOffset,
+		indirectBuffer, indirectBufferOffset); });
+}
+
 void Indium::RecordingRenderCommandEncoder::drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount, size_t baseInstance) {
 	record([primitiveType = primitiveType, vertexStart = vertexStart, vertexCount = vertexCount, instanceCount = instanceCount, baseInstance = baseInstance](RenderCommandEncoder& encoder) mutable {
 		encoder.drawPrimitives(primitiveType, vertexStart, vertexCount, instanceCount, baseInstance);

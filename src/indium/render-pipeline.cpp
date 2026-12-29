@@ -6,6 +6,7 @@
 #include <indium/types.private.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <indium/vertex-plan.private.hpp>
+#include <indium/tessellation.private.hpp>
 
 #include <stdexcept>
 
@@ -40,12 +41,48 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 	_vertexDescriptor = descriptor.vertexDescriptor;
 	_primitiveTopology = descriptor.inputPrimitiveTopology;
 	_rasterSampleCount = sampleCountToVk(descriptor.rasterSampleCount);
+	_tessellationPartitionMode = descriptor.tessellationPartitionMode;
+	_tessellationOutputWindingOrder = descriptor.tessellationOutputWindingOrder;
 
 	_vertexFunction = std::dynamic_pointer_cast<PrivateFunction>(descriptor.vertexFunction);
 	_fragmentFunction = std::dynamic_pointer_cast<PrivateFunction>(descriptor.fragmentFunction);
 
 	if (!_vertexFunction) {
 		throw std::runtime_error("Vertex function cannot be null in render pipeline");
+	}
+	if (_vertexFunction->functionType() == FunctionType::PostTessellationVertex) {
+		if (!_privateDevice->tessellationShaderEnabled()) {
+			throw std::runtime_error("The post-tessellation vertex function needs the Vulkan tessellationShader feature, which this device does not support");
+		}
+		if (descriptor.tessellationFactorFormat != TessellationFactorFormat::Half) {
+			throw std::runtime_error("A tessellation pipeline supports only half-precision tessellation factors");
+		}
+		if (descriptor.tessellationControlPointIndexType != TessellationControlPointIndexType::None
+			&& descriptor.tessellationControlPointIndexType != TessellationControlPointIndexType::UInt16
+			&& descriptor.tessellationControlPointIndexType != TessellationControlPointIndexType::UInt32) {
+			throw std::runtime_error("tessellationControlPointIndexType is invalid");
+		}
+		if (descriptor.tessellationFactorStepFunction != TessellationFactorStepFunction::Constant
+			&& descriptor.tessellationFactorStepFunction != TessellationFactorStepFunction::PerPatch
+			&& descriptor.tessellationFactorStepFunction != TessellationFactorStepFunction::PerInstance
+			&& descriptor.tessellationFactorStepFunction != TessellationFactorStepFunction::PerPatchAndPerInstance) {
+			throw std::runtime_error("tessellationFactorStepFunction is invalid");
+		}
+		if (descriptor.tessellationPartitionMode != TessellationPartitionMode::Pow2
+			&& descriptor.tessellationPartitionMode != TessellationPartitionMode::Integer
+			&& descriptor.tessellationPartitionMode != TessellationPartitionMode::FractionalOdd
+			&& descriptor.tessellationPartitionMode != TessellationPartitionMode::FractionalEven) {
+			throw std::runtime_error("tessellationPartitionMode is invalid");
+		}
+		if (descriptor.tessellationOutputWindingOrder != Winding::Clockwise
+			&& descriptor.tessellationOutputWindingOrder != Winding::CounterClockwise) {
+			throw std::runtime_error("tessellationOutputWindingOrder is invalid");
+		}
+		if (descriptor.maxTessellationFactor < 1
+			|| descriptor.maxTessellationFactor > _privateDevice->properties().limits.maxTessellationGenerationLevel) {
+			throw std::runtime_error("maxTessellationFactor is outside the device's tessellation limit");
+		}
+		_tessellationStages = std::make_unique<TessellationStages>(_privateDevice, *_vertexFunction, descriptor);
 	}
 	checkRenderLinkedFunctions(descriptor.vertexFunction, descriptor.vertexLinkedFunctions);
 	checkRenderLinkedFunctions(descriptor.fragmentFunction, descriptor.fragmentLinkedFunctions);
@@ -121,7 +158,7 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 	_descriptorSetLayouts.processFunction(_vertexFunction, 0);
 	_descriptorSetLayouts.processFunction(_fragmentFunction, 1);
 
-	if (_vertexDescriptor) {
+	if (_vertexDescriptor && !_tessellationStages) {
 		// the locations the vertex function reads; a function that lists none (reflection from a
 		// producer that does not report inputs) keeps every described attribute
 		std::optional<std::unordered_set<size_t>> consumedLocations;
@@ -175,12 +212,18 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 
 	// the per-draw texture flags of the functions that read them (see FunctionReflection::textureFlags)
 	std::vector<VkPushConstantRange> pushRanges;
-	for (const auto& [function, stage]: { std::pair { _vertexFunction, VK_SHADER_STAGE_VERTEX_BIT }, std::pair { _fragmentFunction, VK_SHADER_STAGE_FRAGMENT_BIT } }) {
+	for (const auto& [function, stage]: { std::pair { _vertexFunction, _tessellationStages
+		? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT },
+		std::pair { _fragmentFunction, VK_SHADER_STAGE_FRAGMENT_BIT } }) {
 		if (function) {
 			if (auto flags = function->functionInfo().textureFlags) {
 				pushRanges.push_back({ static_cast<VkShaderStageFlags>(stage), flags->pushConstantOffset, flags->pushConstantSize });
 			}
 		}
+	}
+	if (_tessellationStages) {
+		pushRanges.push_back({ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+			0, sizeof(uint64_t) });
 	}
 	layoutCreateInfo.pushConstantRangeCount = pushRanges.size();
 	layoutCreateInfo.pPushConstantRanges = pushRanges.data();
@@ -203,6 +246,7 @@ struct Indium::PrivateRenderPipelineState::PipelineRecipe {
 	VkPipelineVertexInputStateCreateInfo vertexInputState {};
 	VkPipelineInputAssemblyStateCreateInfo inputAssemblyState {};
 	VkPipelineTessellationStateCreateInfo tesselationState {};
+	bool tessellation = false;
 	VkPipelineViewportStateCreateInfo viewportState {};
 	VkPipelineRasterizationStateCreateInfo rasterizationState {};
 	VkPipelineMultisampleStateCreateInfo multisampleState {};
@@ -220,7 +264,7 @@ struct Indium::PrivateRenderPipelineState::PipelineRecipe {
 		static constexpr VkPrimitiveTopology topologies[3] = {
 			VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
 		};
-		inputAssemblyState.topology = topologies[topologyClass];
+		inputAssemblyState.topology = tessellation ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : topologies[topologyClass];
 		rasterizationState.polygonMode = lines ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
 		rasterizationState.depthClampEnable = clamp ? VK_TRUE : VK_FALSE;
 		pipelineCreateInfo.renderPass = renderPass;
@@ -275,11 +319,31 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 	VkPipelineShaderStageCreateInfo shaderStage {};
 	shaderStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 
-	shaderStage.stage = VK_SHADER_STAGE_VERTEX_BIT;
-	shaderStage.module = _vertexFunction->library()->shaderModule();
-	shaderStage.pName = vertexFunctionName.c_str();
-	shaderStage.pSpecializationInfo = _vertexFunction->specializationInfo();
-	stages.push_back(shaderStage);
+	if (_tessellationStages) {
+		shaderStage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+		shaderStage.module = _tessellationStages->vertexModule();
+		shaderStage.pName = "main";
+		shaderStage.pSpecializationInfo = nullptr;
+		stages.push_back(shaderStage);
+		shaderStage.stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+		shaderStage.module = _tessellationStages->controlModule();
+		stages.push_back(shaderStage);
+		shaderStage.stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+		shaderStage.module = _vertexFunction->library()->tessellationEvaluationModule(vertexFunctionName,
+			_tessellationPartitionMode, _tessellationOutputWindingOrder);
+		if (shaderStage.module == VK_NULL_HANDLE) {
+			throw std::runtime_error("Cannot create the pipeline-specific tessellation evaluation module");
+		}
+		shaderStage.pName = vertexFunctionName.c_str();
+		shaderStage.pSpecializationInfo = _vertexFunction->specializationInfo();
+		stages.push_back(shaderStage);
+	} else {
+		shaderStage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+		shaderStage.module = _vertexFunction->library()->shaderModule();
+		shaderStage.pName = vertexFunctionName.c_str();
+		shaderStage.pSpecializationInfo = _vertexFunction->specializationInfo();
+		stages.push_back(shaderStage);
+	}
 
 	if (_fragmentFunction) {
 		shaderStage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -352,6 +416,10 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 
 	auto& tesselationState = recipe->tesselationState;
 	tesselationState.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+	if (_tessellationStages) {
+		recipe->tessellation = true;
+		tesselationState.patchControlPoints = 1;
+	}
 
 	auto& viewportState = recipe->viewportState;
 	viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -495,6 +563,10 @@ const Indium::FunctionInfo& Indium::PrivateRenderPipelineState::fragmentFunction
 	}
 	return _fragmentFunction->functionInfo();
 };
+
+uint32_t Indium::PrivateRenderPipelineState::tessellationControlPointCount() const {
+	return _tessellationStages ? _vertexFunction->functionInfo().patchControlPointCount : 0;
+}
 
 void Indium::PrivateRenderPipelineState::destroyPipelinesLocked(PassClass& passClass) {
 	for (auto& pipeline: passClass.pipelines) {

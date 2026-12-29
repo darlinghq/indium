@@ -88,6 +88,7 @@ set(indium_sources
 	src/indium/texture.cpp
 	src/indium/visibility-results.cpp
 	src/indium/texture-upload.cpp
+	src/indium/tessellation.cpp
 	src/indium/translation-cache.cpp
 	src/indium/translation-record.cpp
 	src/indium/translation-store.cpp

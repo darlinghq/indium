@@ -214,9 +214,11 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 	removeStageIO(StageIOFeature::PixelInterlock, !!(_privateDevice->features() & PrivateDevice::Feature::FragmentShaderPixelInterlock));
 	removeStageIO(StageIOFeature::SampleInterlock, !!(_privateDevice->features() & PrivateDevice::Feature::FragmentShaderSampleInterlock));
 
-	// the varyings of a fragment function may have to be renumbered for a vertex function (fragmentModuleLinkedTo)
+	// Two kinds of functions need a copy of the module for each pipeline: the varyings of a fragment function may have to
+	// be renumbered for a vertex function (fragmentModuleLinkedTo), and the spacing and winding of a post-tessellation
+	// function are the pipeline's (tessellationEvaluationModule).
 	for (const auto& [name, funcInfo]: _functionInfos) {
-		if (funcInfo.functionType == FunctionType::Fragment) {
+		if (funcInfo.functionType == FunctionType::Fragment || funcInfo.patchType != PatchType::None) {
 			const auto* words = reinterpret_cast<const uint32_t*>(data);
 			_words.assign(words, words + dataLength / sizeof(uint32_t));
 			break;
@@ -397,8 +399,63 @@ Indium::PrivateLibrary::~PrivateLibrary() {
 	for (auto& [key, module]: _linkedModules) {
 		DynamicVK::vkDestroyShaderModule(_privateDevice->device(), module, nullptr);
 	}
+	for (auto& [key, module]: _tessellationModules) {
+		DynamicVK::vkDestroyShaderModule(_privateDevice->device(), module, nullptr);
+	}
 	DynamicVK::vkDestroyShaderModule(_privateDevice->device(), _shaderModule, nullptr);
 };
+
+VkShaderModule Indium::PrivateLibrary::tessellationEvaluationModule(const std::string& entry,
+	TessellationPartitionMode partitionMode, Winding winding) {
+	const auto key = std::make_tuple(entry, partitionMode, winding);
+	std::lock_guard lock(_linkedMutex);
+	if (auto found = _tessellationModules.find(key); found != _tessellationModules.end()) {
+		return found->second;
+	}
+
+	std::vector<uint32_t> words = _words;
+	uint32_t function = 0;
+	for (size_t at = 5; at < words.size();) {
+		const uint32_t count = words[at] >> 16;
+		const uint32_t opcode = words[at] & 0xffff;
+		if (count == 0 || at + count > words.size()) return VK_NULL_HANDLE;
+		if (opcode == 15 && count >= 4 && words[at + 1] == 2) {
+			size_t nameEnd = 0;
+			std::string name;
+			if (readSpirvLiteralString(words, at + 3, at + count, name, nameEnd) && name == entry) {
+				function = words[at + 2];
+			}
+		}
+		at += count;
+	}
+	if (!function) return VK_NULL_HANDLE;
+
+	const uint32_t spacing = partitionMode == TessellationPartitionMode::FractionalOdd ? 3
+		: partitionMode == TessellationPartitionMode::FractionalEven ? 2 : 1;
+	// Metal's render-target coordinates have the opposite vertical direction to a Vulkan tessellation domain.
+	const uint32_t order = winding == Winding::CounterClockwise ? 4 : 5;
+	for (size_t at = 5; at < words.size();) {
+		const uint32_t count = words[at] >> 16;
+		const uint32_t opcode = words[at] & 0xffff;
+		if (count == 0 || at + count > words.size()) return VK_NULL_HANDLE;
+		if (opcode == 16 && count >= 3 && words[at + 1] == function) {
+			if (words[at + 2] >= 1 && words[at + 2] <= 3) words[at + 2] = spacing;
+			if (words[at + 2] == 4 || words[at + 2] == 5) words[at + 2] = order;
+		}
+		at += count;
+	}
+
+	VkShaderModuleCreateInfo info {};
+	info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	info.codeSize = words.size() * sizeof(uint32_t);
+	info.pCode = words.data();
+	VkShaderModule module = VK_NULL_HANDLE;
+	if (DynamicVK::vkCreateShaderModule(_privateDevice->device(), &info, nullptr, &module) != VK_SUCCESS) {
+		return VK_NULL_HANDLE;
+	}
+	_tessellationModules.emplace(key, module);
+	return module;
+}
 
 namespace {
 	constexpr uint32_t spirvOpEntryPoint = 15;

@@ -7,6 +7,7 @@
 #include <indium/texture.private.hpp>
 #include <indium/render-pipeline.private.hpp>
 #include <indium/types.private.hpp>
+#include <indium/tessellation.private.hpp>
 #include <indium/buffer.private.hpp>
 #include <indium/library.private.hpp>
 #include <indium/sampler.private.hpp>
@@ -506,6 +507,10 @@ void Indium::PrivateRenderCommandEncoder::resetState() {
 	}
 	_triangleFillMode = TriangleFillMode::Fill;
 	_depthClipMode = DepthClipMode::Clip;
+	_tessellationFactorBuffer.reset();
+	_tessellationFactorBufferOffset = 0;
+	_tessellationFactorInstanceStride = 0;
+	_tessellationFactorScale = 1.0f;
 	applyDefaultState();
 	setStencilReferenceValue(0);
 	setVisibilityResultMode(VisibilityResultMode::Disabled, 0);
@@ -745,7 +750,9 @@ bool Indium::PrivateRenderCommandEncoder::updateBindings() {
 		auto heap = _privateDevice->resourceHeap().set();
 		DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, _privatePSO->pipelineLayout(), Iridium::resourceHeapSet, 1, &heap, 0, nullptr);
 	}
-	pushTextureFlags(buf->commandBuffer(), _privatePSO->pipelineLayout(), VK_SHADER_STAGE_VERTEX_BIT, _privatePSO->vertexFunctionInfo(), _functionResources[0]);
+	pushTextureFlags(buf->commandBuffer(), _privatePSO->pipelineLayout(), _privatePSO->tessellation()
+		? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT,
+		_privatePSO->vertexFunctionInfo(), _functionResources[0]);
 	pushTextureFlags(buf->commandBuffer(), _privatePSO->pipelineLayout(), VK_SHADER_STAGE_FRAGMENT_BIT, _privatePSO->fragmentFunctionInfo(), _functionResources[1]);
 
 	const auto& vertexInputBindings = _privatePSO->vertexInputBindings();
@@ -816,6 +823,71 @@ bool Indium::PrivateRenderCommandEncoder::updateBindings() {
 	return true;
 };
 
+bool Indium::PrivateRenderCommandEncoder::pushTessellationMetadata(size_t patchStart, size_t baseInstance,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset) {
+	if (!_privatePSO || !_privatePSO->tessellation() || !_tessellationFactorBuffer
+		|| _tessellationFactorBufferOffset >= _tessellationFactorBuffer->length()
+		|| _tessellationFactorInstanceStride > UINT32_MAX) return false;
+	const auto& descriptor = _privatePSO->vertexDescriptor();
+	TessellationDrawMetadata metadata;
+	if (descriptor) for (const auto& [location, attribute]: descriptor->attributes) {
+		if (attribute.format == VertexFormat::Invalid) continue;
+		if (attribute.bufferIndex >= metadata.vertexBuffers.size()) return false;
+		if (attribute.bufferIndex >= _functionResources[0].buffers.size()) return false;
+		auto buffer = std::dynamic_pointer_cast<PrivateBuffer>(_functionResources[0].buffers[attribute.bufferIndex].first);
+		if (!buffer) return false;
+		auto layout = descriptor->layouts.find(attribute.bufferIndex);
+		if (layout == descriptor->layouts.end()) return false;
+		size_t stride = layout->second.stride;
+		if (stride == vertexStrideDynamic) {
+			stride = attribute.bufferIndex < _vertexStrides.size() ? _vertexStrides[attribute.bufferIndex] : vertexStrideDynamic;
+			if (stride == vertexStrideDynamic) return false;
+		}
+		const size_t offset = _functionResources[0].buffers[attribute.bufferIndex].second;
+		if (offset > buffer->length() || stride > UINT32_MAX || buffer->length() - offset > UINT32_MAX) return false;
+		metadata.vertexBuffers[attribute.bufferIndex] = { buffer->gpuAddress() + offset,
+			static_cast<uint32_t>(stride), static_cast<uint32_t>(buffer->length() - offset) };
+		noteBuffer(buffer, offset, SIZE_MAX,
+			VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT,
+			VK_ACCESS_2_SHADER_READ_BIT);
+	}
+	auto factor = std::dynamic_pointer_cast<PrivateBuffer>(_tessellationFactorBuffer);
+	_keepAliveBuffers.push_back(_tessellationFactorBuffer);
+	metadata.factorAddress = factor->gpuAddress() + _tessellationFactorBufferOffset;
+	metadata.factorInstanceStride = static_cast<uint32_t>(_tessellationFactorInstanceStride);
+	metadata.factorScale = _tessellationFactorScale;
+	metadata.patchStart = static_cast<uint32_t>(patchStart);
+	metadata.baseInstance = static_cast<uint32_t>(baseInstance);
+	noteBuffer(factor, _tessellationFactorBufferOffset, SIZE_MAX,
+		VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+	auto address = [&](const std::shared_ptr<Buffer>& buffer, size_t offset, uint64_t& destination,
+		uint64_t& destinationLength,
+		VkPipelineStageFlags2 stages) {
+		if (!buffer) return true;
+		auto privateBuffer = std::dynamic_pointer_cast<PrivateBuffer>(buffer);
+		if (!privateBuffer || offset >= privateBuffer->length()) return false;
+		destination = privateBuffer->gpuAddress() + offset;
+		destinationLength = privateBuffer->length() - offset;
+		noteBuffer(privateBuffer, offset, SIZE_MAX, stages, VK_ACCESS_2_SHADER_READ_BIT);
+		_keepAliveBuffers.push_back(buffer);
+		return true;
+	};
+	if (!address(patchIndexBuffer, patchIndexBufferOffset, metadata.patchIndexAddress,
+			metadata.patchIndexLength, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT)
+		|| !address(controlPointIndexBuffer, controlPointIndexBufferOffset, metadata.controlPointIndexAddress,
+			metadata.controlPointIndexLength,
+			VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT)) return false;
+	auto allocation = _scratch.allocateAddressTable(_privateDevice, &metadata, sizeof(metadata), _keepAliveBuffers);
+	auto table = std::dynamic_pointer_cast<PrivateBuffer>(allocation.first);
+	const uint64_t tableAddress = table->gpuAddress() + allocation.second;
+	auto commandBuffer = _privateCommandBuffer.lock()->commandBuffer();
+	DynamicVK::vkCmdPushConstants(commandBuffer, _privatePSO->pipelineLayout(),
+		VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+		0, sizeof(tableAddress), &tableAddress);
+	return true;
+}
+
 void Indium::PrivateRenderCommandEncoder::saveFunctionResources() {
 	_savedFunctionResources[0].save(_functionResources[0]);
 	_savedFunctionResources[1].save(_functionResources[1]);
@@ -827,7 +899,8 @@ void Indium::PrivateRenderCommandEncoder::noteBindings() {
 	}
 
 	forEachBoundResource(_functionResources[0], _privatePSO->vertexFunctionInfo(), [&](const HazardRange& range, VkAccessFlags2 access) {
-		_accesses.add(range, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, access);
+		_accesses.add(range, _privatePSO->tessellation()
+			? VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, access);
 	});
 	forEachBoundResource(_functionResources[1], _privatePSO->fragmentFunctionInfo(), [&](const HazardRange& range, VkAccessFlags2 access) {
 		_accesses.add(range, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, access);
@@ -915,7 +988,8 @@ void Indium::PrivateRenderCommandEncoder::bindPipeline(VkCommandBuffer commandBu
 	VkPipeline pipeline = _privatePSO->pipelineFor(topologyClass, _triangleFillMode == TriangleFillMode::Lines, _depthClipMode == DepthClipMode::Clamp, _inputAttachmentPass, _renderPass);
 	DynamicVK::vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 
-	DynamicVK::vkCmdSetPrimitiveTopology(commandBuffer, primitiveTypeToVkPrimitiveTopology(primitiveType));
+	DynamicVK::vkCmdSetPrimitiveTopology(commandBuffer, _privatePSO->tessellation()
+		? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : primitiveTypeToVkPrimitiveTopology(primitiveType));
 	// Metal always restarts line and triangle strips at the all-ones index of an indexed draw; Vulkan only
 	// when it is enabled. Lists never restart in Metal, and list restart is an optional Vulkan feature.
 	bool strip = primitiveType == PrimitiveType::LineStrip || primitiveType == PrimitiveType::TriangleStrip;
@@ -978,6 +1052,103 @@ void Indium::PrivateRenderCommandEncoder::drawPrimitives(PrimitiveType primitive
 void Indium::PrivateRenderCommandEncoder::drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount) {
 	drawPrimitives(primitiveType, vertexStart, vertexCount, 1);
 };
+
+void Indium::PrivateRenderCommandEncoder::setTessellationFactorBuffer(const std::shared_ptr<Buffer>& buffer,
+	size_t offset, size_t instanceStride) {
+	_tessellationFactorBuffer = buffer;
+	_tessellationFactorBufferOffset = offset;
+	_tessellationFactorInstanceStride = instanceStride;
+}
+
+void Indium::PrivateRenderCommandEncoder::setTessellationFactorScale(float scale) {
+	_tessellationFactorScale = scale;
+}
+
+void Indium::PrivateRenderCommandEncoder::drawPatches(size_t controlPointCount, size_t patchStart,
+	size_t patchCount, const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	size_t instanceCount, size_t baseInstance) {
+	if (!_renderPass || !_privatePSO || !_privatePSO->tessellation()
+		|| (_privatePSO->tessellationControlPointCount() != 0
+			&& controlPointCount != _privatePSO->tessellationControlPointCount())
+		|| controlPointCount == 0 || patchStart > UINT32_MAX || baseInstance > UINT32_MAX
+		|| patchCount > UINT32_MAX || instanceCount > UINT32_MAX) return;
+	auto commandBuffer = _privateCommandBuffer.lock()->commandBuffer();
+	bindPipeline(commandBuffer, PrimitiveType::Triangle);
+	if (updateBindings() && pushTessellationMetadata(patchStart, baseInstance, patchIndexBuffer,
+		patchIndexBufferOffset, nullptr, 0)) {
+		DynamicVK::vkCmdDraw(commandBuffer, static_cast<uint32_t>(patchCount),
+			static_cast<uint32_t>(instanceCount), static_cast<uint32_t>(patchStart),
+			static_cast<uint32_t>(baseInstance));
+	}
+	saveFunctionResources();
+}
+
+void Indium::PrivateRenderCommandEncoder::drawIndexedPatches(size_t controlPointCount, size_t patchStart,
+	size_t patchCount, const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset,
+	size_t instanceCount, size_t baseInstance) {
+	if (!controlPointIndexBuffer) return;
+	if (!_renderPass || !_privatePSO || !_privatePSO->tessellation()
+		|| (_privatePSO->tessellationControlPointCount() != 0
+			&& controlPointCount != _privatePSO->tessellationControlPointCount())
+		|| controlPointCount == 0 || patchStart > UINT32_MAX || baseInstance > UINT32_MAX
+		|| patchCount > UINT32_MAX || instanceCount > UINT32_MAX) return;
+	auto commandBuffer = _privateCommandBuffer.lock()->commandBuffer();
+	bindPipeline(commandBuffer, PrimitiveType::Triangle);
+	if (updateBindings() && pushTessellationMetadata(patchStart, baseInstance, patchIndexBuffer,
+		patchIndexBufferOffset, controlPointIndexBuffer, controlPointIndexBufferOffset)) {
+		DynamicVK::vkCmdDraw(commandBuffer, static_cast<uint32_t>(patchCount),
+			static_cast<uint32_t>(instanceCount), static_cast<uint32_t>(patchStart),
+			static_cast<uint32_t>(baseInstance));
+	}
+	saveFunctionResources();
+}
+
+void Indium::PrivateRenderCommandEncoder::drawPatches(size_t controlPointCount,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) {
+	if (!_renderPass || !_privatePSO || !_privatePSO->tessellation()
+		|| (_privatePSO->tessellationControlPointCount() != 0
+			&& controlPointCount != _privatePSO->tessellationControlPointCount())
+		|| controlPointCount == 0 || !indirectArgumentsFit(indirectBuffer, indirectBufferOffset,
+			sizeof(VkDrawIndirectCommand))) return;
+	auto commandBuffer = _privateCommandBuffer.lock()->commandBuffer();
+	bindPipeline(commandBuffer, PrimitiveType::Triangle);
+	if (updateBindings() && pushTessellationMetadata(0, 0, patchIndexBuffer, patchIndexBufferOffset,
+		nullptr, 0)) {
+		auto privateIndirect = std::dynamic_pointer_cast<PrivateBuffer>(indirectBuffer);
+		noteBuffer(indirectBuffer, indirectBufferOffset, sizeof(VkDrawIndirectCommand),
+			VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+		_keepAliveBuffers.push_back(indirectBuffer);
+		DynamicVK::vkCmdDrawIndirect(commandBuffer, privateIndirect->buffer(),
+			privateIndirect->bufferOffset() + indirectBufferOffset, 1, sizeof(VkDrawIndirectCommand));
+	}
+	saveFunctionResources();
+}
+
+void Indium::PrivateRenderCommandEncoder::drawIndexedPatches(size_t controlPointCount,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset,
+	const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) {
+	if (!controlPointIndexBuffer) return;
+	if (!_renderPass || !_privatePSO || !_privatePSO->tessellation()
+		|| (_privatePSO->tessellationControlPointCount() != 0
+			&& controlPointCount != _privatePSO->tessellationControlPointCount())
+		|| controlPointCount == 0 || !indirectArgumentsFit(indirectBuffer, indirectBufferOffset,
+			sizeof(VkDrawIndirectCommand))) return;
+	auto commandBuffer = _privateCommandBuffer.lock()->commandBuffer();
+	bindPipeline(commandBuffer, PrimitiveType::Triangle);
+	if (updateBindings() && pushTessellationMetadata(0, 0, patchIndexBuffer, patchIndexBufferOffset,
+		controlPointIndexBuffer, controlPointIndexBufferOffset)) {
+		auto privateIndirect = std::dynamic_pointer_cast<PrivateBuffer>(indirectBuffer);
+		noteBuffer(indirectBuffer, indirectBufferOffset, sizeof(VkDrawIndirectCommand),
+			VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+		_keepAliveBuffers.push_back(indirectBuffer);
+		DynamicVK::vkCmdDrawIndirect(commandBuffer, privateIndirect->buffer(),
+			privateIndirect->bufferOffset() + indirectBufferOffset, 1, sizeof(VkDrawIndirectCommand));
+	}
+	saveFunctionResources();
+}
 
 void Indium::PrivateRenderCommandEncoder::setVertexBytes(const void* bytes, size_t length, size_t index) {
 	auto cmdBuf = _privateCommandBuffer.lock();
@@ -1467,7 +1638,8 @@ void Indium::PrivateRenderCommandEncoder::useResource(std::shared_ptr<Resource> 
 static VkPipelineStageFlags2 renderStagesToVk(Indium::RenderStages stages) {
 	VkPipelineStageFlags2 result = 0;
 	if (!!(stages & Indium::RenderStages::Vertex)) {
-		result |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+		result |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT
+			| VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT;
 	}
 	if (!!(stages & Indium::RenderStages::Fragment)) {
 		result |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;

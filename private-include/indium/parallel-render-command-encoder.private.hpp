@@ -53,6 +53,12 @@ namespace Indium {
 		virtual void setStencilStoreAction(StoreAction storeAction) override;
 		virtual void setStencilStoreActionOptions(StoreActionOptions options) override;
 		virtual void setVisibilityResultMode(VisibilityResultMode mode, size_t offset) override;
+		virtual void setTessellationFactorBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t instanceStride) override;
+		virtual void setTessellationFactorScale(float scale) override;
+		virtual void drawPatches(size_t controlPointCount, size_t patchStart, size_t patchCount, const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset, size_t instanceCount, size_t baseInstance) override;
+		virtual void drawIndexedPatches(size_t controlPointCount, size_t patchStart, size_t patchCount, const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset, const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset, size_t instanceCount, size_t baseInstance) override;
+		virtual void drawPatches(size_t controlPointCount, const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset, const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) override;
+		virtual void drawIndexedPatches(size_t controlPointCount, const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset, const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset, const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) override;
 		virtual void drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount, size_t baseInstance) override;
 		virtual void drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount) override;
 		virtual void drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount) override;

@@ -128,6 +128,8 @@ namespace Indium {
 		bool _multiViewport = false;
 		bool _shaderClipDistance = false;
 		bool _geometryShader = false;
+		bool _tessellationShader = false;
+		std::atomic<bool> _tessellationShaderDisabledForTest { false };
 		bool _shaderDrawParameters = false;
 		bool _shaderOutputLayer = false;
 		bool _shaderOutputViewportIndex = false;
@@ -262,6 +264,8 @@ namespace Indium {
 		void removeShadowBuffer(PrivateBuffer* buffer);
 		/** For tests: when set, newBufferNoCopy() acts as if the device could not import host memory. */
 		void setBufferNoCopyImportDisabled(bool disabled) { _bufferNoCopyImportDisabled = disabled; }
+		/** For tests: make the tessellation feature query and pipeline check report unavailable. */
+		void setTessellationShaderDisabledForTest(bool disabled) { _tessellationShaderDisabledForTest = disabled; }
 		virtual std::shared_ptr<Library> newLibrary(const void* data, size_t length, std::string* errorMessage = nullptr) override;
 		virtual std::shared_ptr<Library> newLibrary(const void* spirv, size_t length, const LibraryReflection& reflection, std::string* errorMessage = nullptr) override;
 		virtual std::shared_ptr<Texture> newTexture(const TextureDescriptor& descriptor) override;
@@ -298,6 +302,7 @@ namespace Indium {
 		virtual void pollEvents(uint64_t timeoutNanoseconds) override;
 		virtual void wakeupEventLoop() override;
 		virtual bool supportsPixelFormatMSAA(PixelFormat format, uint32_t sampleCount) const override;
+		virtual bool supportsTessellation() const override;
 		virtual uint32_t maxPerStageDescriptorSamplers() const override;
 		virtual Size sparseTileSize(TextureType textureType, PixelFormat pixelFormat, uint32_t sampleCount, size_t tileSizeInBytes) const override;
 
@@ -408,6 +413,7 @@ namespace Indium {
 		bool multiViewportEnabled() const { return _multiViewport; }
 		bool shaderClipDistanceEnabled() const { return _shaderClipDistance; }
 		bool geometryShaderEnabled() const { return _geometryShader; }
+		bool tessellationShaderEnabled() const { return _tessellationShader && !_tessellationShaderDisabledForTest; }
 		bool shaderDrawParametersEnabled() const { return _shaderDrawParameters; }
 		bool shaderOutputLayerEnabled() const { return _shaderOutputLayer; }
 		bool shaderOutputViewportIndexEnabled() const { return _shaderOutputViewportIndex; }

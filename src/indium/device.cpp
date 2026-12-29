@@ -217,6 +217,9 @@ namespace {
 				case Iridium::FunctionType::Vertex:
 					functionInfo.functionType = Indium::FunctionType::Vertex;
 					break;
+				case Iridium::FunctionType::PostTessellationVertex:
+					functionInfo.functionType = Indium::FunctionType::PostTessellationVertex;
+					break;
 				case Iridium::FunctionType::Kernel:
 					functionInfo.functionType = Indium::FunctionType::Kernel;
 					break;
@@ -224,6 +227,11 @@ namespace {
 					functionInfo.functionType = Indium::FunctionType::Visible;
 					break;
 			}
+			functionInfo.patchType = static_cast<Indium::PatchType>(info.patchTopology);
+			functionInfo.patchControlPointCount = info.patchControlPointCount;
+			functionInfo.patchIDPatchLocation = info.patchIDPatchLocation;
+			functionInfo.instanceIDPatchLocation = info.instanceIDPatchLocation;
+			functionInfo.baseInstancePatchLocation = info.baseInstancePatchLocation;
 
 			functionInfo.externalFunctions = info.externalFunctions;
 			functionInfo.callsThroughAddresses = info.callsThroughAddresses;
@@ -318,6 +326,7 @@ namespace {
 	uint32_t spirvExecutionModelForFunctionType(Indium::FunctionType type) {
 		switch (type) {
 			case Indium::FunctionType::Vertex: return 0;
+			case Indium::FunctionType::PostTessellationVertex: return 2;
 			case Indium::FunctionType::Fragment: return 4;
 			case Indium::FunctionType::Kernel: return 5;
 			default: return std::numeric_limits<uint32_t>::max();
@@ -600,6 +609,7 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		_multiViewport = supported.features.multiViewport;
 		_shaderClipDistance = supported.features.shaderClipDistance;
 		_geometryShader = supported.features.geometryShader;
+		_tessellationShader = supported.features.tessellationShader;
 		_shaderDrawParameters = supported11.shaderDrawParameters;
 		_shaderOutputLayer = supported12.shaderOutputLayer;
 		_shaderOutputViewportIndex = supported12.shaderOutputViewportIndex;
@@ -1218,6 +1228,10 @@ uint32_t Indium::PrivateDevice::maxPerStageDescriptorSamplers() const {
 	return _properties.limits.maxPerStageDescriptorSamplers;
 };
 
+bool Indium::PrivateDevice::supportsTessellation() const {
+	return tessellationShaderEnabled();
+}
+
 Indium::Size Indium::PrivateDevice::sparseTileSize(TextureType textureType, PixelFormat pixelFormat, uint32_t sampleCount, size_t tileSizeInBytes) const {
 	if (sampleCount == 0 || (sampleCount & (sampleCount - 1)) != 0 || tileSizeInBytes == 0 || pixelFormat == PixelFormat::Invalid) {
 		return { 0, 0, 0 };
@@ -1788,9 +1802,22 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		// not exist. FunctionType::Invalid is what a producer that left the
 		// field alone gets, so it is the one to catch.
 		if (functionReflection.functionType != FunctionType::Vertex &&
+			functionReflection.functionType != FunctionType::PostTessellationVertex &&
 			functionReflection.functionType != FunctionType::Fragment &&
 			functionReflection.functionType != FunctionType::Kernel) {
 			return fail("function '" + name + "' has a stage indium cannot bind resources for");
+		}
+		if (functionReflection.functionType == FunctionType::PostTessellationVertex) {
+			if (functionReflection.patchType == PatchType::None) {
+				return fail("post-tessellation vertex function '" + name + "' has no patch topology");
+			}
+			if (functionReflection.patchControlPointCount > 32) {
+				return fail("post-tessellation vertex function '" + name + "' has more than 32 control points");
+			}
+		} else if (functionReflection.patchType != PatchType::None || functionReflection.patchControlPointCount != 0
+			|| functionReflection.patchIDPatchLocation || functionReflection.instanceIDPatchLocation
+			|| functionReflection.baseInstancePatchLocation) {
+			return fail("non-tessellation function '" + name + "' has patch reflection");
 		}
 
 		// A name that is not in the module cannot be a pipeline's pName, and
@@ -1811,6 +1838,11 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		auto& functionInfo = functionInfos[name];
 		functionInfo.functionType = functionReflection.functionType;
 		functionInfo.usesResourceHeap = functionReflection.usesResourceHeap;
+		functionInfo.patchType = functionReflection.patchType;
+		functionInfo.patchControlPointCount = functionReflection.patchControlPointCount;
+		functionInfo.patchIDPatchLocation = functionReflection.patchIDPatchLocation;
+		functionInfo.instanceIDPatchLocation = functionReflection.instanceIDPatchLocation;
+		functionInfo.baseInstancePatchLocation = functionReflection.baseInstancePatchLocation;
 
 		// One descriptor binding number per resource in the set, so a producer
 		// that numbers two of them the same gets a set layout Vulkan rejects.

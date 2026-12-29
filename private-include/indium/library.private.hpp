@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <indium/types.hpp>
@@ -95,6 +96,11 @@ namespace Indium {
 
 	struct FunctionInfo {
 		FunctionType functionType;
+		PatchType patchType = PatchType::None;
+		uint32_t patchControlPointCount = 0;
+		std::optional<uint32_t> patchIDPatchLocation;
+		std::optional<uint32_t> instanceIDPatchLocation;
+		std::optional<uint32_t> baseInstancePatchLocation;
 		// note that these bindings use the same set of indices between different resource types (e.g. stage-ins, buffers, and textures)
 		// like Vulkan does whereas Metal uses per-resource-type indexing.
 		// the Metal-to-SPIR-V translator should output code that follows this indexing scheme.
@@ -394,6 +400,10 @@ public:
 		 */
 		VkShaderModule fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs, const std::vector<OutputClamp>& clamps = {}, bool multisampleInputs = false);
 
+		/** A copy of a tessellation-evaluation module with this pipeline's spacing and winding modes. */
+		VkShaderModule tessellationEvaluationModule(const std::string& entry,
+			TessellationPartitionMode partitionMode, Winding winding);
+
 		/**
 		 * The AIR library (the Metal library's bytes) this library was translated from, kept when a pipeline may have to
 		 * translate one of its functions again with linked functions (see FunctionInfo::externalFunctions); otherwise null.
@@ -403,12 +413,14 @@ public:
 
 		/** The SPIR-V OpCapability operands declared by this library's module. */
 		const std::set<uint32_t>& capabilities() const { return _capabilities; }
+		const std::vector<uint32_t>& words() const { return _words; }
 
 	private:
 		// the module's words, kept when a library has a fragment function (see fragmentModuleLinkedTo)
 		std::vector<uint32_t> _words;
 		std::mutex _linkedMutex;
 		std::map<std::pair<std::string, std::vector<uint32_t>>, VkShaderModule> _linkedModules;
+		std::map<std::tuple<std::string, TessellationPartitionMode, Winding>, VkShaderModule> _tessellationModules;
 		std::set<uint32_t> _capabilities;
 		std::shared_ptr<const std::vector<uint8_t>> _air;
 		Iridium::LibraryInfo _metalLibraryInfo;
