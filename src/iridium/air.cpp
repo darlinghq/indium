@@ -12129,6 +12129,8 @@ MetalLibraryContents readMetalLibrary(const void* data, size_t size) {
 		}
 	}
 
+	reader.seek(static_cast<size_t>(funcListOffset) + functions.offset());
+
 	const uint64_t functionListEnd = funcListOffset + funcListSize;
 	uint64_t extensionEnd = bcOffset;
 	for (uint64_t section: { pubMetaOffset, privMetaOffset, bcOffset }) {
@@ -12163,7 +12165,7 @@ MetalLibraryContents readMetalLibrary(const void* data, size_t size) {
 				else readNameList(range, extendedInfo.imports);
 			}
 		}
-	} catch (const std::runtime_error&) {
+	} catch (const std::exception&) {
 		validExtension = false;
 	}
 	if (validExtension) contents.info = std::move(extendedInfo);
