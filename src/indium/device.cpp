@@ -662,6 +662,41 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		}
 	}
 
+	if (std::any_of(extProps.begin(), extProps.end(), [](const VkExtensionProperties& prop) {
+		return strcmp(prop.extensionName, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME) == 0;
+	})) {
+		VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentric {};
+		barycentric.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
+		VkPhysicalDeviceFeatures2 query {};
+		query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		query.pNext = &barycentric;
+		DynamicVK::vkGetPhysicalDeviceFeatures2(_physicalDevice, &query);
+		if (barycentric.fragmentShaderBarycentric) {
+			_enabledExtensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+			indiumFeatures = indiumFeatures | Feature::FragmentShaderBarycentric;
+		}
+	}
+
+	if (std::any_of(extProps.begin(), extProps.end(), [](const VkExtensionProperties& prop) {
+		return strcmp(prop.extensionName, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME) == 0;
+	})) {
+		VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlock {};
+		interlock.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT;
+		VkPhysicalDeviceFeatures2 query {};
+		query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		query.pNext = &interlock;
+		DynamicVK::vkGetPhysicalDeviceFeatures2(_physicalDevice, &query);
+		if (interlock.fragmentShaderPixelInterlock || interlock.fragmentShaderSampleInterlock) {
+			_enabledExtensions.push_back(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
+			if (interlock.fragmentShaderPixelInterlock) {
+				indiumFeatures = indiumFeatures | Feature::FragmentShaderPixelInterlock;
+			}
+			if (interlock.fragmentShaderSampleInterlock) {
+				indiumFeatures = indiumFeatures | Feature::FragmentShaderSampleInterlock;
+			}
+		}
+	}
+
 	// Enable only nullDescriptor from VK_EXT_robustness2, not its costlier robust access features: it
 	// lets an unbound vertex buffer or texture be bound as VK_NULL_HANDLE, which reads as zero.
 	if (std::any_of(extProps.begin(), extProps.end(), [](const VkExtensionProperties& prop) {
@@ -855,6 +890,24 @@ void Indium::PrivateDevice::createLogicalDevice() {
 		features13.pNext = &presentWait;
 	}
 
+	VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentric {};
+	if (!!(_features & Feature::FragmentShaderBarycentric)) {
+		barycentric.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
+		barycentric.fragmentShaderBarycentric = VK_TRUE;
+		barycentric.pNext = features13.pNext;
+		features13.pNext = &barycentric;
+	}
+
+	VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlock {};
+	if (!!(_features & Feature::FragmentShaderPixelInterlock)
+		|| !!(_features & Feature::FragmentShaderSampleInterlock)) {
+		interlock.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT;
+		interlock.fragmentShaderPixelInterlock = !!(_features & Feature::FragmentShaderPixelInterlock);
+		interlock.fragmentShaderSampleInterlock = !!(_features & Feature::FragmentShaderSampleInterlock);
+		interlock.pNext = features13.pNext;
+		features13.pNext = &interlock;
+	}
+
 	VkDeviceCreateInfo deviceCreateInfo {};
 	deviceCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	deviceCreateInfo.pQueueCreateInfos = queueCreateInfos.data();
@@ -1033,6 +1086,14 @@ bool Indium::PrivateDevice::supportsDepth24Stencil8PixelFormat() const {
 	DynamicVK::vkGetPhysicalDeviceFormatProperties(_physicalDevice, VK_FORMAT_D24_UNORM_S8_UINT, &properties);
 	return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
 };
+
+bool Indium::PrivateDevice::supportsShaderBarycentricCoordinates() const {
+	return !!(_features & Feature::FragmentShaderBarycentric);
+}
+
+bool Indium::PrivateDevice::supportsRasterOrderGroups() const {
+	return !!(_features & Feature::FragmentShaderPixelInterlock);
+}
 
 bool Indium::PrivateDevice::supportsPixelFormatSampling(PixelFormat format, bool filtered) const {
 	VkFormat vkFormat = VK_FORMAT_UNDEFINED;

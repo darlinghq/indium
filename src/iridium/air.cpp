@@ -8277,6 +8277,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	}
 	std::vector<LLVMValueRef> returnValueOperands(DynamicLLVM::LLVMGetMDNodeNumOperands(rootInfoOperands[1]));
 	DynamicLLVM::LLVMGetMDNodeOperands(rootInfoOperands[1], returnValueOperands.data());
+	std::vector<LLVMValueRef> parameterOperands(DynamicLLVM::LLVMGetMDNodeNumOperands(rootInfoOperands[2]));
+	DynamicLLVM::LLVMGetMDNodeOperands(rootInfoOperands[2], parameterOperands.data());
 	auto isMarked = [](LLVMValueRef descriptor, std::string_view mark) {
 		std::vector<LLVMValueRef> info(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
 		DynamicLLVM::LLVMGetMDNodeOperands(descriptor, info.data());
@@ -8284,6 +8286,19 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			return DynamicLLVM::LLVMIsAMDString(value) && llvmMDStringToStringView(value) == mark;
 		});
 	};
+	const bool ordered = selectedStage == 1 && std::any_of(parameterOperands.begin(), parameterOperands.end(),
+		[&](LLVMValueRef descriptor) {
+			auto info = airParameterOperands(descriptor);
+			auto kind = airParameterKind(info);
+			return (kind == "air.buffer" || kind == "air.indirect_buffer" || kind == "air.texture")
+				&& isMarked(descriptor, "air.raster_order_group");
+		});
+	const bool perSample = selectedStage == 1 && std::any_of(parameterOperands.begin(), parameterOperands.end(),
+		[&](LLVMValueRef descriptor) {
+			return airParameterKind(airParameterOperands(descriptor)) == "air.sample_id"
+				|| isMarked(descriptor, "air.sample");
+		});
+	auto entryFunction = ordered ? builder.declareFunction(funcType) : funcID;
 
 	if (selectedStage == 0) {
 		// this is a vertex shader
@@ -8292,7 +8307,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 		builder.addEntryPoint(SPIRV::EntryPoint {
 			SPIRV::ExecutionModel::Vertex,
-			funcID.id,
+			entryFunction.id,
 			_name,
 			{},
 		});
@@ -8345,14 +8360,22 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 		builder.addEntryPoint(SPIRV::EntryPoint {
 			SPIRV::ExecutionModel::Fragment,
-			funcID.id,
+			entryFunction.id,
 			_name,
 			{},
 		});
+		if (ordered) {
+			builder.requireExtension("SPV_EXT_fragment_shader_interlock");
+			builder.requireCapability(perSample ? SPIRV::Capability::FragmentShaderSampleInterlockEXT
+				: SPIRV::Capability::FragmentShaderPixelInterlockEXT);
+			builder.addExecutionMode(entryFunction.id, { perSample
+				? SPIRV::ExecutionMode::SampleInterlockOrderedEXT
+				: SPIRV::ExecutionMode::PixelInterlockOrderedEXT, false, {} });
+		}
 		for (size_t i = 3; i < rootInfoOperands.size(); ++i) {
 			if (rootInfoOperands[i] && DynamicLLVM::LLVMIsAMDString(rootInfoOperands[i])
 				&& llvmMDStringToStringView(rootInfoOperands[i]) == "early_fragment_tests") {
-				builder.addExecutionMode(funcID.id, { SPIRV::ExecutionMode::EarlyFragmentTests, false, {} });
+				builder.addExecutionMode(entryFunction.id, { SPIRV::ExecutionMode::EarlyFragmentTests, false, {} });
 			}
 		}
 
@@ -8377,7 +8400,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		// declare the entry point
 		builder.addEntryPoint(SPIRV::EntryPoint {
 			SPIRV::ExecutionModel::GLCompute,
-			funcID.id,
+			entryFunction.id,
 			_name,
 			{},
 			{
@@ -8457,7 +8480,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			? llvmMDStringToStringView(info[0]) : std::string_view();
 	};
 	auto addMode = [&](SPIRV::ExecutionMode mode) {
-		builder.addExecutionMode(funcID.id, { mode, false, {} });
+		builder.addExecutionMode(entryFunction.id, { mode, false, {} });
 	};
 	auto builtinOutput = [&](SPIRV::ResultID type, SPIRV::BuiltinID builtin) {
 		auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, type, 8));
@@ -8673,8 +8696,6 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		}
 	}
 
-	std::vector<LLVMValueRef> parameterOperands(DynamicLLVM::LLVMGetMDNodeNumOperands(rootInfoOperands[2]));
-	DynamicLLVM::LLVMGetMDNodeOperands(rootInfoOperands[2], parameterOperands.data());
 	// the resources bound at program scope follow the declared parameters
 	parameterOperands.insert(parameterOperands.end(), _programScopeBindings.begin(), _programScopeBindings.end());
 
@@ -9078,6 +9099,47 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			_parameterIDs.push_back(load);
 			builder.associateExistingResultID(load, llparamVal);
 			builder.setResultType(load, valueType);
+		} else if (kind == "air.barycentric_coord") {
+			if (funcInfo.type != FunctionType::Fragment) {
+				throw ImpossibleResultID("barycentric_coord is not a fragment input");
+			}
+			auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
+			auto width = DynamicLLVM::LLVMGetTypeKind(parameterType) == LLVMVectorTypeKind
+				? DynamicLLVM::LLVMGetVectorSize(parameterType) : 0;
+			if ((width != 2 && width != 3)
+				|| DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMGetElementType(parameterType)) != LLVMFloatTypeKind) {
+				throw ImpossibleResultID("barycentric_coord must be a float2 or float3");
+			}
+			const bool perspective = isMarked(parameterOperand, "air.perspective");
+			const bool noPerspective = isMarked(parameterOperand, "air.no_perspective");
+			if (!isMarked(parameterOperand, "air.center") || perspective == noPerspective) {
+				throw ImpossibleResultID("barycentric_coord must use center_perspective or center_no_perspective");
+			}
+			auto vec3Type = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 3, floatType));
+			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, vec3Type, 8));
+			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Input);
+			builder.addDecoration(var, SPIRV::Decoration { SPIRV::DecorationType::Builtin, {
+				static_cast<uint32_t>(noPerspective ? SPIRV::BuiltinID::BaryCoordNoPerspKHR
+					: SPIRV::BuiltinID::BaryCoordKHR) } });
+			builder.referenceGlobalVariable(var);
+			builder.requireCapability(SPIRV::Capability::FragmentBarycentricKHR);
+			builder.requireExtension("SPV_KHR_fragment_shader_barycentric");
+			auto load = builder.encodeLoad(vec3Type, var);
+			auto x = builder.encodeCompositeExtract(floatType, load, { 0 });
+			auto y = builder.encodeCompositeExtract(floatType, load, { 1 });
+			auto valueType = llvmTypeToSPIRVType(builder, parameterType);
+			SPIRV::ResultID value;
+			if (width == 2) {
+				value = builder.encodeOp(SPIRV::Opcode::CompositeConstruct, valueType, { x, y });
+			} else {
+				auto sum = builder.encodeArithBinop(SPIRV::Opcode::FAdd, floatType, x, y);
+				auto z = builder.encodeArithBinop(SPIRV::Opcode::FSub, floatType,
+					builder.declareConstantScalar<float>(1.0f), sum);
+				value = builder.encodeOp(SPIRV::Opcode::CompositeConstruct, valueType, { x, y, z });
+			}
+			_parameterIDs.push_back(value);
+			builder.associateExistingResultID(value, llparamVal);
+			builder.setResultType(value, valueType);
 		} else if (kind == "air.point_coord") {
 			// the position of the fragment within the point being rasterized, [[point_coord]] in MSL: a float2
 			auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
@@ -10104,7 +10166,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			}
 			size_t length = 0;
 			auto callee = DynamicLLVM::LLVMGetValueName2(DynamicLLVM::LLVMGetCalledValue(inst), &length);
-			if (callee && std::string_view(callee, length) == "air.discard_fragment") {
+			if (!ordered && callee && std::string_view(callee, length) == "air.discard_fragment") {
 				discardingBlocks.insert(bb);
 				break;
 			}
@@ -10927,8 +10989,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					} else if (translateFunnelShift(builder, inst, name, type, resID)) {
 						// handled
 					} else if (name == "air.discard_fragment") {
-						builder.encodeOpWithoutResult(SPIRV::Opcode::Kill, {});
-						blockTerminated = true;
+						if (ordered) {
+							builder.requireCapability(SPIRV::Capability::DemoteToHelperInvocationEXT);
+							builder.requireExtension("SPV_EXT_demote_to_helper_invocation");
+							builder.encodeOpWithoutResult(SPIRV::Opcode::DemoteToHelperInvocationEXT, {});
+						} else {
+							builder.encodeOpWithoutResult(SPIRV::Opcode::Kill, {});
+							blockTerminated = true;
+						}
 					} else if (name.substr(0, 12) == "air.is_null_" && DynamicLLVM::LLVMGetNumOperands(inst) == 2 && heapTextureLoads.count(DynamicLLVM::LLVMGetOperand(inst, 0))) {
 						// element 0 of the heap is no texture: a nil member holds ID 0
 						auto index = heapIndices.find(DynamicLLVM::LLVMGetOperand(inst, 0));
@@ -11641,6 +11709,14 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	}
 
 	builder.endFunction();
+	if (ordered) {
+		builder.beginFunction(entryFunction.id);
+		builder.encodeOpWithoutResult(SPIRV::Opcode::BeginInvocationInterlockEXT, {});
+		builder.encodeFunctionCall(voidType, funcID.id);
+		builder.encodeOpWithoutResult(SPIRV::Opcode::EndInvocationInterlockEXT, {});
+		builder.encodeReturn();
+		builder.endFunction();
+	}
 };
 
 namespace {

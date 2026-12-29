@@ -183,6 +183,9 @@ namespace Indium {
 			DynamicUniformTexelBufferArrays       = 1 << 20, // shaderUniformTexelBufferArrayDynamicIndexing
 			DynamicStorageTexelBufferArrays       = 1 << 21, // shaderStorageTexelBufferArrayDynamicIndexing
 			PostDepthCoverage                     = 1 << 22,
+			FragmentShaderBarycentric             = 1 << 23,
+			FragmentShaderPixelInterlock          = 1 << 24,
+			FragmentShaderSampleInterlock         = 1 << 25,
 		};
 
 		friend inline Feature operator|(Feature lhs, Feature rhs) {
@@ -236,6 +239,8 @@ namespace Indium {
 		virtual std::array<uint8_t, 16> deviceUUID() const override;
 		virtual std::optional<uint32_t> memoryTypeIndex(uint32_t memoryTypeBits, StorageMode storageMode) const override;
 		virtual bool supportsDepth24Stencil8PixelFormat() const override;
+		virtual bool supportsShaderBarycentricCoordinates() const override;
+		virtual bool supportsRasterOrderGroups() const override;
 		virtual bool supportsPixelFormatSampling(PixelFormat format, bool filtered) const override;
 		virtual PixelFormatCapability pixelFormatCapabilities(PixelFormat format) const override;
 		virtual size_t minimumLinearTextureAlignment(PixelFormat format) const override;

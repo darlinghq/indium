@@ -191,6 +191,9 @@ add_test(NAME narrow-texel-indices
 add_iridium_check(indium-test-point-coord point-coord/point-coord-module.cpp)
 add_test(NAME point-coord
 	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/point-coord/check.sh" $<TARGET_FILE:indium-test-point-coord> "${CMAKE_CURRENT_BINARY_DIR}/point-coord-out")
+add_iridium_check(indium-test-pixel-features pixel-features/pixel-features-module.cpp)
+add_test(NAME pixel-features
+	COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/pixel-features/check.sh" $<TARGET_FILE:indium-test-pixel-features> "${CMAKE_CURRENT_BINARY_DIR}/pixel-features-out")
 add_iridium_check(indium-test-half-derivatives half-derivatives/half-derivatives-module.cpp)
 add_test(NAME half-derivatives
 	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/half-derivatives/check.sh" $<TARGET_FILE:indium-test-half-derivatives> "${CMAKE_CURRENT_BINARY_DIR}/half-derivatives-out")

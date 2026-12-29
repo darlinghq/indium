@@ -31,6 +31,9 @@ namespace Indium {
 		PrimitiveId = 1 << 5,
 		DrawParameters = 1 << 6,
 		PostDepthCoverage = 1 << 7,
+		Barycentric = 1 << 8,
+		PixelInterlock = 1 << 9,
+		SampleInterlock = 1 << 10,
 	};
 
 	inline uint32_t stageIOFeatureBit(StageIOFeature feature) {

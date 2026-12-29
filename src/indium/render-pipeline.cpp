@@ -93,6 +93,15 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 		if (needs(StageIOFeature::PostDepthCoverage)) {
 			throw std::runtime_error("The function " + function->name() + " reads post-depth coverage, which this device cannot do (it has no VK_EXT_post_depth_coverage)");
 		}
+		if (needs(StageIOFeature::Barycentric)) {
+			throw std::runtime_error("The function " + function->name() + " needs fragmentShaderBarycentric (VK_KHR_fragment_shader_barycentric), which is not supported");
+		}
+		if (needs(StageIOFeature::PixelInterlock)) {
+			throw std::runtime_error("The function " + function->name() + " needs fragmentShaderPixelInterlock (VK_EXT_fragment_shader_interlock), which is not supported");
+		}
+		if (needs(StageIOFeature::SampleInterlock)) {
+			throw std::runtime_error("The function " + function->name() + " needs fragmentShaderSampleInterlock (VK_EXT_fragment_shader_interlock), which is not supported");
+		}
 	};
 	checkStageIO(_vertexFunction);
 	checkStageIO(_fragmentFunction);

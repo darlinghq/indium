@@ -377,6 +377,14 @@ void Iridium::SPIRV::Builder::endFunction() {
 	_currentFunctionWriter = nullptr;
 };
 
+Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeFunctionCall(ResultID resultTypeID,
+	ResultID function, const std::vector<ResultID>& arguments) {
+	_currentFunctionInfo->calledFunctions.push_back(function);
+	std::vector<uint32_t> operands { function };
+	operands.insert(operands.end(), arguments.begin(), arguments.end());
+	return encodeOp(Opcode::FunctionCall, resultTypeID, operands);
+}
+
 Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::declareConstantScalarCommon(uintmax_t value, ResultID typeID, bool usesTwoWords, SpecializationID specializationID) {
 	auto key = std::make_pair(value, typeID);
 
@@ -937,10 +945,20 @@ void* Iridium::SPIRV::Builder::finalize(size_t& outputSize) {
 	InstructionState tmp;
 
 	for (auto& entryPoint: _entryPoints) {
-		auto info = _functionInfos[entryPoint.functionID];
-		// TODO: when we add support for function calls, we'll need to keep track of which functions the entry points call (even indirectly),
-		//       so that we can obtain the full list of referenced global variables.
-		entryPoint.referencedGlobalVariables.insert(entryPoint.referencedGlobalVariables.end(), info.referencedGlobalVariables.begin(), info.referencedGlobalVariables.end());
+		std::vector<ResultID> pending { entryPoint.functionID };
+		std::unordered_set<ResultID> visited;
+		while (!pending.empty()) {
+			auto function = pending.back();
+			pending.pop_back();
+			if (!visited.insert(function).second) continue;
+			const auto& info = _functionInfos.at(function);
+			entryPoint.referencedGlobalVariables.insert(entryPoint.referencedGlobalVariables.end(),
+				info.referencedGlobalVariables.begin(), info.referencedGlobalVariables.end());
+			pending.insert(pending.end(), info.calledFunctions.begin(), info.calledFunctions.end());
+		}
+		std::sort(entryPoint.referencedGlobalVariables.begin(), entryPoint.referencedGlobalVariables.end());
+		entryPoint.referencedGlobalVariables.erase(std::unique(entryPoint.referencedGlobalVariables.begin(),
+			entryPoint.referencedGlobalVariables.end()), entryPoint.referencedGlobalVariables.end());
 	}
 
 	// emit SPIR-V magic number

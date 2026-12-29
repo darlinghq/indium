@@ -155,6 +155,8 @@ namespace Indium {
 		 * Whether textures of `PixelFormat::Depth24Unorm_Stencil8` can be created and rendered to.
 		 */
 		virtual bool supportsDepth24Stencil8PixelFormat() const = 0;
+		virtual bool supportsShaderBarycentricCoordinates() const = 0;
+		virtual bool supportsRasterOrderGroups() const = 0;
 
 		/**
 		 * Whether textures of `format` can be sampled in shaders, and, with `filtered`, sampled with

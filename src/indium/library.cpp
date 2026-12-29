@@ -210,6 +210,9 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 	removeStageIO(StageIOFeature::PrimitiveId, _privateDevice->geometryShaderEnabled());
 	removeStageIO(StageIOFeature::DrawParameters, _privateDevice->shaderDrawParametersEnabled());
 	removeStageIO(StageIOFeature::PostDepthCoverage, !!(_privateDevice->features() & PrivateDevice::Feature::PostDepthCoverage));
+	removeStageIO(StageIOFeature::Barycentric, !!(_privateDevice->features() & PrivateDevice::Feature::FragmentShaderBarycentric));
+	removeStageIO(StageIOFeature::PixelInterlock, !!(_privateDevice->features() & PrivateDevice::Feature::FragmentShaderPixelInterlock));
+	removeStageIO(StageIOFeature::SampleInterlock, !!(_privateDevice->features() & PrivateDevice::Feature::FragmentShaderSampleInterlock));
 
 	// the varyings of a fragment function may have to be renumbered for a vertex function (fragmentModuleLinkedTo)
 	for (const auto& [name, funcInfo]: _functionInfos) {
@@ -1168,6 +1171,16 @@ std::shared_ptr<Indium::Function> Indium::PrivateLibrary::newFunction(const std:
 	if (info == _functionInfos.end()) {
 		return nullptr;
 	}
+	const auto missing = info->second.unsupportedStageIOFeatures;
+	if (missing & stageIOFeatureBit(StageIOFeature::Barycentric)) {
+		throw std::runtime_error("fragmentShaderBarycentric (VK_KHR_fragment_shader_barycentric) is not supported");
+	}
+	if (missing & stageIOFeatureBit(StageIOFeature::PixelInterlock)) {
+		throw std::runtime_error("fragmentShaderPixelInterlock (VK_EXT_fragment_shader_interlock) is not supported");
+	}
+	if (missing & stageIOFeatureBit(StageIOFeature::SampleInterlock)) {
+		throw std::runtime_error("fragmentShaderSampleInterlock (VK_EXT_fragment_shader_interlock) is not supported");
+	}
 
 	auto function = std::make_shared<PrivateFunction>(shared_from_this(), name, info->second);
 	std::string message;
@@ -1178,6 +1191,19 @@ std::shared_ptr<Indium::Function> Indium::PrivateLibrary::newFunction(const std:
 std::shared_ptr<Indium::Function> Indium::PrivateLibrary::newFunction(const std::string& name, const FunctionConstantValues& values, std::string* errorMessage) {
 	const auto info = _functionInfos.find(name);
 	if (info == _functionInfos.end()) {
+		return nullptr;
+	}
+	const auto missing = info->second.unsupportedStageIOFeatures;
+	if (missing & stageIOFeatureBit(StageIOFeature::Barycentric)) {
+		if (errorMessage) *errorMessage = "fragmentShaderBarycentric (VK_KHR_fragment_shader_barycentric) is not supported";
+		return nullptr;
+	}
+	if (missing & stageIOFeatureBit(StageIOFeature::PixelInterlock)) {
+		if (errorMessage) *errorMessage = "fragmentShaderPixelInterlock (VK_EXT_fragment_shader_interlock) is not supported";
+		return nullptr;
+	}
+	if (missing & stageIOFeatureBit(StageIOFeature::SampleInterlock)) {
+		if (errorMessage) *errorMessage = "fragmentShaderSampleInterlock (VK_EXT_fragment_shader_interlock) is not supported";
 		return nullptr;
 	}
 

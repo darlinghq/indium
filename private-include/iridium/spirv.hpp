@@ -78,6 +78,8 @@ namespace Iridium {
 			BaseVertex = 4424,
 			BaseInstance = 4425,
 			FragStencilRefEXT = 5014,
+			BaryCoordKHR = 5286,
+			BaryCoordNoPerspKHR = 5287,
 		};
 
 		enum class StorageClass: uint32_t {
@@ -135,6 +137,10 @@ namespace Iridium {
 			SampleMaskPostDepthCoverage = 4447,
 			StencilExportEXT = 5013,
 			AtomicFloat32AddEXT = 6033,
+			FragmentBarycentricKHR = 5284,
+			FragmentShaderSampleInterlockEXT = 5363,
+			FragmentShaderPixelInterlockEXT = 5378,
+			DemoteToHelperInvocationEXT = 5379,
 		};
 
 		struct Decoration {
@@ -177,6 +183,8 @@ namespace Iridium {
 			LocalSizeId = 38,
 			PostDepthCoverage = 4446,
 			StencilRefReplacingEXT = 5027,
+			PixelInterlockOrderedEXT = 5366,
+			SampleInterlockOrderedEXT = 5368,
 		};
 
 		struct ExecutionModeEntry {
@@ -526,6 +534,7 @@ namespace Iridium {
 			Function = 54,
 			FunctionParameter = 55,
 			FunctionEnd = 56,
+			FunctionCall = 57,
 			Variable = 59,
 			Load = 61,
 			Store = 62,
@@ -680,6 +689,9 @@ namespace Iridium {
 			ReturnValue = 254,
 			Unreachable = 255,
 			ExecutionModeId = 331,
+			BeginInvocationInterlockEXT = 5364,
+			EndInvocationInterlockEXT = 5365,
+			DemoteToHelperInvocationEXT = 5380,
 		};
 
 		enum class GLSLOpcode: uint16_t {
@@ -779,6 +791,7 @@ namespace Iridium {
 				ResultID firstLabel;
 				std::unordered_map<ResultID, FunctionVariable> variables;
 				std::vector<ResultID> referencedGlobalVariables;
+				std::vector<ResultID> calledFunctions;
 			};
 
 			DynamicByteWriter _writer;
@@ -881,6 +894,7 @@ namespace Iridium {
 
 			ResultID insertLabel(ResultID id = ResultIDInvalid);
 			void referenceGlobalVariable(ResultID id);
+			ResultID encodeFunctionCall(ResultID resultTypeID, ResultID function, const std::vector<ResultID>& arguments = {});
 			ResultID encodeUConvert(ResultID typeID, ResultID operand);
 			ResultID encodeAccessChain(ResultID resultTypeID, ResultID base, std::vector<ResultID> indices, bool asPointer = false);
 			ResultID encodeLoad(ResultID resultTypeID, ResultID pointer, uint8_t alignment = 0);
