@@ -615,6 +615,9 @@ namespace Indium {
 
 		/** Separate Vulkan modules for entry points, keyed by function name. */
 		std::unordered_map<std::string, std::vector<uint8_t>> entryPointModules;
+
+		/** Apply Metal LOD query semantics to OpImageQueryLod emitted by a Metal source compiler. */
+		bool metalTextureLodQueries = false;
 	};
 
 	class Function {

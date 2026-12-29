@@ -111,6 +111,10 @@ namespace Indium {
 		// The image type the module declares at each texture binding, by internalIndex (see textureFitsBinding). Only
 		// known for a module whose entry points list their resources (SPIR-V 1.4 and later).
 		std::unordered_map<size_t, ImageShape> imageShapes;
+		std::unordered_set<size_t> atomic64ImageBindings;
+		std::unordered_set<size_t> lodQuerySamplerBindings;
+		bool lodQuerySamplerUnavailable = false;
+		bool usesExplicitInterpolation = false;
 		std::vector<ArgumentInfo> arguments;
 		std::vector<ArgumentBufferInfo> argumentBuffers;
 		std::vector<FunctionConstantInfo> functionConstants;
@@ -381,7 +385,7 @@ namespace Indium {
 		 */
 		PrivateLibrary(std::shared_ptr<PrivateDevice> device, const char* data, size_t dataLength,
 			FunctionInfoMap functionInfos,
-			std::unordered_map<std::string, std::vector<uint32_t>> entryPointWords = {});
+			std::unordered_map<std::string, std::vector<uint32_t>> entryPointWords = {}, bool metalTextureLodQueries = false);
 		~PrivateLibrary();
 
 		virtual std::shared_ptr<Function> newFunction(const std::string& name) override;
@@ -411,7 +415,7 @@ public:
 		 */
 		VkShaderModule fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs,
 			const std::vector<OutputClamp>& clamps = {}, bool multisampleInputs = false, uint32_t ownSet = 1,
-			uint32_t heapSet = Iridium::resourceHeapSet);
+			uint32_t heapSet = Iridium::resourceHeapSet, std::vector<uint32_t>* linkedWords = nullptr);
 
 		/** An object or mesh module with its descriptor sets placed for a mesh render pipeline. */
 		VkShaderModule meshPipelineEntryModule(const std::string& entry, uint32_t ownSet, uint32_t heapSet);
@@ -433,23 +437,31 @@ public:
 		/** The SPIR-V OpCapability operands declared by this library's module. */
 		const std::set<uint32_t>& capabilities(const std::string& entry) const;
 		const std::vector<uint32_t>& words(const std::string& entry) const;
+		void requireShaderFeatures(const std::string& entry, VkShaderStageFlagBits stage) const;
 
 	private:
-		// the module's words, kept when a library has a fragment function (see fragmentModuleLinkedTo)
+		// The shared module's words, kept when a graphics pipeline may rewrite them.
 		std::vector<uint32_t> _words;
 		std::unordered_map<std::string, std::vector<uint32_t>> _entryPointWords;
 		struct EntryModuleInfo {
 			Sha256Digest digest;
 			std::set<uint32_t> capabilities;
+			std::string missingFeature;
 		};
 		std::unordered_map<std::string, EntryModuleInfo> _entryPointModuleInfo;
 		std::mutex _linkedMutex;
 		std::map<std::pair<std::string, std::vector<uint32_t>>, VkShaderModule> _linkedModules;
 		std::map<std::tuple<std::string, TessellationPartitionMode, Winding>, VkShaderModule> _tessellationModules;
 		std::set<uint32_t> _capabilities;
+		std::string _missingModuleFeature;
+		std::map<std::pair<uint32_t, std::string>, VkSubgroupFeatureFlags> _subgroupOperations;
 		std::shared_ptr<const std::vector<uint8_t>> _air;
 		Iridium::LibraryInfo _metalLibraryInfo;
 	};
+
+	bool rewritePerspectivePullInterpolation(std::vector<uint32_t>& vertexWords, const std::string& vertexEntry,
+		std::vector<uint32_t>& fragmentWords, const std::string& fragmentEntry, uint32_t maxLocations);
+	void rewriteMetalLodQueries(std::vector<uint32_t>& words, PrivateLibrary::FunctionInfoMap& functions);
 
 	/** The functions of a library Iridium translated, as indium describes them. */
 	PrivateLibrary::FunctionInfoMap functionInfosFromTranslation(const Iridium::OutputInfo& outputInfo);

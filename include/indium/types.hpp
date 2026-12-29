@@ -275,6 +275,7 @@ namespace Indium {
 		ShaderWrite = 1 << 1,
 		RenderTarget = 1 << 2,
 		PixelFormatView = 1 << 4,
+		ShaderAtomic = 1 << 5,
 	};
 	INDIUM_BITFLAG_ENUM_CLASS(TextureUsage);
 

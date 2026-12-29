@@ -691,6 +691,9 @@ namespace Indium {
 					if (privateTexture) {
 						if (bindingInfo.texelBuffer) {
 							bufferView = privateTexture->bufferView();
+						} else if (funcInfo.atomic64ImageBindings.count(bindingInfo.internalIndex)) {
+							imageView = privateTexture->atomic64ImageView();
+							if (!imageView) throw std::runtime_error("A ulong texture atomic binding requires an RG32Uint texture with ShaderAtomic usage and an R64_UINT view");
 						} else {
 							imageView = bindingInfo.textureAccessType == TextureAccessType::Fetch ? privateTexture->fetchImageView()
 								: bindingInfo.pixelSampled ? privateTexture->pixelSampledImageView()
@@ -729,7 +732,8 @@ namespace Indium {
 					auto& info = imageInfos.emplace_front();
 					bool comparison = funcInfo.comparisonSamplerBindings.count(internalIndex) != 0
 						|| (funcInfo.comparisonSamplersUntraced && privateSampler->hasCompareFunction());
-					info.sampler = comparison ? privateSampler->comparisonSampler() : privateSampler->sampler();
+					info.sampler = funcInfo.lodQuerySamplerBindings.count(internalIndex) ? privateSampler->lodQuerySampler()
+						: comparison ? privateSampler->comparisonSampler() : privateSampler->sampler();
 
 					auto& descSet = writeDescSet.emplace_back();
 					descSet.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;

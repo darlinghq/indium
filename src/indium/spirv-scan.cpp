@@ -18,12 +18,29 @@ namespace {
 	constexpr uint32_t opTypeSampledImage = 27;
 	constexpr uint32_t opTypeArray = 28;
 	constexpr uint32_t opTypePointer = 32;
+	constexpr uint32_t opFunction = 54;
+	constexpr uint32_t opFunctionEnd = 56;
+	constexpr uint32_t opFunctionCall = 57;
 	constexpr uint32_t opVariable = 59;
 	constexpr uint32_t opDecorate = 71;
 	constexpr uint32_t storageClassUniformConstant = 0;
 	constexpr uint32_t storageClassInput = 1;
 	constexpr uint32_t decorationLocation = 30;
 	constexpr uint32_t decorationBinding = 33;
+
+	// Vulkan assigns a feature bit to each family of core subgroup instructions.
+	VkSubgroupFeatureFlags subgroupOperation(uint32_t opcode, uint32_t groupOperation) {
+		if (opcode == 333) return VK_SUBGROUP_FEATURE_BASIC_BIT; // Elect
+		if (opcode >= 334 && opcode <= 336) return VK_SUBGROUP_FEATURE_VOTE_BIT;
+		if (opcode >= 337 && opcode <= 344) return VK_SUBGROUP_FEATURE_BALLOT_BIT;
+		if (opcode == 345 || opcode == 346) return VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+		if (opcode == 347 || opcode == 348) return VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+		if (opcode >= 349 && opcode <= 364) {
+			return VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | (groupOperation == 3 ? VK_SUBGROUP_FEATURE_CLUSTERED_BIT : 0);
+		}
+		if (opcode == 365 || opcode == 366) return VK_SUBGROUP_FEATURE_QUAD_BIT;
+		return 0;
+	}
 
 	struct VectorType {
 		uint32_t componentType;
@@ -42,6 +59,7 @@ namespace {
 		uint32_t arrayed;
 		uint32_t multisampled;
 		uint32_t sampled;
+		uint32_t format;
 	};
 
 	struct Pointer {
@@ -141,6 +159,14 @@ std::optional<Indium::SpirvScan> Indium::scanSpirv(const void* data, size_t leng
 	std::unordered_map<uint32_t, uint32_t> locations;
 	std::unordered_map<uint32_t, uint32_t> bindings;
 	std::map<std::pair<uint32_t, std::string>, std::vector<uint32_t>> interfaces;
+	std::map<std::pair<uint32_t, std::string>, uint32_t> entryFunctions;
+	std::unordered_map<uint32_t, VkSubgroupFeatureFlags> subgroupOperations;
+	std::unordered_set<uint32_t> interpolationFunctions;
+	std::unordered_set<uint32_t> glslImports;
+	std::unordered_map<uint32_t, std::vector<uint32_t>> calls;
+	bool hasSubgroupCapability = false;
+	bool hasInterpolationCapability = false;
+	uint32_t function = 0;
 
 	for (size_t at = spirvHeaderWords; at < wordCount;) {
 		const uint32_t count = words[at] >> 16;
@@ -148,10 +174,40 @@ std::optional<Indium::SpirvScan> Indium::scanSpirv(const void* data, size_t leng
 		if (count == 0 || at + count > wordCount) {
 			return std::nullopt;
 		}
+		auto operation = function && hasSubgroupCapability ? subgroupOperation(opcode, count >= 5 ? words[at + 4] : 0) : 0;
+		if (function && operation && count >= 3) {
+			subgroupOperations[function] |= operation;
+			auto type = words[at + 1];
+			if (auto vector = vectors.find(type); vector != vectors.end()) {
+				type = vector->second.componentType;
+			}
+			if (auto scalar = scalars.find(type); scalar != scalars.end()) {
+				const auto& name = scalar->second;
+				scan.usesSubgroupExtendedTypes |= name == "half" || name == "short" || name == "ushort"
+					|| name == "char" || name == "uchar" || name == "long" || name == "ulong";
+			}
+		}
 		switch (opcode) {
 			case opCapability:
 				if (count == 2) {
-					scan.capabilities.insert(words[at + 1]);
+					auto capability = words[at + 1];
+					scan.capabilities.insert(capability);
+					hasSubgroupCapability |= capability >= 61 && capability <= 68;
+					hasInterpolationCapability |= capability == 52;
+				}
+				break;
+			case 11: // OpExtInstImport
+				if (hasInterpolationCapability && count >= 3) {
+					std::string name;
+					size_t end;
+					if (readSpirvLiteralString(words, at + 2, at + count, name, end) && name == "GLSL.std.450") {
+						glslImports.insert(words[at + 1]);
+					}
+				}
+				break;
+			case 12: // OpExtInst
+				if (function && count >= 6 && words[at + 4] >= 76 && words[at + 4] <= 78 && glslImports.count(words[at + 3])) {
+					interpolationFunctions.insert(function);
 				}
 				break;
 			case opEntryPoint: {
@@ -163,7 +219,9 @@ std::optional<Indium::SpirvScan> Indium::scanSpirv(const void* data, size_t leng
 				if (!readSpirvLiteralString(words, at + 3, at + count, name, nameEnd)) {
 					return std::nullopt;
 				}
-				auto& ids = interfaces[{ words[at + 1], std::move(name) }];
+				auto key = std::make_pair(words[at + 1], std::move(name));
+				if (hasSubgroupCapability || hasInterpolationCapability) entryFunctions[key] = words[at + 2];
+				auto& ids = interfaces[key];
 				ids.insert(ids.end(), words.begin() + nameEnd, words.begin() + at + count);
 				break;
 			}
@@ -198,7 +256,7 @@ std::optional<Indium::SpirvScan> Indium::scanSpirv(const void* data, size_t leng
 				break;
 			case opTypeImage:
 				if (count >= 9) {
-					images[words[at + 1]] = { words[at + 2], words[at + 3], words[at + 4], words[at + 5], words[at + 6], words[at + 7] };
+					images[words[at + 1]] = { words[at + 2], words[at + 3], words[at + 4], words[at + 5], words[at + 6], words[at + 7], words[at + 8] };
 				}
 				break;
 			case opTypeArray:
@@ -215,6 +273,15 @@ std::optional<Indium::SpirvScan> Indium::scanSpirv(const void* data, size_t leng
 				if (count == 4) {
 					pointers[words[at + 1]] = { words[at + 2], words[at + 3] };
 				}
+				break;
+			case opFunction:
+				if ((hasSubgroupCapability || hasInterpolationCapability) && count >= 5) function = words[at + 2];
+				break;
+			case opFunctionEnd:
+				function = 0;
+				break;
+			case opFunctionCall:
+				if (function && count >= 4) calls[function].push_back(words[at + 3]);
 				break;
 			case opVariable:
 				if (count >= 4) {
@@ -266,6 +333,7 @@ std::optional<Indium::SpirvScan> Indium::scanSpirv(const void* data, size_t leng
 		result.arrayed = image->second.arrayed == 1;
 		result.multisampled = image->second.multisampled == 1;
 		result.sampled = image->second.sampled;
+		result.format = image->second.format;
 		return result;
 	};
 
@@ -277,6 +345,22 @@ std::optional<Indium::SpirvScan> Indium::scanSpirv(const void* data, size_t leng
 
 	for (const auto& [key, ids]: interfaces) {
 		auto& entry = scan.entryPoints[key];
+		if (!subgroupOperations.empty() || !interpolationFunctions.empty()) {
+			std::unordered_set<uint32_t> visited;
+			std::vector<uint32_t> pending { entryFunctions.at(key) };
+			while (!pending.empty()) {
+				auto function = pending.back();
+				pending.pop_back();
+				if (!visited.insert(function).second) continue;
+				if (auto operations = subgroupOperations.find(function); operations != subgroupOperations.end()) {
+					entry.subgroupOperations |= operations->second;
+				}
+				entry.usesExplicitInterpolation |= interpolationFunctions.count(function) != 0;
+				if (auto callees = calls.find(function); callees != calls.end()) {
+					pending.insert(pending.end(), callees->second.begin(), callees->second.end());
+				}
+			}
+		}
 		std::unordered_set<uint32_t> conflicting;
 		for (uint32_t id: ids) {
 			auto declared = variables.find(id);

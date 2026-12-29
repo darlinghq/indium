@@ -512,7 +512,10 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 	DynamicVK::vkGetPhysicalDeviceProperties(_physicalDevice, &_properties);
 
 	{
+		VkPhysicalDeviceSubgroupProperties subgroup {};
+		subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
 		VkPhysicalDeviceDriverProperties driver {};
+		driver.pNext = &subgroup;
 		driver.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
 		VkPhysicalDeviceFloatControlsProperties floatControls {};
 		floatControls.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
@@ -521,6 +524,12 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 		properties2.pNext = &floatControls;
 		DynamicVK::vkGetPhysicalDeviceProperties2(_physicalDevice, &properties2);
+		_shaderCapabilityFeatures.subgroupStages = subgroup.supportedStages;
+		_shaderCapabilityFeatures.subgroupOperations = subgroup.supportedOperations;
+		_shaderCapabilityFeatures.quadOperationsInAllStages = subgroup.quadOperationsInAllStages;
+		// llvmpipe divides offset interpolation by the reciprocal W of the pixel's center.
+		// Test: interpolants, with a different clip W at each vertex.
+		_pullInterpolationUsesCenterW = driver.driverID == VK_DRIVER_ID_MESA_LLVMPIPE;
 		_rendersLinearAttachmentsThroughCopies = driver.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
 		_signedZeroInfNanPreserve = (floatControls.shaderSignedZeroInfNanPreserveFloat16 ? SignedZeroInfNanPreserve16 : 0)
 			| (floatControls.shaderSignedZeroInfNanPreserveFloat32 ? SignedZeroInfNanPreserve32 : 0)
@@ -631,6 +640,9 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		VkPhysicalDeviceVulkan12Features supported12 {};
 		supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
 		supported11.pNext = &supported12;
+		VkPhysicalDeviceVulkan13Features supported13 {};
+		supported13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+		supported12.pNext = &supported13;
 		VkPhysicalDeviceFeatures2 supported {};
 		supported.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 		supported.pNext = &supported11;
@@ -658,6 +670,10 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		_shaderCapabilityFeatures.shaderInt64 = supported.features.shaderInt64;
 		_shaderCapabilityFeatures.shaderFloat64 = supported.features.shaderFloat64;
 		_shaderCapabilityFeatures.shaderFloat16 = supported12.shaderFloat16;
+		_shaderCapabilityFeatures.shaderSubgroupExtendedTypes = supported12.shaderSubgroupExtendedTypes;
+		_shaderCapabilityFeatures.shaderDemoteToHelperInvocation = supported13.shaderDemoteToHelperInvocation;
+		_shaderCapabilityFeatures.sampleRateShading = supported.features.sampleRateShading;
+		_shaderCapabilityFeatures.imageCubeArray = supported.features.imageCubeArray;
 
 		auto add = [&](bool supportedFeature, Feature feature) {
 			if (supportedFeature) {
@@ -820,6 +836,21 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		}
 	}
 
+	if (std::any_of(extProps.begin(), extProps.end(), [](const VkExtensionProperties& prop) {
+		return strcmp(prop.extensionName, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME) == 0;
+	})) {
+		VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT imageAtomic64 {};
+		imageAtomic64.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+		VkPhysicalDeviceFeatures2 query {};
+		query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		query.pNext = &imageAtomic64;
+		DynamicVK::vkGetPhysicalDeviceFeatures2(_physicalDevice, &query);
+		if (imageAtomic64.shaderImageInt64Atomics) {
+			_enabledExtensions.push_back(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+			_shaderCapabilityFeatures.shaderImageInt64Atomics = true;
+		}
+	}
+
 	// Knowing when a presented image reached the display: VK_KHR_present_id numbers presents and
 	// VK_KHR_present_wait waits for one. Both features are enabled when the device is created.
 	{
@@ -941,6 +972,14 @@ void Indium::PrivateDevice::createLogicalDevice() {
 		atomicFloat = enabled;
 		atomicFloat.pNext = features13.pNext;
 		features13.pNext = &atomicFloat;
+	}
+
+	VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT imageAtomic64 {};
+	if (_shaderCapabilityFeatures.shaderImageInt64Atomics) {
+		imageAtomic64.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+		imageAtomic64.shaderImageInt64Atomics = VK_TRUE;
+		imageAtomic64.pNext = features13.pNext;
+		features13.pNext = &imageAtomic64;
 	}
 
 	VkPhysicalDevicePresentIdFeaturesKHR presentId {};
@@ -1803,7 +1842,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
 	std::unordered_map<std::string, std::vector<uint32_t>> entryPointWords;
 	if (meshEntries) {
 		// Primitive-index builtins constrain the topology of every mesh entry in a Vulkan module.
-		for (const auto& [name, function]: functionInfos) {
+		for (auto& [name, function]: functionInfos) {
 			if (function.functionType == FunctionType::Visible) continue;
 			Iridium::OutputInfo outputInfo;
 			size_t size = 0;
@@ -1814,13 +1853,15 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
 				if (errorMessage) *errorMessage = "The entry point '" + name + "' could not be translated: " + error;
 				return nullptr;
 			}
+			auto singleEntryInfos = functionInfosFromIridium(outputInfo);
+			function = std::move(singleEntryInfos.at(name));
 			const auto* words = static_cast<const uint32_t*>(module.get());
 			entryPointWords.emplace(name, std::vector<uint32_t>(words, words + size / sizeof(uint32_t)));
 		}
 	}
 	auto library = hasEntryPoint
 		? std::make_shared<PrivateLibrary>(shared_from_this(), reinterpret_cast<const char*>(entry->spirv.data()), entry->spirv.size(),
-			std::move(functionInfos), std::move(entryPointWords))
+			std::move(functionInfos), std::move(entryPointWords), true)
 		: std::make_shared<PrivateLibrary>(shared_from_this(), nullptr, 0, std::move(functionInfos));
 	if (linking || meshEntries) {
 		auto bytes = static_cast<const uint8_t*>(data);
@@ -2427,7 +2468,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 	// to free and does not have to outlive the call.
 	try {
 		return std::make_shared<PrivateLibrary>(shared_from_this(), static_cast<const char*>(spirv), length,
-			functionInfos, std::move(entryPointWords));
+			functionInfos, std::move(entryPointWords), reflection.metalTextureLodQueries);
 	} catch (const std::runtime_error& error) {
 		return fail(error.what());
 	}

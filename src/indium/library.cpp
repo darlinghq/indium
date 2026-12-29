@@ -6,6 +6,7 @@
 #include <indium/texture.hpp>
 #include <indium/spirv-scan.private.hpp>
 #include <indium/shader-capabilities.private.hpp>
+#include <iridium/spirv.hpp>
 
 #include <algorithm>
 #include <cstdlib>
@@ -20,6 +21,53 @@
 namespace {
 	using ImageShapes = std::unordered_map<std::string, std::unordered_map<uint32_t, Indium::ImageShape>>;
 	ImageShapes spirvImageShapes(const Indium::SpirvScan& scan);
+
+	using Capability = Iridium::SPIRV::Capability;
+	constexpr struct {
+		Capability capability;
+		VkSubgroupFeatureFlagBits flag;
+		const char* name;
+	} subgroupFeatures[] = {
+		{ Capability::GroupNonUniformClustered, VK_SUBGROUP_FEATURE_CLUSTERED_BIT, "VK_SUBGROUP_FEATURE_CLUSTERED_BIT" },
+		{ Capability::GroupNonUniformShuffle, VK_SUBGROUP_FEATURE_SHUFFLE_BIT, "VK_SUBGROUP_FEATURE_SHUFFLE_BIT" },
+		{ Capability::GroupNonUniformShuffleRelative, VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT, "VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT" },
+		{ Capability::GroupNonUniformBallot, VK_SUBGROUP_FEATURE_BALLOT_BIT, "VK_SUBGROUP_FEATURE_BALLOT_BIT" },
+		{ Capability::GroupNonUniformArithmetic, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, "VK_SUBGROUP_FEATURE_ARITHMETIC_BIT" },
+		{ Capability::GroupNonUniformQuad, VK_SUBGROUP_FEATURE_QUAD_BIT, "VK_SUBGROUP_FEATURE_QUAD_BIT" },
+		{ Capability::GroupNonUniformVote, VK_SUBGROUP_FEATURE_VOTE_BIT, "VK_SUBGROUP_FEATURE_VOTE_BIT" },
+		{ Capability::GroupNonUniform, VK_SUBGROUP_FEATURE_BASIC_BIT, "VK_SUBGROUP_FEATURE_BASIC_BIT" },
+	};
+
+	const char* missingModuleFeature(const Indium::SpirvScan& scan, const Indium::ShaderCapabilityFeatures& features) {
+		using namespace Indium;
+		const auto& capabilities = scan.capabilities;
+		if (scan.usesSubgroupExtendedTypes && !features.shaderSubgroupExtendedTypes) return "shaderSubgroupExtendedTypes";
+		if (capabilities.count(SpirvCapability::DemoteToHelperInvocation) && !features.shaderDemoteToHelperInvocation) {
+			return "shaderDemoteToHelperInvocation";
+		}
+		if (capabilities.count(SpirvCapability::Int64ImageEXT) && !features.shaderImageInt64Atomics) return "shaderImageInt64Atomics";
+		if (capabilities.count(SpirvCapability::SampleRateShading) && !features.sampleRateShading) return "sampleRateShading";
+		if ((capabilities.count(SpirvCapability::ImageCubeArray) || capabilities.count(SpirvCapability::SampledCubeArray))
+			&& !features.imageCubeArray) return "imageCubeArray";
+		for (const auto& subgroup: subgroupFeatures) {
+			if (capabilities.count(static_cast<uint32_t>(subgroup.capability)) && !(features.subgroupOperations & subgroup.flag)) {
+				return subgroup.name;
+			}
+		}
+		return nullptr;
+	}
+
+	// OpImageQueryLod requires ImageQuery. Most libraries need no LOD rewrite.
+	bool mayQueryImageLod(const char* data, size_t length) {
+		constexpr uint32_t opCapability = 17;
+		for (size_t offset = 5 * sizeof(uint32_t); offset + 2 * sizeof(uint32_t) <= length; offset += 2 * sizeof(uint32_t)) {
+			uint32_t instruction[2];
+			std::memcpy(instruction, data + offset, sizeof(instruction));
+			if (instruction[0] != ((2u << 16) | opCapability)) break;
+			if (instruction[1] == static_cast<uint32_t>(Capability::ImageQuery)) return true;
+		}
+		return false;
+	}
 };
 
 Indium::Function::~Function() {};
@@ -200,11 +248,20 @@ namespace {
 
 Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, const char* data, size_t dataLength,
 	std::unordered_map<std::string, FunctionInfo> functionInfos,
-	std::unordered_map<std::string, std::vector<uint32_t>> entryPointWords):
+	std::unordered_map<std::string, std::vector<uint32_t>> entryPointWords, bool metalTextureLodQueries):
 	_privateDevice(device),
 	_functionInfos(functionInfos),
 	_entryPointWords(std::move(entryPointWords))
 {
+	std::vector<uint32_t> lodQueries;
+	if (_entryPointWords.empty() && metalTextureLodQueries && dataLength % sizeof(uint32_t) == 0
+		&& mayQueryImageLod(data, dataLength)) {
+		lodQueries.resize(dataLength / sizeof(uint32_t));
+		std::memcpy(lodQueries.data(), data, dataLength);
+		rewriteMetalLodQueries(lodQueries, _functionInfos);
+		data = reinterpret_cast<const char*>(lodQueries.data());
+		dataLength = lodQueries.size() * sizeof(uint32_t);
+	}
 	// A device may not be given a module that declares a capability for a feature it lacks. Make each interface
 	// variable that needs such a feature private, then refuse only the entry points that used it.
 	std::vector<uint32_t> withoutUnsupportedStageIO;
@@ -279,7 +336,8 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 	// function are the pipeline's (tessellationEvaluationModule).
 	if (_entryPointWords.empty()) {
 		for (const auto& [name, funcInfo]: _functionInfos) {
-			if (funcInfo.functionType == FunctionType::Fragment || funcInfo.patchType != PatchType::None) {
+			if (funcInfo.functionType == FunctionType::Fragment || funcInfo.patchType != PatchType::None
+				|| (funcInfo.functionType == FunctionType::Vertex && _privateDevice->pullInterpolationUsesCenterW())) {
 				const auto* words = reinterpret_cast<const uint32_t*>(data);
 				_words.assign(words, words + dataLength / sizeof(uint32_t));
 				break;
@@ -294,9 +352,28 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 
 	_moduleDigest = Sha256::of(data, dataLength);
 
-	auto scanned = scanSpirv(data, dataLength);
+	const auto recordShaderFeatures = [&](const SpirvScan& scan) {
+		for (const auto& [entry, info]: scan.entryPoints) {
+			if (info.subgroupOperations) _subgroupOperations.emplace(entry, info.subgroupOperations);
+			auto function = _functionInfos.find(entry.second);
+			if (function == _functionInfos.end()) continue;
+			function->second.usesExplicitInterpolation = info.usesExplicitInterpolation;
+			for (const auto& [binding, image]: info.images) {
+				constexpr uint32_t r64ui = 40;
+				if (image.format == r64ui) function->second.atomic64ImageBindings.insert(binding);
+			}
+		}
+	};
+	const auto& features = _privateDevice->shaderCapabilityFeatures();
+	auto scanned = _entryPointWords.empty() ? scanSpirv(data, dataLength) : std::nullopt;
 	if (scanned) {
 		_capabilities = scanned->capabilities;
+		recordShaderFeatures(*scanned);
+		// Retain the function metadata so pipeline creation can report the missing feature.
+		if (const auto* feature = missingModuleFeature(*scanned, features)) {
+			_missingModuleFeature = feature;
+			return;
+		}
 	}
 
 	// which sampler bindings each function compares through (FunctionInfo::comparisonSamplerBindings)
@@ -357,6 +434,9 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 	}
 
 	for (auto& [name, words]: _entryPointWords) {
+		if (metalTextureLodQueries && mayQueryImageLod(reinterpret_cast<const char*>(words.data()), words.size() * sizeof(uint32_t))) {
+			rewriteMetalLodQueries(words, _functionInfos);
+		}
 		const auto stage = _functionInfos.at(name).functionType;
 		if (stage != FunctionType::Object && stage != FunctionType::Mesh) {
 			removeUnusedMeshShading(words);
@@ -367,6 +447,8 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 		auto entryScan = scanSpirv(words.data(), size);
 		if (!entryScan) continue;
 		module.capabilities = entryScan->capabilities;
+		recordShaderFeatures(*entryScan);
+		if (const auto* feature = missingModuleFeature(*entryScan, features)) module.missingFeature = feature;
 		auto& function = _functionInfos.at(name);
 		if (std::any_of(function.bindings.begin(), function.bindings.end(), [](const auto& binding) {
 			return binding.type == BindingType::Sampler;
@@ -1353,7 +1435,7 @@ VkShaderModule Indium::PrivateLibrary::meshPipelineEntryModule(const std::string
 }
 
 VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs,
-	const std::vector<OutputClamp>& clamps, bool multisampleInputs, uint32_t ownSet, uint32_t heapSet) {
+	const std::vector<OutputClamp>& clamps, bool multisampleInputs, uint32_t ownSet, uint32_t heapSet, std::vector<uint32_t>* linkedWords) {
 	const auto info = _functionInfos.find(entry);
 	const bool remapSets = ownSet != 1 || heapSet != Iridium::resourceHeapSet;
 	const bool ordinaryMeshInputs = !remapSets && capabilities(entry).count(SpirvCapability::MeshShadingEXT) != 0;
@@ -1361,6 +1443,7 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 	const std::vector<uint32_t>& sourceWords = separate == _entryPointWords.end() ? _words : separate->second;
 	if (info == _functionInfos.end() || (!remapSets && !ordinaryMeshInputs && info->second.stageInterface.empty()
 		&& clamps.empty() && !multisampleInputs) || sourceWords.empty()) {
+		if (linkedWords) *linkedWords = sourceWords;
 		return entryPointModule(entry);
 	}
 	const auto& inputs = info->second.stageInterface;
@@ -1392,6 +1475,7 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		wanted.push_back(location);
 	}
 	if (!remapSets && !ordinaryMeshInputs && unchanged && clamps.empty() && !multisampleInputs) {
+		if (linkedWords) *linkedWords = sourceWords;
 		return entryPointModule(entry);
 	}
 	for (bool perPrimitive: wantedPrimitive) {
@@ -1416,9 +1500,8 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 
 	std::lock_guard lock(_linkedMutex);
 	auto key = std::make_pair(entry, wanted);
-	if (auto existing = _linkedModules.find(key); existing != _linkedModules.end()) {
-		return existing->second;
-	}
+	auto existing = _linkedModules.find(key);
+	if (existing != _linkedModules.end() && !linkedWords) return existing->second;
 
 	std::vector<uint32_t> words = sourceWords;
 	std::set<uint32_t> interfaceIDs;
@@ -1470,8 +1553,29 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		at += count;
 	}
 
-	if (!unpairedVariables.empty() && !makeInputsPrivate(words, unpairedVariables)) {
-		return VK_NULL_HANDLE;
+	if (!unpairedVariables.empty() || (remapSets && info->second.stageInterface.size() != 0)) {
+		// An explicit interpolation instruction must keep its Input pointer.
+		constexpr uint32_t opExtInstImport = 11, opExtInst = 12;
+		std::unordered_set<uint32_t> glslSets;
+		for (size_t at = spirvHeaderWords; at < words.size();) {
+			auto count = words[at] >> 16;
+			auto opcode = words[at] & 0xffff;
+			if (opcode == opExtInstImport && count >= 3) {
+				size_t end = 0;
+				if (spirvLiteralString(words, at + 2, at + count, end) == "GLSL.std.450") glslSets.insert(words[at + 1]);
+			} else if (opcode == opExtInst && count >= 6 && glslSets.count(words[at + 3])
+				&& words[at + 4] >= 76 && words[at + 4] <= 78) {
+				auto input = words[at + 5];
+				if (unpairedVariables.count(input)) {
+					throw std::runtime_error("Fragment interpolant has no matching stage output in " + entry);
+				}
+				if (auto primitive = perPrimitiveInputs.find(input); primitive != perPrimitiveInputs.end() && primitive->second) {
+					throw std::runtime_error("Fragment interpolant requires a per-vertex stage output in " + entry);
+				}
+			}
+			at += count;
+		}
+		if (!unpairedVariables.empty() && !makeInputsPrivate(words, unpairedVariables)) return VK_NULL_HANDLE;
 	}
 	if (!setPerPrimitiveInputs(words, perPrimitiveInputs)) {
 		return VK_NULL_HANDLE;
@@ -1489,6 +1593,9 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		return VK_NULL_HANDLE;
 	}
 
+	if (linkedWords) *linkedWords = words;
+	if (existing != _linkedModules.end()) return existing->second;
+
 	VkShaderModuleCreateInfo createInfo {};
 	createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 	createInfo.codeSize = words.size() * sizeof(uint32_t);
@@ -1500,6 +1607,45 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 	_linkedModules[key] = module;
 	return module;
 };
+
+void Indium::PrivateLibrary::requireShaderFeatures(const std::string& entry, VkShaderStageFlagBits stage) const {
+	auto fail = [&](const char* feature) {
+		throw std::runtime_error("Shader function " + entry + " requires " + feature);
+	};
+	if (!_missingModuleFeature.empty()) fail(_missingModuleFeature.c_str());
+	if (!_entryPointModuleInfo.empty()) {
+		auto module = _entryPointModuleInfo.find(entry);
+		if (module != _entryPointModuleInfo.end() && !module->second.missingFeature.empty()) fail(module->second.missingFeature.c_str());
+	}
+
+	if (_subgroupOperations.empty()) return;
+	using Model = Iridium::SPIRV::ExecutionModel;
+	Model model;
+	const char* stageName;
+	switch (stage) {
+		case VK_SHADER_STAGE_VERTEX_BIT: model = Model::Vertex; stageName = "vertex"; break;
+		case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT: model = Model::TessellationEvaluation; stageName = "tessellation evaluation"; break;
+		case VK_SHADER_STAGE_FRAGMENT_BIT: model = Model::Fragment; stageName = "fragment"; break;
+		case VK_SHADER_STAGE_COMPUTE_BIT: model = Model::GLCompute; stageName = "compute"; break;
+		case VK_SHADER_STAGE_TASK_BIT_EXT: model = Model::TaskEXT; stageName = "object"; break;
+		case VK_SHADER_STAGE_MESH_BIT_EXT: model = Model::MeshEXT; stageName = "mesh"; break;
+		default: return;
+	}
+	auto operations = _subgroupOperations.find({ static_cast<uint32_t>(model), entry });
+	if (operations == _subgroupOperations.end() || !operations->second) return;
+	const auto& features = _privateDevice->shaderCapabilityFeatures();
+	if (!(features.subgroupStages & stage)) {
+		fail((std::string("subgroup supportedStages for ") + stageName).c_str());
+	}
+	auto missing = operations->second & ~features.subgroupOperations;
+	for (const auto& subgroup: subgroupFeatures) {
+		if (missing & subgroup.flag) fail(subgroup.name);
+	}
+	if ((operations->second & VK_SUBGROUP_FEATURE_QUAD_BIT) && stage != VK_SHADER_STAGE_FRAGMENT_BIT
+		&& stage != VK_SHADER_STAGE_COMPUTE_BIT && !features.quadOperationsInAllStages) {
+		fail("quadOperationsInAllStages");
+	}
+}
 
 std::vector<std::string> Indium::PrivateLibrary::functionNames() const {
 	std::vector<std::string> names;

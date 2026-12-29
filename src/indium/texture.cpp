@@ -873,7 +873,8 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 	// when they differ the image is given the pitch through an explicit DRM format modifier layout instead (see below).
 	bool explicitPitch = false;
 
-	constexpr auto knownUsage = TextureUsage::ShaderRead | TextureUsage::ShaderWrite | TextureUsage::RenderTarget | TextureUsage::PixelFormatView;
+	constexpr auto knownUsage = TextureUsage::ShaderRead | TextureUsage::ShaderWrite | TextureUsage::RenderTarget
+		| TextureUsage::PixelFormatView | TextureUsage::ShaderAtomic;
 	if ((static_cast<uint32_t>(descriptor.usage) & ~static_cast<uint32_t>(knownUsage)) != 0) {
 		throw std::runtime_error("Unsupported texture usage flags");
 	}
@@ -910,6 +911,16 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
 		_mutableFormat = true;
 	}
+	// MSL ulong atomics use the bits of both RG32Uint components as one 64-bit value.
+	bool atomic64 = descriptor.pixelFormat == PixelFormat::RG32Uint
+		&& (descriptor.usage & TextureUsage::ShaderAtomic) != TextureUsage::Unknown;
+	if (atomic64) {
+		if (import || exportPeerImage) {
+			throw std::runtime_error("R64_UINT atomic views are not supported for imported or exported textures");
+		}
+		info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+		_mutableFormat = true;
+	}
 	// A driver that lays an image out by the formats it can be viewed as (compression, tiling) has to assume any
 	// compatible format when it is not told which, so tell it. Core since Vulkan 1.2, which Indium requires.
 	std::vector<VkFormat> viewFormats;
@@ -937,6 +948,7 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 		if (_storageImageFormat != VK_FORMAT_UNDEFINED && std::find(viewFormats.begin(), viewFormats.end(), _storageImageFormat) == viewFormats.end()) {
 			viewFormats.push_back(_storageImageFormat);
 		}
+		if (atomic64) viewFormats.push_back(VK_FORMAT_R64_UINT);
 		formatList.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
 		formatList.viewFormatCount = viewFormats.size();
 		formatList.pViewFormats = viewFormats.data();
@@ -950,6 +962,24 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 	auto features = info.tiling == VK_IMAGE_TILING_OPTIMAL ? formatProperties.optimalTilingFeatures : formatProperties.linearTilingFeatures;
 	bool unknownUsage = descriptor.usage == TextureUsage::Unknown;
 	info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	if ((descriptor.usage & TextureUsage::ShaderAtomic) != TextureUsage::Unknown) {
+		if (atomic64) {
+			VkFormatProperties atomicProperties {};
+			DynamicVK::vkGetPhysicalDeviceFormatProperties(_device->physicalDevice(), VK_FORMAT_R64_UINT, &atomicProperties);
+			auto atomicFeatures = info.tiling == VK_IMAGE_TILING_OPTIMAL ? atomicProperties.optimalTilingFeatures : atomicProperties.linearTilingFeatures;
+			if (!(atomicFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+				throw std::runtime_error("R64_UINT does not support VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT");
+			}
+			if (_device->shaderCapabilityFeatures().shaderImageInt64Atomics
+				&& !(atomicFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT)) {
+				throw std::runtime_error("R64_UINT does not support VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT");
+			}
+		} else if (!(features & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT)
+			|| (descriptor.pixelFormat != PixelFormat::R32Uint && descriptor.pixelFormat != PixelFormat::R32Sint)) {
+			throw std::runtime_error("The texture format does not support VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT for Metal");
+		}
+		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+	}
 	if ((descriptor.usage & TextureUsage::ShaderRead) != TextureUsage::Unknown ||
 		(unknownUsage && (features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))) {
 		info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -1304,6 +1334,8 @@ Indium::ConcreteTexture::ConcreteTexture(std::shared_ptr<PrivateDevice> device, 
 
 void Indium::ConcreteTexture::initializeImageViews(const VkImageSubresourceRange& range)
 {
+	bool atomic64 = _descriptor.pixelFormat == PixelFormat::RG32Uint
+		&& (_descriptor.usage & TextureUsage::ShaderAtomic) != TextureUsage::Unknown;
 	VkImageViewCreateInfo info2 {};
 	info2.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 	info2.image = _image;
@@ -1315,17 +1347,42 @@ void Indium::ConcreteTexture::initializeImageViews(const VkImageSubresourceRange
 	info2.components.a = textureSwizzleToVkComponentSwizzle(_descriptor.swizzle.alpha);
 	info2.subresourceRange = range;
 
-	// the sRGB views of an image that is the UNORM sibling for storage may not be used for storage
+	// The ordinary view may lack storage support even when its compatible view has it.
+	bool restrictStorage = _storageImageFormat != VK_FORMAT_UNDEFINED;
+	if (atomic64) {
+		VkFormatProperties properties {};
+		DynamicVK::vkGetPhysicalDeviceFormatProperties(_device->physicalDevice(), info2.format, &properties);
+		auto features = hasLinearImage() ? properties.linearTilingFeatures : properties.optimalTilingFeatures;
+		restrictStorage = !(features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+	}
 	VkImageViewUsageCreateInfo viewUsage {};
-	if (_storageImageFormat != VK_FORMAT_UNDEFINED) {
+	if (restrictStorage) {
 		viewUsage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
 		viewUsage.usage = _imageUsage & ~VK_IMAGE_USAGE_STORAGE_BIT;
 		info2.pNext = &viewUsage;
 	}
 
 	if (DynamicVK::vkCreateImageView(_device->device(), &info2, nullptr, &_imageView) != VK_SUCCESS) {
-		// TODO
+		if (atomic64) {
+			releaseImage();
+			throw std::runtime_error("Vulkan rejected the RG32Uint view of an R64_UINT atomic texture");
+		}
 		abort();
+	}
+
+	if (atomic64) {
+		VkImageViewUsageCreateInfo atomicUsage {};
+		atomicUsage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+		atomicUsage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+		auto atomicInfo = info2;
+		atomicInfo.pNext = &atomicUsage;
+		atomicInfo.format = VK_FORMAT_R64_UINT;
+		atomicInfo.components = {};
+		atomicInfo.subresourceRange.levelCount = 1;
+		if (DynamicVK::vkCreateImageView(_device->device(), &atomicInfo, nullptr, &_atomic64ImageView) != VK_SUCCESS) {
+			releaseImage();
+			throw std::runtime_error("Vulkan rejected the R64_UINT texture atomic view");
+		}
 	}
 
 	_sampledImageView = createSampledImageView(*_device, info2, _descriptor.pixelFormat, _descriptor.swizzle);
@@ -1457,6 +1514,13 @@ VkImageView Indium::ConcreteTexture::fetchImageView() {
 };
 
 Indium::ConcreteTexture::~ConcreteTexture() {
+	releaseImage();
+};
+
+void Indium::ConcreteTexture::releaseImage() {
+	if (_atomic64ImageView) {
+		DynamicVK::vkDestroyImageView(_device->device(), _atomic64ImageView, nullptr);
+	}
 	if (_storageImageView) {
 		DynamicVK::vkDestroyImageView(_device->device(), _storageImageView, nullptr);
 	}
@@ -2189,7 +2253,12 @@ Indium::BufferTexture::BufferTexture(std::shared_ptr<PrivateDevice> device, cons
 
 	VkFormatProperties formatProperties {};
 	DynamicVK::vkGetPhysicalDeviceFormatProperties(_device->physicalDevice(), format, &formatProperties);
-	bool write = (_descriptor.usage & TextureUsage::ShaderWrite) != TextureUsage::Unknown;
+	bool atomic = (_descriptor.usage & TextureUsage::ShaderAtomic) != TextureUsage::Unknown;
+	if (atomic && (!(formatProperties.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT)
+		|| (descriptor.pixelFormat != PixelFormat::R32Uint && descriptor.pixelFormat != PixelFormat::R32Sint))) {
+		throw std::runtime_error("The texture buffer format does not support VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT for Metal");
+	}
+	bool write = atomic || (_descriptor.usage & TextureUsage::ShaderWrite) != TextureUsage::Unknown;
 	VkFormatFeatureFlags required = write ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
 	if ((_descriptor.usage & TextureUsage::ShaderRead) != TextureUsage::Unknown && write) {
 		required |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;

@@ -171,12 +171,13 @@ std::shared_ptr<Indium::Function> Indium::linkPipelineFunction(const std::shared
 	size_t size = 0;
 	Iridium::OutputInfo outputInfo;
 	std::string error;
-	auto spirv = Iridium::translateLinked(air->data(), air->size(), privateFunction->name(), linkedFunctions, size, outputInfo, &error);
+	std::unique_ptr<void, decltype(&std::free)> spirv(
+		Iridium::translateLinked(air->data(), air->size(), privateFunction->name(), linkedFunctions, size, outputInfo, &error), std::free);
 	if (!spirv) {
 		throw std::runtime_error("The function " + privateFunction->name() + " could not be translated with its linked functions: " + error);
 	}
-	auto library = std::make_shared<PrivateLibrary>(device, static_cast<const char*>(spirv), size, functionInfosFromTranslation(outputInfo));
-	free(spirv);
+	auto library = std::make_shared<PrivateLibrary>(device, static_cast<const char*>(spirv.get()), size,
+		functionInfosFromTranslation(outputInfo), std::unordered_map<std::string, std::vector<uint32_t>> {}, true);
 	auto result = std::dynamic_pointer_cast<PrivateFunction>(library->newFunction(privateFunction->name()));
 	if (!result) {
 		throw std::runtime_error("The translation of " + privateFunction->name() + " with its linked functions has no such function");

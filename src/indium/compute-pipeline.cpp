@@ -70,8 +70,9 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 	}
 	_descriptor.computeFunction = linkPipelineFunction(_privateDevice, _descriptor.computeFunction,
 		_descriptor.linkedFunctions, _descriptor.preloadedLibraries);
+	auto function = std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction);
+	function->library()->requireShaderFeatures(function->name(), VK_SHADER_STAGE_COMPUTE_BIT);
 	if (functionInfo().imageblock || tileFunction) {
-		auto function = std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction);
 		const auto& capabilities = function->library()->capabilities(function->name());
 		const auto& features = _privateDevice->shaderCapabilityFeatures();
 		if (!missingShaderCapabilities(capabilities, features).empty()) {

@@ -28,6 +28,7 @@ namespace Indium {
 		 * unnormalized coordinates, which Vulkan allows no comparison with, it is sampler().
 		 */
 		VkSampler comparisonSampler();
+		VkSampler lodQuerySampler();
 
 		/** Whether the descriptor's compare function is other than Never. */
 		bool hasCompareFunction() const { return _descriptor.compareFunction != CompareFunction::Never; }
@@ -38,5 +39,7 @@ namespace Indium {
 		VkSamplerCreateInfo _createInfo {};
 		std::once_flag _comparisonOnce;
 		VkSampler _comparisonSampler = VK_NULL_HANDLE;
+		std::once_flag _lodQueryOnce;
+		VkSampler _lodQuerySampler = VK_NULL_HANDLE;
 	};
 };

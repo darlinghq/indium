@@ -10,9 +10,10 @@
 
 namespace Indium::TranslationRecord {
 	/** A file of another layout version is not read; a change to what the record holds bumps it. */
-	// Layout 16 combines patch metadata, imageblocks, and static threadgroup memory
-	// with mesh and object limits, payload layout, and per-primitive stage fields.
-	constexpr uint32_t layoutVersion = 16;
+	// Layout 17 keeps patch metadata, imageblocks, static threadgroup memory, mesh and object limits,
+	// payload layout and per-primitive fields alongside the new AIR intrinsic lowerings.
+	// Sampler and atomic-image binding metadata is derived from the module at load time.
+	constexpr uint32_t layoutVersion = 17;
 
 	/**
 	 * What a cache file holds: a header (magic, layout version, the key the record is for, the size and

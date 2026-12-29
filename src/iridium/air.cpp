@@ -5411,8 +5411,8 @@ static bool translateAirAtomic(Iridium::SPIRV::Builder& builder, LLVMValueRef in
 	uint32_t failureOrder = compareExchange ? constantArgument(2 + valueArguments) : 0;
 	// the scope the module names (1 for threadgroup memory, 2 for device memory) decides the SPIR-V scope
 	uint32_t scope = parts[0] == "local" ? 2 : 1;
-	// SPIR-V memory semantics: relaxed is none, anything stronger acquire-release (Metal only has relaxed)
-	uint32_t semantics = order == 0 ? 0 : 0x8;
+	// SPIR-V does not permit release on loads or acquire on stores.
+	uint32_t semantics = order == 0 ? 0 : load ? 0x2 : store ? 0x4 : 0x8;
 
 	auto pointer = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 0));
 	auto pointerInfo = builder.reverseLookupType(builder.lookupResultType(pointer));
@@ -5464,7 +5464,7 @@ static bool translateAirAtomic(Iridium::SPIRV::Builder& builder, LLVMValueRef in
 		auto expectedType = builder.reverseLookupType(builder.lookupResultType(expectedPointer))->targetType;
 		auto expected = asMemoryType(builder.encodeLoad(expectedType, expectedPointer));
 		auto desired = asMemoryType(llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 2)));
-		uint32_t failureSemantics = failureOrder == 0 ? 0 : 0x8;
+		uint32_t failureSemantics = failureOrder == 0 ? 0 : 0x2;
 		auto old = builder.encodeOp(Opcode::AtomicCompareExchange, memoryType, { pointer, scopeID, semanticsID, builder.declareConstantScalar<uint32_t>(failureSemantics), desired, expected });
 		builder.encodeStore(expectedPointer, builder.lookupResultType(old) == expectedType ? old : builder.encodeBitcast(expectedType, old));
 		// the call returns the value that was in memory; the module compares it with the expected value itself
@@ -5518,11 +5518,12 @@ static bool translateAirAtomic(Iridium::SPIRV::Builder& builder, LLVMValueRef in
 }
 
 static Iridium::SPIRV::ResultID integerTypeWithSign(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID typeID, bool isSigned);
+static Iridium::SPIRV::ResultID floatConstantOfType(Iridium::SPIRV::Builder& builder, Iridium::SPIRV::ResultID typeID, double value);
 
 // Translates the AIR simdgroup functions, air.simd_<operation>[.<s|u>].<type>, which work on the threads of a
 // subgroup that execute together: reductions, prefix scans, broadcasts, shuffles, votes and ballots (the 64-bit mask
-// of the active threads or of those whose predicate holds). Returns false when `name` is not one of them. Reductions
-// and scans support 32-bit integers and floats; broadcasts and shuffles also 8 and 16-bit integers and halfs.
+// of the active threads or of those whose predicate holds). Returns false when `name` is not one of them. SIMD-group
+// reductions and scans support 32-bit integers and floats; broadcasts and shuffles also support narrow types.
 // Also translates the shuffles, the ballot and the votes of the quad-group functions, air.quad_<operation>[.<s|u>].<type>,
 // which work on the groups of four consecutive lanes of a subgroup. `subgroupInput(builtin)` loads one of the 32-bit
 // built-ins of the subgroup.
@@ -5585,7 +5586,7 @@ static Iridium::SPIRV::ResultID translateSimdgroupMatrix(Iridium::SPIRV::Builder
 }
 
 template <typename SubgroupInput>
-static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID resultType, SubgroupInput&& subgroupInput, Iridium::SPIRV::ResultID& resID) {
+static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name, Iridium::SPIRV::ResultID resultType, Iridium::FunctionType stage, bool mayDiscard, bool entryBlock, SubgroupInput&& subgroupInput, Iridium::SPIRV::ResultID& resID) {
 	using namespace Iridium::SPIRV;
 	constexpr std::string_view prefix = "air.simd_";
 	constexpr std::string_view quadPrefix = "air.quad_";
@@ -5613,7 +5614,7 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 		componentCount = typeName[1] - '0';
 		typeName = typeName.substr(2);
 	}
-	bool isFloat = typeName == "f32";
+	bool isFloat = typeName == "f16" || typeName == "f32";
 	// broadcasts and shuffles only move values, so narrower ones are moved as 32-bit integers, which every
 	// device can shuffle (8 and 16-bit types need shaderSubgroupExtendedTypes)
 	bool narrow = typeName == "i8" || typeName == "i16" || typeName == "f16";
@@ -5632,12 +5633,12 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 	};
 	auto scopeID = builder.declareConstantScalar<uint32_t>(3);
 	auto u32Type = builder.declareType(Type(Type::IntegerTag {}, 32, false));
-	// the type the group operation works on, and the value operand in it (integers have no sign in LLVM, and SPIR-V
-	// wants both the same)
-	auto operationType = narrow ? shaped(u32Type) : resultType;
+	bool movesValues = operation.substr(0, 9) == "broadcast" || operation.substr(0, 7) == "shuffle";
+	// Value-moving operations use a portable 32-bit carrier. Arithmetic keeps its element type.
+	auto operationType = narrow && movesValues ? shaped(u32Type) : resultType;
 	auto typed = [&](unsigned i) {
 		auto id = argument(i);
-		if (narrow) {
+		if (narrow && movesValues) {
 			if (typeName == "f16") {
 				id = builder.encodeBitcast(shaped(builder.declareType(Type(Type::IntegerTag {}, 16, false))), id);
 			}
@@ -5647,7 +5648,7 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 	};
 	// a result in operationType, in the type the call returns
 	auto untyped = [&](ResultID id) {
-		if (!narrow) {
+		if (!narrow || !movesValues) {
 			return id;
 		}
 		auto width = typeName == "i8" ? 8 : 16;
@@ -5661,6 +5662,17 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 	};
 	auto boolType = builder.declareType(Type(Type::BooleanTag {}));
 	auto u32 = [&](uint32_t value) { return builder.declareConstantScalar<uint32_t>(value); };
+	auto quadBits = [&](ResultID predicate) {
+		builder.requireCapability(Capability::GroupNonUniformBallot);
+		auto words = builder.declareType(Type(Type::VectorTag {}, 4, u32Type));
+		auto ballot = builder.encodeOp(Opcode::GroupNonUniformBallot, words, { scopeID, predicate });
+		auto self = subgroupInput(BuiltinID::SubgroupLocalInvocationId);
+		auto word = builder.encodeVectorExtractDynamic(u32Type, ballot,
+			builder.encodeArithBinop(Opcode::ShiftRightLogical, u32Type, self, u32(5)));
+		auto offset = builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type, self, u32(28));
+		return builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type,
+			builder.encodeArithBinop(Opcode::ShiftRightLogical, u32Type, word, offset), u32(15));
+	};
 	// for the lanes in groups of `width` lanes, a power of two: the lane `delta` lanes down (or up) in the caller's
 	// group, wrapping around, and whether it is in the group without wrapping around
 	auto withinGroup = [&](ResultID width, ResultID delta, bool down) {
@@ -5672,17 +5684,24 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 		auto inside = down ? builder.encodeOp(Opcode::ULessThan, boolType, { moved, width }) : builder.encodeOp(Opcode::UGreaterThanEqual, boolType, { position, delta });
 		return std::make_pair(source, inside);
 	};
+	if (operation == "is_helper_thread") {
+		if (stage != Iridium::FunctionType::Fragment) {
+			resID = builder.declareConstantScalar<bool>(false);
+			return true;
+		}
+		if (!mayDiscard) {
+			resID = subgroupInput(BuiltinID::HelperInvocation);
+			return true;
+		}
+		builder.requireExtension("SPV_EXT_demote_to_helper_invocation");
+		builder.requireCapability(Capability::DemoteToHelperInvocationEXT);
+		resID = builder.encodeOp(Opcode::IsHelperInvocationEXT, resultType, {});
+		return true;
+	}
 
 	if (quad && operation == "ballot") {
-		// the four bits of the quad-group in the subgroup's ballot
-		builder.requireCapability(Capability::GroupNonUniformBallot);
-		auto words = builder.declareType(Type(Type::VectorTag {}, 4, u32Type));
-		auto ballot = builder.encodeOp(Opcode::GroupNonUniformBallot, words, { scopeID, argument(0) });
-		auto self = subgroupInput(BuiltinID::SubgroupLocalInvocationId);
-		auto word = builder.encodeVectorExtractDynamic(u32Type, ballot, builder.encodeArithBinop(Opcode::ShiftRightLogical, u32Type, self, u32(5)));
-		auto bits = builder.encodeArithBinop(Opcode::ShiftRightLogical, u32Type, word, builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type, self, u32(28)));
-		bits = builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type, bits, u32(15));
-		resID = builder.encodeBitcast(resultType, builder.encodeUConvert(resultType, bits));
+		auto bits = quadBits(argument(0));
+		resID = builder.encodeUConvert(resultType, bits);
 		return true;
 	}
 	if (operation == "vote_all" || operation == "vote_any") {
@@ -5708,17 +5727,27 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 	}
 
 	bool quadShuffle = operation == "shuffle" || operation == "shuffle_xor" || operation == "shuffle_down" || operation == "shuffle_up";
-	if (quad && !quadShuffle && operation != "shuffle_and_fill_down" && operation != "shuffle_and_fill_up") {
-		throw ImpossibleResultID("unsupported quad-group function " + std::string(name));
-	}
 
 	if (operation == "all" || operation == "any") {
+		if (quad) {
+			auto active = quadBits(builder.declareConstantScalar<bool>(true));
+			auto votes = quadBits(argument(0));
+			resID = operation == "all"
+				? builder.encodeOp(Opcode::IEqual, resultType, { votes, active })
+				: builder.encodeOp(Opcode::INotEqual, resultType, { votes, u32(0) });
+			return true;
+		}
 		builder.requireCapability(Capability::GroupNonUniformVote);
 		resID = builder.encodeOp(operation == "all" ? Opcode::GroupNonUniformAll : Opcode::GroupNonUniformAny, resultType, { scopeID, argument(0) });
 		return true;
 	}
 
 	if (operation == "ballot" || operation == "active_threads_mask") {
+		if (quad) {
+			auto bits = quadBits(operation == "ballot" ? argument(0) : builder.declareConstantScalar<bool>(true));
+			resID = builder.lookupResultType(bits) == resultType ? bits : builder.encodeUConvert(resultType, bits);
+			return true;
+		}
 		builder.requireCapability(Capability::GroupNonUniformBallot);
 		auto predicate = operation == "ballot" ? argument(0) : builder.declareConstantScalar<bool>(true);
 		auto words = builder.declareType(Type(Type::VectorTag {}, 4, u32Type));
@@ -5731,18 +5760,47 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 		return true;
 	}
 
-	if (operation == "is_first" && !quad) {
+	if (operation == "is_first") {
+		if (quad) {
+			auto active = quadBits(builder.declareConstantScalar<bool>(true));
+			auto first = builder.encodeGLSLOp(GLSLOpcode::FindILsb, u32Type, { active });
+			auto position = builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type,
+				subgroupInput(BuiltinID::SubgroupLocalInvocationId), u32(3));
+			resID = builder.encodeOp(Opcode::IEqual, resultType, { position, first });
+			return true;
+		}
 		// whether the thread is the first active one of the simdgroup, the one OpGroupNonUniformElect elects
 		builder.requireCapability(Capability::GroupNonUniform);
 		resID = builder.encodeOp(Opcode::GroupNonUniformElect, resultType, { scopeID });
 		return true;
 	}
 
-	bool movesValues = operation.substr(0, 9) == "broadcast" || operation.substr(0, 7) == "shuffle";
-	if (typeName != "i32" && typeName != "f32" && !(narrow && movesValues)) {
+	if (typeName != "i32" && typeName != "f32" && !narrow) {
 		throw ImpossibleResultID("unsupported simdgroup function " + std::string(name));
 	}
 
+	if (quad && operation == "shuffle" && stage == Iridium::FunctionType::Fragment) {
+		builder.requireCapability(Capability::GroupNonUniformQuad);
+		auto value = typed(0);
+		auto broadcast = [&](uint32_t laneIndex) {
+			return builder.encodeOp(Opcode::GroupNonUniformQuadBroadcast, operationType, { scopeID, value, u32(laneIndex) });
+		};
+		auto source = lane(1);
+		auto sourceOperand = DynamicLLVM::LLVMGetOperand(inst, 1);
+		if (DynamicLLVM::LLVMIsAConstantInt(sourceOperand)) {
+			resID = untyped(broadcast(DynamicLLVM::LLVMConstIntGetZExtValue(sourceOperand) & 3));
+		} else {
+			// Metal permits a different source in each invocation. Vulkan's broadcast index must be quad-uniform.
+			source = builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type, source, u32(3));
+			auto result = broadcast(0);
+			for (uint32_t i = 1; i < 4; ++i) {
+				auto selectLane = builder.encodeOp(Opcode::IEqual, boolType, { source, u32(i) });
+				result = builder.encodeOp(Opcode::Select, operationType, { selectLane, broadcast(i), result });
+			}
+			resID = untyped(result);
+		}
+		return true;
+	}
 	if (quad && quadShuffle) {
 		// the lane operand is the lane in the quad-group, or the distance or mask within it
 		builder.requireCapability(Capability::GroupNonUniformShuffle);
@@ -5760,6 +5818,26 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 			resID = builder.encodeOp(Opcode::Select, operationType, { inside, builder.encodeOp(Opcode::GroupNonUniformShuffle, operationType, { scopeID, value, source }), value });
 		}
 		resID = untyped(resID);
+		return true;
+	}
+	if (operation == "shuffle_rotate_down" || operation == "shuffle_rotate_up") {
+		builder.requireCapability(Capability::GroupNonUniformShuffle);
+		auto width = quad ? u32(4) : subgroupInput(BuiltinID::SubgroupSize);
+		auto [source, inside] = withinGroup(width, lane(1), operation == "shuffle_rotate_down");
+		(void)inside;
+		auto value = typed(0);
+		if (!quad && stage == Iridium::FunctionType::Kernel) {
+			builder.requireCapability(Capability::GroupNonUniformBallot);
+			auto words = builder.declareType(Type(Type::VectorTag {}, 4, u32Type));
+			auto ballot = builder.encodeOp(Opcode::GroupNonUniformBallot, words,
+				{ scopeID, builder.declareConstantScalar<bool>(true) });
+			auto active = builder.encodeOp(Opcode::GroupNonUniformBallotBitExtract, boolType, { scopeID, ballot, source });
+			// MSL gives no value for an inactive source lane, and Vulkan leaves it undefined. Keep the caller's value there.
+			// Test: simd-rotate with a partial final subgroup.
+			source = builder.encodeOp(Opcode::Select, u32Type,
+				{ active, source, subgroupInput(BuiltinID::SubgroupLocalInvocationId) });
+		}
+		resID = untyped(builder.encodeOp(Opcode::GroupNonUniformShuffle, operationType, { scopeID, value, source }));
 		return true;
 	}
 
@@ -5793,27 +5871,106 @@ static bool translateAirSimd(Iridium::SPIRV::Builder& builder, LLVMValueRef inst
 		known = false;
 		opcode = Opcode::GroupNonUniformIAdd;
 	}
+	if (quad && groupOperation != 0 && (arithmetic == "sum" || arithmetic == "product")) {
+		builder.requireCapability(Capability::GroupNonUniformBallot);
+		builder.requireCapability(Capability::GroupNonUniformShuffle);
+		auto value = typed(0);
+		auto identity = arithmetic == "sum" ? builder.declareNullValue(operationType)
+			: (isFloat ? floatConstantOfType(builder, operationType, 1) : integerConstantOfType(builder, operationType, 1));
+		auto accumulated = identity;
+		auto active = quadBits(builder.declareConstantScalar<bool>(true));
+		auto self = subgroupInput(BuiltinID::SubgroupLocalInvocationId);
+		auto position = builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type, self, u32(3));
+		auto base = builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type, self, u32(~3u));
+		auto combine = arithmetic == "sum" ? (isFloat ? Opcode::FAdd : Opcode::IAdd)
+			: (isFloat ? Opcode::FMul : Opcode::IMul);
+		for (uint32_t i = 0; i < 4; ++i) {
+			auto source = builder.encodeArithBinop(Opcode::IAdd, u32Type, base, u32(i));
+			auto shuffled = builder.encodeOp(Opcode::GroupNonUniformShuffle, operationType, { scopeID, value, source });
+			auto bit = builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type, active, u32(1u << i));
+			auto participating = builder.encodeOp(Opcode::INotEqual, boolType, { bit, u32(0) });
+			auto ordered = builder.encodeOp(groupOperation == 1 ? Opcode::ULessThanEqual : Opcode::ULessThan,
+				boolType, { u32(i), position });
+			auto take = builder.encodeOp(Opcode::LogicalAnd, boolType, { participating, ordered });
+			accumulated = builder.encodeArithBinop(combine, operationType, accumulated,
+				builder.encodeOp(Opcode::Select, operationType, { take, shuffled, identity }));
+		}
+		resID = untyped(accumulated);
+		return true;
+	}
+	if (quad && isFloat && !narrow && stage == Iridium::FunctionType::Fragment && entryBlock
+		&& groupOperation == 0 && (arithmetic == "sum" || arithmetic == "product")) {
+		// The initial fragment quad includes rasterization helpers. A clustered operation may omit them.
+		builder.requireCapability(Capability::GroupNonUniformQuad);
+		auto value = typed(0);
+		auto broadcast = [&](uint32_t lane) {
+			return builder.encodeOp(Opcode::GroupNonUniformQuadBroadcast, resultType, { scopeID, value, u32(lane) });
+		};
+		auto combine = arithmetic == "sum" ? Opcode::FAdd : Opcode::FMul;
+		auto first = builder.encodeArithBinop(combine, resultType, broadcast(0), broadcast(1));
+		auto second = builder.encodeArithBinop(combine, resultType, broadcast(2), broadcast(3));
+		resID = builder.encodeArithBinop(combine, resultType, first, second);
+		return true;
+	}
 	if (known && (groupOperation == 0 || arithmetic == "sum" || arithmetic == "product")) {
 		builder.requireCapability(Capability::GroupNonUniformArithmetic);
-		// the unsigned minimum and maximum work on unsigned integers
-		if (opcode == Opcode::GroupNonUniformUMin || opcode == Opcode::GroupNonUniformUMax) {
-			auto unsignedType = integerTypeWithSign(builder, resultType, false);
-			auto value = builder.encodeBitcast(unsignedType, typed(0));
-			resID = builder.encodeBitcast(resultType, builder.encodeOp(opcode, unsignedType, { scopeID, groupOperation, value }));
-			return true;
+		if (quad) {
+			builder.requireCapability(Capability::GroupNonUniformClustered);
+			groupOperation = 3;
 		}
-		resID = builder.encodeOp(opcode, resultType, { scopeID, groupOperation, typed(0) });
+		auto arithmeticType = resultType;
+		auto value = typed(0);
+		bool unsignedMinMax = opcode == Opcode::GroupNonUniformUMin || opcode == Opcode::GroupNonUniformUMax;
+		if (narrow && !isFloat) {
+			// Widen the operands for comparisons and keep only the original low bits after arithmetic.
+			bool signedMinMax = opcode == Opcode::GroupNonUniformSMin || opcode == Opcode::GroupNonUniformSMax;
+			arithmeticType = signedMinMax ? integerTypeWithSign(builder, shaped(u32Type), true) : shaped(u32Type);
+			value = builder.encodeOp(signedMinMax ? Opcode::SConvert : Opcode::UConvert, arithmeticType, { value });
+		} else if (unsignedMinMax) {
+			arithmeticType = integerTypeWithSign(builder, resultType, false);
+			value = builder.encodeBitcast(arithmeticType, value);
+		}
+		auto operands = std::vector<ResultID> { scopeID, groupOperation, value };
+		if (quad) {
+			operands.push_back(u32(4));
+		}
+		resID = builder.encodeOp(opcode, arithmeticType, operands);
+		if (narrow && !isFloat) {
+			resID = builder.encodeUConvert(resultType, resID);
+		} else if (unsignedMinMax) {
+			resID = builder.encodeBitcast(resultType, resID);
+		}
 		return true;
 	}
 
 	// broadcasts and shuffles of the first operand
 	if (operation == "broadcast_first") {
-		builder.requireCapability(Capability::GroupNonUniformBallot);
-		resID = untyped(builder.encodeOp(Opcode::GroupNonUniformBroadcastFirst, operationType, { scopeID, typed(0) }));
+		if (quad) {
+			builder.requireCapability(Capability::GroupNonUniformShuffle);
+			auto active = quadBits(builder.declareConstantScalar<bool>(true));
+			auto first = builder.encodeGLSLOp(GLSLOpcode::FindILsb, u32Type, { active });
+			auto self = subgroupInput(BuiltinID::SubgroupLocalInvocationId);
+			auto source = builder.encodeArithBinop(Opcode::BitwiseOr, u32Type,
+				builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type, self, u32(~3u)), first);
+			resID = untyped(builder.encodeOp(Opcode::GroupNonUniformShuffle, operationType,
+				{ scopeID, typed(0), source }));
+		} else {
+			builder.requireCapability(Capability::GroupNonUniformBallot);
+			resID = untyped(builder.encodeOp(Opcode::GroupNonUniformBroadcastFirst, operationType, { scopeID, typed(0) }));
+		}
 		return true;
 	}
 	if (operation == "broadcast") {
 		auto value = typed(0);
+		if (quad) {
+			builder.requireCapability(Capability::GroupNonUniformShuffle);
+			auto self = subgroupInput(BuiltinID::SubgroupLocalInvocationId);
+			auto source = builder.encodeArithBinop(Opcode::BitwiseOr, u32Type,
+				builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type, self, u32(~3u)),
+				builder.encodeArithBinop(Opcode::BitwiseAnd, u32Type, lane(1), u32(3)));
+			resID = untyped(builder.encodeOp(Opcode::GroupNonUniformShuffle, operationType, { scopeID, value, source }));
+			return true;
+		}
 		auto laneValue = DynamicLLVM::LLVMGetOperand(inst, 1);
 		if (arguments > 1 && DynamicLLVM::LLVMIsAConstantInt(laneValue)) {
 			builder.requireCapability(Capability::GroupNonUniformBallot);
@@ -6728,6 +6885,94 @@ static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef
 			}
 			return true;
 		}
+		if (fn == "hadd" || fn == "rhadd") {
+			// These forms avoid the overflow of x + y while keeping the signed shift's rounding direction.
+			auto difference = builder.encodeArithBinop(Opcode::BitwiseXor, type, operand(0), operand(1));
+			auto half = builder.encodeArithBinop(isSigned ? Opcode::ShiftRightArithmetic : Opcode::ShiftRightLogical,
+				type, difference, integerConstantOfType(builder, type, 1));
+			resID = fn == "hadd"
+				? builder.encodeArithBinop(Opcode::IAdd, type,
+					builder.encodeArithBinop(Opcode::BitwiseAnd, type, operand(0), operand(1)), half)
+				: builder.encodeArithBinop(Opcode::ISub, type,
+					builder.encodeArithBinop(Opcode::BitwiseOr, type, operand(0), operand(1)), half);
+			return true;
+		}
+		if (fn == "mul24" || fn == "mad24") {
+			auto info = *builder.reverseLookupType(type);
+			auto scalar = info.backingType == Type::BackingType::Vector ? *builder.reverseLookupType(info.targetType) : info;
+			if (scalar.scalarWidth != 32) {
+				return false;
+			}
+			auto low24 = [&](ResultID value) {
+				if (!isSigned) {
+					return builder.encodeArithBinop(Opcode::BitwiseAnd, type, value, integerConstantOfType(builder, type, 0xffffff));
+				}
+				auto shifted = builder.encodeArithBinop(Opcode::ShiftLeftLogical, type, value, integerConstantOfType(builder, type, 8));
+				return builder.encodeArithBinop(Opcode::ShiftRightArithmetic, type, shifted, integerConstantOfType(builder, type, 8));
+			};
+			resID = builder.encodeArithBinop(Opcode::IMul, type, low24(operand(0)), low24(operand(1)));
+			if (fn == "mad24") {
+				resID = builder.encodeArithBinop(Opcode::IAdd, type, resID, operand(2));
+			}
+			return true;
+		}
+		if (fn == "mad_hi" || fn == "mad_sat") {
+			auto info = *builder.reverseLookupType(type);
+			auto scalar = info.backingType == Type::BackingType::Vector ? *builder.reverseLookupType(info.targetType) : info;
+			auto operandType = isSigned ? type : integerTypeWithSign(builder, type, false);
+			auto operandInfo = *builder.reverseLookupType(operandType);
+			auto typed = [&](ResultID value) { return operandType == type ? value : builder.encodeBitcast(operandType, value); };
+			LayoutFreeScope layoutFree(true);
+			auto pair = builder.declareType(Type(Type::StructureTag {}, {
+				Type::Member { operandType, 0, {} }, Type::Member { operandType, operandInfo.size, {} },
+			}, info.size * 2, info.alignment));
+			auto product = builder.encodeOp(isSigned ? Opcode::SMulExtended : Opcode::UMulExtended, pair,
+				{ typed(operand(0)), typed(operand(1)) });
+			auto low = builder.encodeCompositeExtract(operandType, product, { 0 });
+			auto high = builder.encodeCompositeExtract(operandType, product, { 1 });
+			if (fn == "mad_hi") {
+				auto result = builder.encodeArithBinop(Opcode::IAdd, operandType, high, typed(operand(2)));
+				resID = operandType == type ? result : builder.encodeBitcast(type, result);
+				return true;
+			}
+
+			auto addend = typed(operand(2));
+			auto sum = builder.encodeArithBinop(Opcode::IAdd, operandType, low, addend);
+			auto unsignedType = integerTypeWithSign(builder, operandType, false);
+			auto boolScalar = builder.declareType(Type(Type::BooleanTag {}));
+			auto boolType = info.backingType == Type::BackingType::Vector
+				? builder.declareType(Type(Type::VectorTag {}, info.entryCount, boolScalar)) : boolScalar;
+			auto carry = builder.encodeOp(Opcode::ULessThan, boolType,
+				{ builder.encodeBitcast(unsignedType, sum), builder.encodeBitcast(unsignedType, low) });
+			auto carryValue = builder.encodeOp(Opcode::Select, operandType,
+				{ carry, integerConstantOfType(builder, operandType, 1), integerConstantOfType(builder, operandType, 0) });
+			auto addendHigh = isSigned
+				? builder.encodeArithBinop(Opcode::ShiftRightArithmetic, operandType, addend,
+					integerConstantOfType(builder, operandType, scalar.scalarWidth - 1))
+				: integerConstantOfType(builder, operandType, 0);
+			auto highSum = builder.encodeArithBinop(Opcode::IAdd, operandType,
+				builder.encodeArithBinop(Opcode::IAdd, operandType, high, addendHigh), carryValue);
+			auto expectedHigh = isSigned
+				? builder.encodeArithBinop(Opcode::ShiftRightArithmetic, operandType, sum,
+					integerConstantOfType(builder, operandType, scalar.scalarWidth - 1))
+				: integerConstantOfType(builder, operandType, 0);
+			auto overflow = builder.encodeOp(Opcode::INotEqual, boolType, { highSum, expectedHigh });
+			ResultID saturated;
+			if (isSigned) {
+				auto negative = builder.encodeOp(Opcode::SLessThan, boolType,
+					{ highSum, integerConstantOfType(builder, operandType, 0) });
+				uint64_t sign = uint64_t(1) << (scalar.scalarWidth - 1);
+				saturated = builder.encodeOp(Opcode::Select, operandType, { negative,
+					integerConstantOfType(builder, operandType, static_cast<int64_t>(sign)),
+					integerConstantOfType(builder, operandType, static_cast<int64_t>(sign - 1)) });
+			} else {
+				saturated = integerConstantOfType(builder, operandType,
+					static_cast<int64_t>(scalar.scalarWidth == 64 ? ~uint64_t(0) : (uint64_t(1) << scalar.scalarWidth) - 1));
+			}
+			auto result = builder.encodeOp(Opcode::Select, operandType, { overflow, saturated, sum });
+			resID = operandType == type ? result : builder.encodeBitcast(type, result);
+			return true;
+		}
 		if (fn == "abs_diff") {
 			resID = encodeAbsoluteDifference(builder, type, isSigned, operand(0), operand(1));
 			return true;
@@ -6832,6 +7077,95 @@ static bool translateAirIntrinsic(Iridium::SPIRV::Builder& builder, LLVMValueRef
 			}
 		} else {
 			return false;
+		}
+		return true;
+	}
+
+	// The normalized RGB formats that GLSL.std.450 does not provide.
+	if (fn == "unpack" && parts.size() == 5 && parts[2] == "unorm"
+		&& (parts[3] == "rgb10a2" || parts[3] == "rgb565")) {
+		if (DynamicLLVM::LLVMGetNumArgOperands(inst) != 1) return false;
+		auto f32 = builder.declareType(Type(Type::FloatTag {}, 32));
+		auto u32 = builder.declareType(Type(Type::IntegerTag {}, 32, false));
+		auto packed = operand(0);
+		auto packedType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(inst, 0)));
+		if (packedType != u32) {
+			packed = builder.reverseLookupType(packedType)->size == builder.reverseLookupType(u32)->size
+				? builder.encodeBitcast(u32, packed) : builder.encodeUConvert(u32, packed);
+		}
+		std::vector<unsigned> widths = parts[3] == "rgb10a2"
+			? std::vector<unsigned>{ 10, 10, 10, 2 } : std::vector<unsigned>{ 5, 6, 5 };
+		std::vector<ResultID> values;
+		unsigned shift = 0;
+		for (auto width: widths) {
+			auto bits = builder.encodeArithBinop(Opcode::BitwiseAnd, u32,
+				builder.encodeArithBinop(Opcode::ShiftRightLogical, u32, packed, builder.declareConstantScalar<uint32_t>(shift)),
+				builder.declareConstantScalar<uint32_t>((1u << width) - 1));
+			auto value = builder.encodeOp(Opcode::ConvertUToF, f32, { bits });
+			values.push_back(builder.encodeArithBinop(Opcode::FDiv, f32, value,
+				builder.declareConstantScalar<float>(static_cast<float>((1u << width) - 1))));
+			shift += width;
+		}
+		auto unpackedType = builder.declareType(Type(Type::VectorTag {}, widths.size(), f32));
+		auto unpacked = builder.encodeOp(Opcode::CompositeConstruct, unpackedType, values);
+		// Force the half rounding before a later conversion back to float.
+		if (type != unpackedType) {
+			unpacked = builder.encodeOp(Opcode::QuantizeToF16, unpackedType, { unpacked });
+		}
+		resID = type == unpackedType ? unpacked : builder.encodeFConvert(type, unpacked);
+		return true;
+	}
+
+	if (fn == "pack" && parts.size() == 5 && parts[2] == "unorm"
+		&& (parts[3] == "rgb10a2" || parts[3] == "rgb565")) {
+		if (DynamicLLVM::LLVMGetNumArgOperands(inst) != 1) return false;
+		auto f32 = builder.declareType(Type(Type::FloatTag {}, 32));
+		auto u32 = builder.declareType(Type(Type::IntegerTag {}, 32, false));
+		auto source = operand(0);
+		// Constants from imageblock pixel conversions may have no recorded result type.
+		auto sourceType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(inst, 0)));
+		auto sourceInfo = builder.reverseLookupType(sourceType);
+		std::vector<unsigned> widths = parts[3] == "rgb10a2"
+			? std::vector<unsigned>{ 10, 10, 10, 2 } : std::vector<unsigned>{ 5, 6, 5 };
+		if (!sourceInfo || sourceInfo->backingType != Type::BackingType::Vector || sourceInfo->entryCount != widths.size()) {
+			return false;
+		}
+		auto componentInfo = builder.reverseLookupType(sourceInfo->targetType);
+		if (!componentInfo || componentInfo->backingType != Type::BackingType::FloatingPoint) {
+			return false;
+		}
+		auto boolean = builder.declareType(Type(Type::BooleanTag {}));
+		auto zero = builder.declareConstantScalar<float>(0);
+		auto one = builder.declareConstantScalar<float>(1);
+		auto packed = builder.declareConstantScalar<uint32_t>(0);
+		unsigned shift = 0;
+		for (uint32_t lane = 0; lane < widths.size(); ++lane) {
+			auto value = builder.encodeCompositeExtract(sourceInfo->targetType, source, { lane });
+			if (componentInfo->scalarWidth != 32) {
+				value = builder.encodeFConvert(f32, value);
+				value = builder.encodeOp(Opcode::QuantizeToF16, f32, { value });
+			}
+			value = builder.encodeOp(Opcode::Select, f32,
+				{ builder.encodeOp(Opcode::IsNan, boolean, { value }), zero, value });
+			value = builder.encodeGLSLOp(GLSLOpcode::FClamp, f32, { value, zero, one });
+			auto maximum = (1u << widths[lane]) - 1;
+			value = builder.encodeArithBinop(Opcode::FMul, f32, value,
+				builder.declareConstantScalar<float>(static_cast<float>(maximum)));
+			value = builder.encodeGLSLOp(GLSLOpcode::RoundEven, f32, { value });
+			auto bits = builder.encodeOp(Opcode::ConvertFToU, u32, { value });
+			if (shift) {
+				bits = builder.encodeArithBinop(Opcode::ShiftLeftLogical, u32, bits,
+					builder.declareConstantScalar<uint32_t>(shift));
+			}
+			packed = builder.encodeArithBinop(Opcode::BitwiseOr, u32, packed, bits);
+			shift += widths[lane];
+		}
+		if (type == u32) {
+			resID = packed;
+		} else if (builder.reverseLookupType(type)->size == builder.reverseLookupType(u32)->size) {
+			resID = builder.encodeBitcast(type, packed);
+		} else {
+			resID = builder.encodeUConvert(type, packed);
 		}
 		return true;
 	}
@@ -6993,6 +7327,68 @@ static Iridium::SPIRV::ResultID convertInterfaceValue(Iridium::SPIRV::Builder& b
 		return builder.encodeFConvert(toType, value);
 	}
 	return builder.encodeOp(component.integerIsSigned ? Opcode::SConvert : Opcode::UConvert, toType, { value });
+}
+
+static bool translateAirInterpolant(Iridium::SPIRV::Builder& builder, LLVMValueRef inst, std::string_view name,
+	Iridium::SPIRV::ResultID resultType, Iridium::SPIRV::ResultID& resID) {
+	using namespace Iridium::SPIRV;
+	constexpr std::string_view prefix = "air.interpolate_";
+	if (name.substr(0, prefix.size()) != prefix) {
+		return false;
+	}
+	auto operationEnd = name.find('_', prefix.size());
+	if (operationEnd == name.npos) {
+		throw ImpossibleResultID("unsupported interpolant function " + std::string(name));
+	}
+	auto operation = name.substr(prefix.size(), operationEnd - prefix.size());
+	auto argumentCount = DynamicLLVM::LLVMGetNumOperands(inst) - 1;
+	if (argumentCount < 1) {
+		throw ImpossibleResultID("interpolant function has too few arguments");
+	}
+	auto pointer = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 0));
+	auto pointerInfo = builder.reverseLookupType(builder.lookupResultType(pointer));
+	if (!pointerInfo || pointerInfo->backingType != Type::BackingType::Pointer
+		|| pointerInfo->pointerStorageClass != StorageClass::Input) {
+		throw ImpossibleResultID("interpolant operand is not a fragment input");
+	}
+	auto valueType = pointerInfo->targetType;
+	{
+		builder.requireCapability(Capability::InterpolationFunction);
+		GLSLOpcode opcode;
+		std::vector<ResultID> arguments { pointer };
+		if (operation == "center") {
+			// Not a plain load of the input: in a fragment function that runs for each sample, a load may be
+			// evaluated at the sample's position (NVIDIA's driver does).
+			opcode = GLSLOpcode::InterpolateAtOffset;
+			auto f32 = builder.declareType(Type(Type::FloatTag {}, 32));
+			auto zero = builder.declareConstantScalar<float>(0);
+			arguments.push_back(builder.declareConstantComposite(builder.declareType(Type(Type::VectorTag {}, 2, f32)), { zero, zero }));
+		} else if (operation == "centroid") {
+			opcode = GLSLOpcode::InterpolateAtCentroid;
+		} else if (operation == "sample") {
+			if (argumentCount < 2) throw ImpossibleResultID("sample interpolation has no sample index");
+			builder.requireCapability(Capability::SampleRateShading);
+			opcode = GLSLOpcode::InterpolateAtSample;
+			arguments.push_back(llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 1)));
+		} else if (operation == "offset") {
+			if (argumentCount < 2) throw ImpossibleResultID("offset interpolation has no offset");
+			opcode = GLSLOpcode::InterpolateAtOffset;
+			auto offsetOperand = DynamicLLVM::LLVMGetOperand(inst, 1);
+			auto offset = llvmValueToResultID(builder, offsetOperand);
+			auto offsetType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(offsetOperand));
+			// Metal measures from the upper-left pixel corner; SPIR-V measures from its centre.
+			offset = builder.encodeArithBinop(Opcode::FSub, offsetType, offset,
+				floatConstantOfType(builder, offsetType, 0.5));
+			arguments.push_back(offset);
+		} else {
+			throw ImpossibleResultID("unsupported interpolant function " + std::string(name));
+		}
+		resID = builder.encodeGLSLOp(opcode, valueType, arguments);
+	}
+	if (valueType != resultType) {
+		resID = convertInterfaceValue(builder, resultType, resID);
+	}
+	return true;
 }
 
 // The widened type of an integer stage interface variable takes its signedness from the type the AIR descriptor names
@@ -7403,9 +7799,57 @@ static Iridium::SPIRV::ResultID arrayElementIndex(Iridium::SPIRV::Builder& build
 	return builder.encodeGLSLOp(GLSLOpcode::UMin, u32Type, { sum, builder.declareConstantScalar<uint32_t>(length - 1) });
 }
 
+// Follow resource loads, aliases and helper arguments to choose the image format at its declaration.
+static bool textureUsedAtomically(LLVMValueRef texture) {
+	std::unordered_set<LLVMValueRef> visited;
+	std::vector<LLVMValueRef> pending { texture };
+	while (!pending.empty()) {
+		auto value = pending.back();
+		pending.pop_back();
+		if (!visited.insert(value).second) continue;
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(value); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			if (DynamicLLVM::LLVMGetValueKind(user) != LLVMInstructionValueKind) continue;
+			switch (DynamicLLVM::LLVMGetInstructionOpcode(user)) {
+				case LLVMCall: {
+					auto callee = DynamicLLVM::LLVMGetCalledValue(user);
+					if (!callee) break;
+					size_t length = 0;
+					auto rawName = DynamicLLVM::LLVMGetValueName2(callee, &length);
+					auto name = rawName ? std::string_view(rawName, length) : std::string_view();
+					unsigned arguments = DynamicLLVM::LLVMGetNumOperands(user) - 1;
+					if (arguments && DynamicLLVM::LLVMGetOperand(user, 0) == value
+						&& name.substr(0, 11) == "air.atomic_" && name.find("_explicit_texture_") != name.npos) {
+						return true;
+					}
+					if (DynamicLLVM::LLVMGetValueKind(callee) == LLVMFunctionValueKind && DynamicLLVM::LLVMGetFirstBasicBlock(callee)) {
+						auto count = std::min(arguments, DynamicLLVM::LLVMCountParams(callee));
+						for (unsigned i = 0; i < count; ++i) {
+							if (DynamicLLVM::LLVMGetOperand(user, i) == value) pending.push_back(DynamicLLVM::LLVMGetParam(callee, i));
+						}
+					}
+					break;
+				}
+				case LLVMGetElementPtr:
+				case LLVMLoad:
+				case LLVMBitCast:
+				case LLVMAddrSpaceCast:
+				case LLVMExtractValue:
+				case LLVMSelect:
+				case LLVMPHI:
+					pending.push_back(user);
+					break;
+				default:
+					break;
+			}
+		}
+	}
+	return false;
+}
+
 // The image type of a texture of the class `textureClassName` (texture2d, depth2d_array, texture_buffer, ...) with
 // texels of `sampleTypeName` (float, half, int, ...), accessed as `accessType` says.
-static Iridium::SPIRV::ResultID textureImageType(Iridium::SPIRV::Builder& builder, std::string_view textureClassName, std::string_view sampleTypeName, Iridium::TextureAccessType accessType) {
+static Iridium::SPIRV::ResultID textureImageType(Iridium::SPIRV::Builder& builder, std::string_view textureClassName, std::string_view sampleTypeName, Iridium::TextureAccessType accessType, bool atomic = false) {
 	using Iridium::TextureAccessType;
 	bool texelBuffer = textureClassName == "texture_buffer";
 	Iridium::SPIRV::ResultID fakeSampleType = Iridium::SPIRV::ResultIDInvalid;
@@ -7423,6 +7867,9 @@ static Iridium::SPIRV::ResultID textureImageType(Iridium::SPIRV::Builder& builde
 		realSampleType = fakeSampleType;
 	} else if (sampleTypeName == "int" || sampleTypeName == "uint") {
 		fakeSampleType = builder.declareType(Iridium::SPIRV::Type(Iridium::SPIRV::Type::IntegerTag {}, 32, sampleTypeName == "int"));
+		realSampleType = fakeSampleType;
+	} else if (sampleTypeName == "long" || sampleTypeName == "ulong") {
+		fakeSampleType = builder.declareType(Iridium::SPIRV::Type(Iridium::SPIRV::Type::IntegerTag {}, 64, sampleTypeName == "long"));
 		realSampleType = fakeSampleType;
 	} else if (sampleTypeName == "short" || sampleTypeName == "ushort") {
 		// Vulkan images have 32-bit integer sampled types only; 16-bit texels are converted (see convertTexel)
@@ -7484,7 +7931,14 @@ static Iridium::SPIRV::ResultID textureImageType(Iridium::SPIRV::Builder& builde
 	}
 
 	bool isSampledImage = accessType == TextureAccessType::Sample || accessType == TextureAccessType::Fetch;
-	return builder.declareType(Iridium::SPIRV::Type(Iridium::SPIRV::Type::ImageTag {}, fakeSampleType, realSampleType, dimensionality, isDepth ? 1 : 2, isArrayed, isMultisampled, isSampledImage ? 1 : 2, Iridium::SPIRV::ImageFormat::Unknown));
+	auto format = Iridium::SPIRV::ImageFormat::Unknown;
+	if (atomic) {
+		bool signedType = sampleTypeName == "int" || sampleTypeName == "long";
+		bool wide = sampleTypeName == "long" || sampleTypeName == "ulong";
+		format = wide ? (signedType ? Iridium::SPIRV::ImageFormat::R64i : Iridium::SPIRV::ImageFormat::R64ui)
+			: (signedType ? Iridium::SPIRV::ImageFormat::R32i : Iridium::SPIRV::ImageFormat::R32ui);
+	}
+	return builder.declareType(Iridium::SPIRV::Type(Iridium::SPIRV::Type::ImageTag {}, fakeSampleType, realSampleType, dimensionality, isDepth ? 1 : 2, isArrayed, isMultisampled, isSampledImage ? 1 : 2, format));
 }
 
 // What a texture intrinsic `name` does to its texture (operand 0), as far as the view of a texture it needs depends on
@@ -7494,6 +7948,14 @@ enum class TextureIntrinsicKind { None, Sample, Read, Write, Query };
 // The kind of the texture intrinsic `name`, and in `rest` what follows its operation: the texture class with the
 // texel type (as in "2d_array.u.v4i16"), after "texture_" or "depth_", which `depth` tells.
 static TextureIntrinsicKind textureIntrinsicKind(std::string_view name, std::string_view& rest, bool& depth) {
+	if (name.substr(0, 11) == "air.atomic_") {
+		auto separator = name.find("_explicit_texture_");
+		if (separator != name.npos) {
+			rest = name.substr(separator + std::string_view("_explicit_texture_").size());
+			depth = false;
+			return TextureIntrinsicKind::Write;
+		}
+	}
 	static const struct { std::string_view prefix; TextureIntrinsicKind kind; } operations[] = {
 		{ "air.sample_compare_", TextureIntrinsicKind::Sample }, { "air.sample_", TextureIntrinsicKind::Sample },
 		{ "air.gather_compare_", TextureIntrinsicKind::Sample }, { "air.gather_", TextureIntrinsicKind::Sample },
@@ -7527,6 +7989,9 @@ static TextureIntrinsicKind textureIntrinsicKind(std::string_view name, std::str
 // access: `writtenElsewhere` says whether the texture it queries is written, so a storage view.
 static void heapTextureAccess(Iridium::SPIRV::Builder& builder, LLVMValueRef call, std::string_view name, bool writtenElsewhere, Iridium::SPIRV::ResultID& imageType, Iridium::ResourceHeapBinding& binding) {
 	using Iridium::TextureAccessType;
+	if (name.substr(0, 11) == "air.atomic_" && name.find("_explicit_texture_") != name.npos) {
+		throw ImpossibleResultID("texture atomics on resource-heap argument buffer textures are not supported");
+	}
 	std::string_view rest;
 	bool depth = false;
 	auto kind = textureIntrinsicKind(name, rest, depth);
@@ -7581,7 +8046,7 @@ static void heapTextureAccess(Iridium::SPIRV::Builder& builder, LLVMValueRef cal
 		accessType = TextureAccessType::ReadWrite;
 	}
 
-	imageType = textureImageType(builder, className, sampleType, accessType);
+	imageType = textureImageType(builder, className, sampleType, accessType, name.substr(0, 11) == "air.atomic_");
 	binding = accessType == TextureAccessType::Sample ? Iridium::ResourceHeapBinding::SampledImages
 		: accessType == TextureAccessType::Fetch ? Iridium::ResourceHeapBinding::FetchImages
 		: Iridium::ResourceHeapBinding::StorageImages;
@@ -7612,6 +8077,10 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	bool readDepthMultisample = name.substr(0, 21) == "air.read_depth_2d_ms.";
 	bool read = name.substr(0, 17) == "air.read_texture_" || name.substr(0, 20) == "air.read_depth_2d_ms";
 	bool write = name.substr(0, 18) == "air.write_texture_";
+	bool clampedLod = name.substr(0, 26) == "air.calculate_clamped_lod_";
+	bool unclampedLod = name.substr(0, 28) == "air.calculate_unclamped_lod_";
+	bool lodQuery = clampedLod || unclampedLod;
+	bool textureAtomic = name.substr(0, 11) == "air.atomic_" && name.find("_explicit_texture_") != name.npos;
 	// the size, sample count and level count of a texture of any class that has them
 	auto queryName = [&](std::string_view prefix) {
 		return name.substr(0, prefix.size()) == prefix && (name.substr(prefix.size(), 8) == "texture_" || name.substr(prefix.size(), 6) == "depth_");
@@ -7630,7 +8099,7 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	bool gatherDepth = name.substr(0, 17) == "air.gather_depth_";
 	bool gatherCompare = name.substr(0, 25) == "air.gather_compare_depth_";
 	bool gather = gatherColor || gatherDepth || gatherCompare;
-	if (!sample && !read && !write && !query && !gather) {
+	if (!sample && !read && !write && !query && !gather && !lodQuery && !textureAtomic) {
 		return false;
 	}
 
@@ -7738,6 +8207,23 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	bool arrayed = imageType.imageIsArrayed;
 	bool storage = imageType.imageIsSampledIndication == 2;
 	auto int32Type = builder.declareType(Type(Type::IntegerTag {}, 32, true));
+	if (lodQuery) {
+		if (stage != Iridium::FunctionType::Fragment) {
+			throw ImpossibleResultID("texture LOD queries require a fragment function");
+		}
+		if (storage || imageType.imageIsMultisampled || texelBuffer) {
+			throw ImpossibleResultID("texture LOD query requires a sampled texture with mip levels");
+		}
+		builder.requireCapability(Capability::ImageQuery);
+		auto sampler = loadSampler(argument(1));
+		auto sampledType = builder.declareType(Type(Type::SampledImageTag {}, imageTypeID));
+		auto sampled = markNonUniform(builder.encodeSampledImage(sampledType, image, sampler));
+		auto floatType = builder.declareType(Type(Type::FloatTag {}, 32));
+		auto pairType = builder.declareType(Type(Type::VectorTag {}, 2, floatType));
+		auto pair = builder.encodeOp(Opcode::ImageQueryLod, pairType, { sampled, operand(2) });
+		resID = builder.encodeCompositeExtract(resultType, pair, { clampedLod ? 0u : 1u });
+		return true;
+	}
 
 	// Vulkan takes 32-bit texel indices. AIR can use narrower unsigned positions, faces, layers and levels.
 	auto texelIndex = [&](ResultID value, ResultID componentType, unsigned vectorSize = 0) {
@@ -7755,6 +8241,158 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		auto type = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(argument(index)));
 		return texelIndex(operand(index), type);
 	};
+
+	if (textureAtomic) {
+		if (!storage || imageType.imageFormat == ImageFormat::Unknown) {
+			throw ImpossibleResultID("texture atomics require an atomic storage image format for the texture operand");
+		}
+		constexpr std::string_view prefix = "air.atomic_";
+		auto separator = name.find("_explicit_texture_");
+		auto operation = name.substr(prefix.size(), separator - prefix.size());
+		bool storeAtomic = operation == "store";
+		bool loadAtomic = operation == "load";
+		bool compareAtomic = operation == "compare_exchange_weak";
+		bool fetch = operation.substr(0, 6) == "fetch_";
+		if (fetch) operation.remove_prefix(6);
+		bool signedOperation = name.find(".s.", separator) != name.npos;
+		auto scalarType = imageType.targetType;
+		auto scalarInfo = builder.reverseLookupType(scalarType);
+		if (!scalarInfo || scalarInfo->backingType != Type::BackingType::Integer
+			|| (scalarInfo->scalarWidth != 32 && scalarInfo->scalarWidth != 64)) {
+			throw ImpossibleResultID("texture atomic requires a 32-bit or 64-bit integer format");
+		}
+		if (scalarInfo->scalarWidth == 64) {
+			builder.requireExtension("SPV_EXT_shader_image_int64");
+			builder.requireCapability(Capability::Int64ImageEXT);
+			builder.requireCapability(Capability::Int64Atomics);
+		}
+		unsigned coordinateIndex = storeAtomic ? 2 : 1;
+		auto coordinateLLVMType = DynamicLLVM::LLVMTypeOf(argument(coordinateIndex));
+		bool vectorCoordinate = DynamicLLVM::LLVMGetTypeKind(coordinateLLVMType) == LLVMVectorTypeKind;
+		unsigned coordinateWidth = vectorCoordinate ? DynamicLLVM::LLVMGetVectorSize(coordinateLLVMType) : 1;
+		if (coordinateWidth != dims || vectorCoordinate != (dims > 1)) {
+			throw ImpossibleResultID("texture atomic coordinate has the wrong dimension");
+		}
+		auto coordinateComponentLLVMType = vectorCoordinate ? DynamicLLVM::LLVMGetElementType(coordinateLLVMType) : coordinateLLVMType;
+		auto coordinateComponentType = llvmTypeToSPIRVType(builder, coordinateComponentLLVMType);
+		auto coordinate = texelIndex(operand(coordinateIndex), coordinateComponentType,
+			vectorCoordinate ? DynamicLLVM::LLVMGetVectorSize(coordinateLLVMType) : 0);
+		unsigned next = coordinateIndex + 1;
+		ResultID layer = ResultIDInvalid;
+		if (arrayed) {
+			layer = scalarIndex(next++);
+		}
+		if (!texelBuffer && dims > 1) {
+			auto offsetOperand = argument(next++);
+			if (!DynamicLLVM::LLVMIsNull(offsetOperand)) {
+				// Constants have an LLVM type even when the builder has no type recorded for their IDs.
+				auto coordinateType = builder.declareType(Type(Type::VectorTag {}, dims, int32Type));
+				auto offsetType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(offsetOperand));
+				if (offsetType != coordinateType) {
+					throw ImpossibleResultID("texture atomic offset must use 32-bit components matching its coordinate");
+				}
+				auto offset = llvmValueToResultID(builder, offsetOperand);
+				coordinate = builder.encodeArithBinop(Opcode::IAdd, coordinateType, coordinate, offset);
+			}
+		}
+		if (arrayed) {
+			std::vector<ResultID> components;
+			for (unsigned component = 0; component < dims; ++component) {
+				components.push_back(dims == 1 ? coordinate
+					: builder.encodeCompositeExtract(int32Type, coordinate, { component }));
+			}
+			components.push_back(layer);
+			auto coordinateType = builder.declareType(Type(Type::VectorTag {}, dims + 1, int32Type));
+			coordinate = builder.encodeOp(Opcode::CompositeConstruct, coordinateType, components);
+		}
+		auto atomicPointerType = builder.declareType(Type(Type::PointerTag {}, StorageClass::Image, scalarType,
+			scalarInfo->scalarWidth / 8));
+		auto pointer = builder.encodeOp(Opcode::ImageTexelPointer, atomicPointerType,
+			{ texturePointer, coordinate, builder.declareConstantScalar<int32_t>(0) });
+		auto scope = builder.declareConstantScalar<uint32_t>(1);
+		auto vectorValue = [&](unsigned index) {
+			auto llvmValue = argument(index);
+			auto value = llvmValueToResultID(builder, llvmValue);
+			auto llvmType = DynamicLLVM::LLVMTypeOf(llvmValue);
+			if (DynamicLLVM::LLVMGetTypeKind(llvmType) == LLVMVectorTypeKind) {
+				auto componentType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGetElementType(llvmType));
+				value = builder.encodeCompositeExtract(componentType, value, { 0 });
+			}
+			return builder.lookupResultType(value) == scalarType ? value : builder.encodeBitcast(scalarType, value);
+		};
+		auto orderAt = [&](unsigned index, uint32_t orderedSemantics = 0x8u) {
+			auto value = argument(index);
+			if (!DynamicLLVM::LLVMIsAConstantInt(value)) {
+				throw ImpossibleResultID("texture atomic with a non-constant memory order");
+			}
+			return DynamicLLVM::LLVMConstIntGetZExtValue(value) == 0 ? 0u : (0x800u | orderedSemantics);
+		};
+		auto vectorResult = [&](ResultID scalar) {
+			auto resultInfo = builder.reverseLookupType(resultType);
+			if (!resultInfo || resultInfo->backingType != Type::BackingType::Vector) {
+				return builder.lookupResultType(scalar) == resultType ? scalar : builder.encodeBitcast(resultType, scalar);
+			}
+			auto result = builder.declareNullValue(resultType);
+			auto component = builder.lookupResultType(scalar) == resultInfo->targetType
+				? scalar : builder.encodeBitcast(resultInfo->targetType, scalar);
+			return builder.encodeCompositeInsert(resultType, component, result, { 0 });
+		};
+
+		if (loadAtomic) {
+			auto semantics = builder.declareConstantScalar<uint32_t>(orderAt(next, 0x2u));
+			resID = vectorResult(builder.encodeOp(Opcode::AtomicLoad, scalarType, { pointer, scope, semantics }));
+			return true;
+		}
+		if (storeAtomic) {
+			auto semantics = builder.declareConstantScalar<uint32_t>(orderAt(next, 0x4u));
+			builder.encodeOpWithoutResult(Opcode::AtomicStore,
+				{ pointer, scope, semantics, vectorValue(1) });
+			return true;
+		}
+		if (compareAtomic) {
+			auto expectedPointer = operand(next++);
+			auto expectedPointerInfo = builder.reverseLookupType(builder.lookupResultType(expectedPointer));
+			if (!expectedPointerInfo || expectedPointerInfo->backingType != Type::BackingType::Pointer) {
+				throw ImpossibleResultID("texture compare-exchange expected value is not a pointer");
+			}
+			auto expectedVectorType = expectedPointerInfo->targetType;
+			auto expectedVector = builder.encodeLoad(expectedVectorType, expectedPointer);
+			auto expectedInfo = builder.reverseLookupType(expectedVectorType);
+			auto expected = expectedInfo->backingType == Type::BackingType::Vector
+				? builder.encodeCompositeExtract(expectedInfo->targetType, expectedVector, { 0 }) : expectedVector;
+			if (builder.lookupResultType(expected) != scalarType) expected = builder.encodeBitcast(scalarType, expected);
+			auto desired = vectorValue(next++);
+			auto success = builder.declareConstantScalar<uint32_t>(orderAt(next++));
+			auto failure = builder.declareConstantScalar<uint32_t>(orderAt(next++, 0x2u));
+			auto old = builder.encodeOp(Opcode::AtomicCompareExchange, scalarType,
+				{ pointer, scope, success, failure, desired, expected });
+			auto replacement = expectedInfo->backingType == Type::BackingType::Vector
+				? builder.encodeCompositeInsert(expectedVectorType,
+					builder.lookupResultType(old) == expectedInfo->targetType ? old : builder.encodeBitcast(expectedInfo->targetType, old),
+					expectedVector, { 0 }) : old;
+			builder.encodeStore(expectedPointer, replacement);
+			resID = builder.encodeOp(Opcode::IEqual, resultType, { old, expected });
+			return true;
+		}
+
+		Opcode opcode;
+		if (operation == "exchange") opcode = Opcode::AtomicExchange;
+		else if (operation == "add") opcode = Opcode::AtomicIAdd;
+		else if (operation == "sub") opcode = Opcode::AtomicISub;
+		else if (operation == "and") opcode = Opcode::AtomicAnd;
+		else if (operation == "or") opcode = Opcode::AtomicOr;
+		else if (operation == "xor") opcode = Opcode::AtomicXor;
+		else if (operation == "min") opcode = signedOperation ? Opcode::AtomicSMin : Opcode::AtomicUMin;
+		else if (operation == "max") opcode = signedOperation ? Opcode::AtomicSMax : Opcode::AtomicUMax;
+		else throw ImpossibleResultID("unsupported texture atomic function " + std::string(name));
+		auto value = vectorValue(next++);
+		auto semantics = builder.declareConstantScalar<uint32_t>(orderAt(next));
+		auto old = builder.encodeOp(opcode, scalarType, { pointer, scope, semantics, value });
+		if (DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(inst)) != LLVMVoidTypeKind) {
+			resID = vectorResult(old);
+		}
+		return true;
+	}
 
 	if (query) {
 		builder.requireCapability(Capability::ImageQuery);
@@ -7954,7 +8592,9 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		}
 		auto color = operand(2 + layerOperands);
 		auto colorType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(argument(2 + layerOperands)));
-		builder.requireCapability(Capability::StorageImageWriteWithoutFormat);
+		if (imageType.imageFormat == ImageFormat::Unknown) {
+			builder.requireCapability(Capability::StorageImageWriteWithoutFormat);
+		}
 		auto texel = convertTexel(builder, color, colorType, texelType);
 		if (!texelBuffer && builder.reverseLookupType(imageType.targetType)->backingType == Type::BackingType::FloatingPoint) {
 			// Metal encodes what is written to a texture of an sRGB format. Vulkan has no such storage image: the
@@ -8164,7 +8804,9 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 			}
 		}
 		if (storage) {
-			builder.requireCapability(Capability::StorageImageReadWithoutFormat);
+			if (imageType.imageFormat == ImageFormat::Unknown) {
+				builder.requireCapability(Capability::StorageImageReadWithoutFormat);
+			}
 			if (levelArray) {
 				// read(texture, coordinates, [layer,] level)
 				arguments[0] = levelImage(argument(coordinatesIndex + layerOperands + 1));
@@ -8821,6 +9463,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, valueType, 8));
 			it->second = builder.addGlobalVariable(pointerType, SPIRV::StorageClass::Input);
 			builder.addDecoration(it->second, SPIRV::Decoration { SPIRV::DecorationType::Builtin, { static_cast<uint32_t>(builtin) } });
+			if (funcInfo.type == FunctionType::Fragment) {
+				builder.addDecoration(it->second, SPIRV::Decoration { SPIRV::DecorationType::Flat });
+			}
 			builder.referenceGlobalVariable(it->second);
 		}
 		return builder.encodeLoad(valueType, it->second);
@@ -10307,12 +10952,13 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.setResultType(load, vec4Type);
 		} else if (kind == "air.fragment_input") {
 			auto type = airArgumentType(parameterOperand);
+			bool interpolationFunction = hasAIMDFlag(parameterOperand, "air.interpolation_function");
 			auto wideType = widenedInterfaceType(builder, type);
 			auto variableType = wideType != SPIRV::ResultIDInvalid ? wideType : type;
 			auto ptrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, variableType, 8));
 			auto var = builder.addGlobalVariable(ptrType, SPIRV::StorageClass::Input);
-			auto load = builder.encodeLoad(variableType, var);
-			if (wideType != SPIRV::ResultIDInvalid) {
+			auto load = interpolationFunction ? var : builder.encodeLoad(variableType, var);
+			if (!interpolationFunction && wideType != SPIRV::ResultIDInvalid) {
 				load = convertInterfaceValue(builder, type, load);
 			}
 
@@ -10346,7 +10992,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			_parameterIDs.push_back(load);
 
 			builder.associateExistingResultID(load, llparamVal);
-			builder.setResultType(load, type);
+			builder.setResultType(load, interpolationFunction ? ptrType : type);
 		} else if (kind == "air.vertex_input") {
 			auto type = llvmTypeToSPIRVType(builder, funcParamTypes[i]);
 			// Vulkan matches an input's numeric type against the vertex attribute format, so an unsigned
@@ -10708,7 +11354,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			bool levelArray = !texelBuffer && (accessType == TextureAccessType::Write || accessType == TextureAccessType::ReadWrite) && dynamicLevelTextures.count(DynamicLLVM::LLVMGetParam(_function, i)) != 0;
 			funcInfo.bindings.push_back(BindingInfo { BindingType::Texture, bindingIndex, internalBindingIndex, accessType, 0, texelBuffer, levelArray ? storageLevelArraySize : 1, false, arrayLength });
 
-			auto imageType = textureImageType(builder, textureClassName, sampleTypeName, accessType);
+			bool atomicTexture = textureUsedAtomically(DynamicLLVM::LLVMGetParam(_function, i));
+			auto imageType = textureImageType(builder, textureClassName, sampleTypeName, accessType, atomicTexture);
 			auto declaredType = imageType;
 			if (levelArray || resourceArray != resourceArrays.end()) {
 				// an array of opaque images has no layout
@@ -12321,7 +12968,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 							builder.requireCapability(SPIRV::Capability::GroupNonUniform);
 							return computeInput(SPIRV::BuiltinID::SubgroupLocalInvocationId, u32Type);
 						});
-					} else if (translateAirSimd(builder, inst, name, type, [&](SPIRV::BuiltinID builtin) {
+					} else if (translateAirInterpolant(builder, inst, name, type, resID)) {
+						// handled
+					} else if (translateAirSimd(builder, inst, name, type, funcInfo.type, !discardingBlocks.empty(), bb == blocks.front(), [&](SPIRV::BuiltinID builtin) {
+						if (builtin == SPIRV::BuiltinID::HelperInvocation) {
+							return computeInput(builtin, builder.declareType(SPIRV::Type(SPIRV::Type::BooleanTag {})));
+						}
 						builder.requireCapability(SPIRV::Capability::GroupNonUniform);
 						return computeInput(builtin, u32Type);
 					}, resID)) {
@@ -12511,6 +13163,15 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					} else if (isUndefinedWeakFunction(DynamicLLVM::LLVMGetCalledValue(inst))) {
 						throw ImpossibleResultID("calls the externally defined function " + std::string(name) + ", which no library defines, without testing that it is defined");
 					} else {
+						auto callee = DynamicLLVM::LLVMGetCalledValue(inst);
+						if (callee && DynamicLLVM::LLVMGetValueKind(callee) == LLVMFunctionValueKind
+							&& DynamicLLVM::LLVMGetFirstBasicBlock(callee)) {
+							for (unsigned i = 0; i < DynamicLLVM::LLVMCountParams(callee); ++i) {
+								if (textureUsedAtomically(DynamicLLVM::LLVMGetParam(callee, i))) {
+									throw ImpossibleResultID("texture atomics through a non-inlined helper are not supported");
+								}
+							}
+						}
 						 throw std::runtime_error(std::string("Unsupported function call (name = ") + std::string(name) + ")");
 					}
 

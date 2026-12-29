@@ -82,6 +82,8 @@ set(indium_sources
 	src/indium/resource-heap.cpp
 	src/indium/sampler.cpp
 	src/indium/spirv-scan.cpp
+	src/indium/spirv-texture-lod.cpp
+	src/indium/spirv-pull-interpolation.cpp
 	src/indium/extended-range-kernel.cpp
 	src/indium/multisample-readback-kernel.cpp
 	src/indium/timestamp-convert-kernel.cpp

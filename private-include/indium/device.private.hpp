@@ -138,6 +138,7 @@ namespace Indium {
 		bool _depthBounds = false;
 		bool _occlusionQueryPrecise = false;
 		bool _hostQueryReset = false;
+		bool _pullInterpolationUsesCenterW = false;
 		bool _rendersLinearAttachmentsThroughCopies = false;
 		uint32_t _timestampValidBits = 0;
 		bool _calibratedTimestamps = false;
@@ -582,6 +583,7 @@ namespace Indium {
 
 		SharedComputePipelines& sharedComputePipelines() { return _sharedComputePipelines; }
 
+		bool pullInterpolationUsesCenterW() const { return _pullInterpolationUsesCenterW; }
 		const ShaderCapabilityFeatures& shaderCapabilityFeatures() const { return _shaderCapabilityFeatures; }
 
 	private:

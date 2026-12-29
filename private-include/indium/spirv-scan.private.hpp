@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vulkan/vulkan.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -28,14 +30,17 @@ namespace Indium {
 		bool multisampled = false;
 		/** The Sampled operand: 0 known only at run time, 1 sampled (a texture), 2 storage. Not part of ==. */
 		uint32_t sampled = 0;
+		uint32_t format = 0;
 
 		bool operator==(const SpirvImageType& other) const {
 			return sampledType == other.sampledType && dim == other.dim && depth == other.depth &&
-				arrayed == other.arrayed && multisampled == other.multisampled;
+				arrayed == other.arrayed && multisampled == other.multisampled && format == other.format;
 		}
 	};
 
 	struct SpirvEntryPoint {
+		VkSubgroupFeatureFlags subgroupOperations = 0;
+		bool usesExplicitInterpolation = false;
 		/** The type of each input variable of the interface that has a Location (`float4`, `uint2`, ...), by Location. */
 		std::unordered_map<uint32_t, std::string> inputTypes;
 		/**
@@ -50,6 +55,7 @@ namespace Indium {
 	/** What Indium reads from a SPIR-V module outside the translation: the image and input types of its entry points. */
 	struct SpirvScan {
 		uint32_t version = 0;
+		bool usesSubgroupExtendedTypes = false;
 		/** The capabilities the module declares (OpCapability). */
 		std::set<uint32_t> capabilities;
 		/** By execution model and name. */

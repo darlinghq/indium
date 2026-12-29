@@ -11,6 +11,29 @@
 #include <stdexcept>
 
 namespace {
+	void checkFragmentInterface(const Indium::PrivateDevice& device, const Indium::PrivateFunction& producer,
+		const Indium::PrivateFunction& fragment, bool mesh, bool tessellated) {
+		const auto& info = fragment.functionInfo();
+		if (info.lodQuerySamplerUnavailable) {
+			throw std::runtime_error("Shader function " + fragment.name() + " requires a directly bound scalar sampler for Metal texture LOD queries");
+		}
+		if (!info.lodQuerySamplerBindings.empty() && Indium::descriptorTotals(info).samplers > device.maxPerStageDescriptorSamplers()) {
+			throw std::runtime_error("Metal texture LOD query samplers exceed maxPerStageDescriptorSamplers in " + fragment.name());
+		}
+		if (!info.usesExplicitInterpolation) return;
+		std::vector<uint32_t> fragmentWords;
+		const bool rewritePull = device.pullInterpolationUsesCenterW();
+		auto module = fragment.library()->fragmentModuleLinkedTo(fragment.name(), producer.functionInfo().stageInterface, {}, false,
+			mesh ? 2 : 1, mesh ? 3 : Iridium::resourceHeapSet, rewritePull ? &fragmentWords : nullptr);
+		if (!module) throw std::runtime_error("The fragment interpolant interface could not be linked for " + fragment.name());
+		if (rewritePull) {
+			std::vector<uint32_t> producerWords;
+			if (!mesh && !tessellated) producerWords = producer.library()->words(producer.name());
+			const auto& limits = device.properties().limits;
+			const auto locations = std::min(limits.maxVertexOutputComponents, limits.maxFragmentInputComponents) / 4;
+			Indium::rewritePerspectivePullInterpolation(producerWords, producer.name(), fragmentWords, fragment.name(), locations);
+		}
+	}
 
 void checkStageIO(const std::shared_ptr<Indium::PrivateFunction>& function, const Indium::PrivateDevice& device) {
 	using Indium::StageIOFeature;
@@ -151,9 +174,16 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 	}
 	checkStageIO(_vertexFunction, *_privateDevice);
 	checkStageIO(_fragmentFunction, *_privateDevice);
+	_vertexFunction->library()->requireShaderFeatures(_vertexFunction->name(), _tessellationStages
+		? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT);
+	if (_fragmentFunction) {
+		_fragmentFunction->library()->requireShaderFeatures(_fragmentFunction->name(), VK_SHADER_STAGE_FRAGMENT_BIT);
+		checkFragmentInterface(*_privateDevice, *_vertexFunction, *_fragmentFunction, false, bool(_tessellationStages));
+	}
 
 	// the descriptor set limits apply to the sets of both stages together
-	if (hasResourceArrays(_vertexFunction->functionInfo()) || (_fragmentFunction && hasResourceArrays(_fragmentFunction->functionInfo()))) {
+	if (hasResourceArrays(_vertexFunction->functionInfo()) || (_fragmentFunction
+		&& (hasResourceArrays(_fragmentFunction->functionInfo()) || !_fragmentFunction->functionInfo().lodQuerySamplerBindings.empty()))) {
 		auto totals = descriptorTotals(_vertexFunction->functionInfo());
 		if (_fragmentFunction) {
 			totals += descriptorTotals(_fragmentFunction->functionInfo());
@@ -273,7 +303,7 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 		throw std::invalid_argument("Fragment functions with imageblock_data require ordered fragment imageblock access, which is not supported");
 	}
 	DescriptorTotals totals;
-	bool resourceArrays = false;
+	bool checkDescriptorLimits = false;
 	for (const auto& function: { _objectFunction, _meshFunction, _fragmentFunction }) {
 		if (!function) continue;
 		const auto& info = function->functionInfo();
@@ -285,15 +315,19 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 			throw std::invalid_argument(info.resourceArrayUnavailableReason);
 		}
 		checkStageIO(function, *_privateDevice);
+		auto stage = info.functionType == FunctionType::Object ? VK_SHADER_STAGE_TASK_BIT_EXT
+			: info.functionType == FunctionType::Mesh ? VK_SHADER_STAGE_MESH_BIT_EXT : VK_SHADER_STAGE_FRAGMENT_BIT;
+		function->library()->requireShaderFeatures(function->name(), stage);
 		const auto& capabilities = function->library()->capabilities(function->name());
 		const auto& features = _privateDevice->shaderCapabilityFeatures();
 		if (!missingShaderCapabilities(capabilities, features).empty()) {
 			throw std::invalid_argument(formatPipelineCreationFailure("mesh render pipeline", capabilities, features));
 		}
-		resourceArrays = resourceArrays || hasResourceArrays(info);
+		checkDescriptorLimits = checkDescriptorLimits || hasResourceArrays(info) || !info.lodQuerySamplerBindings.empty();
 		totals += descriptorTotals(info);
 	}
-	if (resourceArrays) {
+	if (_fragmentFunction) checkFragmentInterface(*_privateDevice, *_meshFunction, *_fragmentFunction, true, false);
+	if (checkDescriptorLimits) {
 		auto reason = exceedsDescriptorSetLimits(_privateDevice->properties().limits, totals, "The mesh render pipeline");
 		if (!reason.empty()) throw std::invalid_argument(reason);
 	}
@@ -408,6 +442,14 @@ struct Indium::PrivateRenderPipelineState::PipelineRecipe {
 	std::string meshFunctionName;
 	std::string fragmentFunctionName;
 	std::vector<VkPipelineShaderStageCreateInfo> stages;
+	VkDevice ownedModuleDevice = VK_NULL_HANDLE;
+	std::array<VkShaderModule, 2> ownedModules {};
+
+	~PipelineRecipe() {
+		for (auto module: ownedModules) {
+			if (module) DynamicVK::vkDestroyShaderModule(ownedModuleDevice, module, nullptr);
+		}
+	}
 	// the fragment function's specialization with its sample count added, when it reads one
 	std::vector<VkSpecializationMapEntry> fragmentSpecializationEntries;
 	std::vector<uint32_t> fragmentSpecializationData;
@@ -618,9 +660,12 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 		const auto& fragmentBindings = _fragmentFunction->functionInfo().bindings;
 		const bool multisampleInputs = _rasterSampleCount != VK_SAMPLE_COUNT_1_BIT && _privateDevice->sampleRateShadingEnabled() &&
 			std::any_of(fragmentBindings.begin(), fragmentBindings.end(), [](const auto& binding) { return binding.type == BindingType::InputAttachment; });
+		bool rewritePull = _privateDevice->pullInterpolationUsesCenterW()
+			&& _fragmentFunction->functionInfo().usesExplicitInterpolation;
+		std::vector<uint32_t> fragmentWords;
 		shaderStage.module = _fragmentFunction->library()->fragmentModuleLinkedTo(fragmentFunctionName,
 			(_meshPipeline ? _meshFunction : _vertexFunction)->functionInfo().stageInterface, clamps, multisampleInputs,
-			_meshPipeline ? 2 : 1, _meshPipeline ? 3 : Iridium::resourceHeapSet);
+			_meshPipeline ? 2 : 1, _meshPipeline ? 3 : Iridium::resourceHeapSet, rewritePull ? &fragmentWords : nullptr);
 		if (shaderStage.module == VK_NULL_HANDLE) {
 			if (multisampleInputs) {
 				throw std::runtime_error("The fragment function " + fragmentFunctionName + " reads a color attachment in a way that is not supported for multisampled attachments");
@@ -629,6 +674,31 @@ void Indium::PrivateRenderPipelineState::recreatePipeline(VkRenderPass compatibl
 				throw std::runtime_error("The fragment entry point could not be placed in the mesh pipeline descriptor layout");
 			}
 			shaderStage.module = _fragmentFunction->library()->entryPointModule(fragmentFunctionName);
+		}
+		if (rewritePull && !fragmentWords.empty()) {
+			std::vector<uint32_t> vertexWords;
+			if (!_meshPipeline && !_tessellationStages) vertexWords = _vertexFunction->library()->words(vertexFunctionName);
+			const auto& limits = _privateDevice->properties().limits;
+			auto limit = std::min(limits.maxVertexOutputComponents, limits.maxFragmentInputComponents) / 4;
+			if (rewritePerspectivePullInterpolation(vertexWords, vertexFunctionName, fragmentWords, fragmentFunctionName, limit)) {
+				recipe->ownedModuleDevice = _privateDevice->device();
+				auto create = [&](size_t stage, const auto& words) {
+					VkShaderModuleCreateInfo info {};
+					info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+					info.codeSize = words.size() * sizeof(words[0]);
+					info.pCode = words.data();
+					auto& module = recipe->ownedModules[stage];
+					if (DynamicVK::vkCreateShaderModule(recipe->ownedModuleDevice, &info, nullptr, &module) != VK_SUCCESS) {
+						throw std::runtime_error("Vulkan rejected the perspective interpolation interface");
+					}
+					return module;
+				};
+				stages.front().module = create(0, vertexWords);
+				shaderStage.module = create(1, fragmentWords);
+			}
+		}
+		if (rewritePull && fragmentWords.empty()) {
+			throw std::runtime_error("The fragment interpolant interface could not be linked for " + fragmentFunctionName);
 		}
 		shaderStage.pName = fragmentFunctionName.c_str();
 		shaderStage.pSpecializationInfo = _fragmentFunction->specializationInfo();
