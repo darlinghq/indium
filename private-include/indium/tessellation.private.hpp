@@ -10,6 +10,9 @@
 #include <memory>
 
 namespace Indium {
+	// The draw address follows the two graphics texture-flag ranges.
+	constexpr uint32_t tessellationDrawAddressOffset = 64;
+
 	struct TessellationDrawMetadata {
 		struct VertexBuffer {
 			uint64_t address = 0;

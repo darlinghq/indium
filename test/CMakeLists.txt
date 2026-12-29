@@ -1,15 +1,22 @@
 project(indium-test)
 
-add_subdirectory(triangle)
+find_package(glm QUIET)
+if(glm_FOUND)
+	add_subdirectory(triangle)
+endif()
 add_subdirectory(swapchain-surface)
 add_subdirectory(surface-lifetime)
 add_test(NAME surface-lifetime COMMAND indium-test-surface-lifetime)
-add_subdirectory(sampler)
-add_subdirectory(cube)
-add_subdirectory(lighting)
-add_subdirectory(texturing)
-add_subdirectory(cubemap)
-add_subdirectory(basic-compute)
+if(glm_FOUND)
+	add_subdirectory(sampler)
+	add_subdirectory(cube)
+	add_subdirectory(lighting)
+	add_subdirectory(texturing)
+	add_subdirectory(cubemap)
+endif()
+if(glm_FOUND)
+	add_subdirectory(basic-compute)
+endif()
 add_subdirectory(basic-compute-mslc)
 add_subdirectory(compute-pipeline-reuse)
 add_test(NAME compute-pipeline-reuse COMMAND indium-test-compute-pipeline-reuse)
@@ -141,15 +148,19 @@ add_subdirectory(render-pipeline-topology)
 add_subdirectory(quad-functions)
 add_subdirectory(diagnostics)
 add_subdirectory(tessellation)
+add_subdirectory(mesh-shader-air)
+add_subdirectory(mesh-pipeline)
 
 # cube, cubemap, lighting and texturing include <glm/gtx/transform.hpp> and
 # <glm/gtx/type_aligned.hpp>, and GLM 1.0.3 hard-errors in every gtx header
 # unless GLM_ENABLE_EXPERIMENTAL is defined. This is toolchain drift against
 # whichever GLM is installed, not an indium defect: the define belongs to these
 # fixtures' own use of gtx, and any other consumer of gtx needs it the same way.
-foreach(target indium-test-cube indium-test-cubemap indium-test-lighting indium-test-texturing)
-	target_compile_definitions(${target} PRIVATE GLM_ENABLE_EXPERIMENTAL)
-endforeach()
+if(glm_FOUND)
+	foreach(target indium-test-cube indium-test-cubemap indium-test-lighting indium-test-texturing)
+		target_compile_definitions(${target} PRIVATE GLM_ENABLE_EXPERIMENTAL)
+	endforeach()
+endif()
 
 
 # Standalone translator checks: each includes src/iridium/air.cpp and authors its input

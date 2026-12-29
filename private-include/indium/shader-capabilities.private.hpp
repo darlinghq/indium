@@ -19,6 +19,7 @@ namespace Indium {
 		static constexpr uint32_t StorageBuffer8BitAccess = 4448;
 		static constexpr uint32_t UniformAndStorageBuffer8BitAccess = 4449;
 		static constexpr uint32_t StoragePushConstant8 = 4450;
+		static constexpr uint32_t MeshShadingEXT = 5283;
 	}
 
 	// Device features corresponding to optional SPIR-V shader capabilities (Vulkan 1.0 + 1.2).
@@ -33,6 +34,7 @@ namespace Indium {
 		bool shaderInt64 = false;
 		bool shaderFloat64 = false;
 		bool shaderFloat16 = false;
+		bool meshShader = false;
 	};
 
 	// Returns human-readable descriptions of capabilities declared by a SPIR-V module that are
@@ -58,6 +60,8 @@ namespace Indium {
 		checkCapability(SpirvCapability::Int64, features.shaderInt64, "Int64 (requires shaderInt64)");
 		checkCapability(SpirvCapability::Float64, features.shaderFloat64, "Float64 (requires shaderFloat64)");
 		checkCapability(SpirvCapability::Float16, features.shaderFloat16, "Float16 (requires Vulkan 1.2 shaderFloat16)");
+		checkCapability(SpirvCapability::MeshShadingEXT, features.meshShader,
+			"MeshShadingEXT (requires VK_EXT_mesh_shader taskShader and meshShader)");
 		return missing;
 	}
 

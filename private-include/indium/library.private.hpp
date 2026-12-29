@@ -131,6 +131,10 @@ namespace Indium {
 		size_t staticThreadgroupMemoryLength = 0;
 		// see FunctionReflection::maxTotalThreadsPerThreadgroup
 		size_t maxTotalThreadsPerThreadgroup = 0;
+		size_t maxTotalThreadgroupsPerMeshGrid = 0;
+		size_t payloadMemoryLength = 0;
+		size_t payloadMemoryAlignment = 0;
+		size_t meshSharedMemoryLength = 0;
 		// The internalIndex of each sampler binding the function samples a depth comparison through (sample_compare,
 		// gather_compare). PrivateLibrary works these out from the module; only these are bound with the sampler
 		// state's compare function enabled (PrivateSamplerState::comparisonSampler). A sampler the function also
@@ -375,7 +379,9 @@ namespace Indium {
 		 * @param data A buffer containing the SPIR-V bytecode for the library.
 		 * @param functionInfos A map containing function information for each function in the library, keyed by function name.
 		 */
-		PrivateLibrary(std::shared_ptr<PrivateDevice> device, const char* data, size_t dataLength, FunctionInfoMap functionInfos);
+		PrivateLibrary(std::shared_ptr<PrivateDevice> device, const char* data, size_t dataLength,
+			FunctionInfoMap functionInfos,
+			std::unordered_map<std::string, std::vector<uint32_t>> entryPointWords = {});
 		~PrivateLibrary();
 
 		virtual std::shared_ptr<Function> newFunction(const std::string& name) override;
@@ -390,7 +396,7 @@ namespace Indium {
 		void setMetalLibraryInfo(Iridium::LibraryInfo info) { _metalLibraryInfo = std::move(info); }
 
 		/** The hash of the module's code. */
-		const Sha256Digest& moduleDigest() const { return _moduleDigest; }
+		const Sha256Digest& moduleDigest(const std::string& entry) const;
 
 		INDIUM_PROPERTY_READONLY_OBJECT(PrivateDevice, p, P,rivateDevice);
 
@@ -403,7 +409,15 @@ public:
 		 * already are at the Locations of the outputs with their names, and otherwise a copy of the module
 		 * in which they are. Lives as long as the library. Returns VK_NULL_HANDLE if the copy cannot be made.
 		 */
-		VkShaderModule fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs, const std::vector<OutputClamp>& clamps = {}, bool multisampleInputs = false);
+		VkShaderModule fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs,
+			const std::vector<OutputClamp>& clamps = {}, bool multisampleInputs = false, uint32_t ownSet = 1,
+			uint32_t heapSet = Iridium::resourceHeapSet);
+
+		/** An object or mesh module with its descriptor sets placed for a mesh render pipeline. */
+		VkShaderModule meshPipelineEntryModule(const std::string& entry, uint32_t ownSet, uint32_t heapSet);
+
+		/** The module for an entry point, or the shared module of a combined library. */
+		VkShaderModule entryPointModule(const std::string& entry);
 
 		/** A copy of a tessellation-evaluation module with this pipeline's spacing and winding modes. */
 		VkShaderModule tessellationEvaluationModule(const std::string& entry,
@@ -417,12 +431,18 @@ public:
 		void setAir(std::shared_ptr<const std::vector<uint8_t>> air) { _air = std::move(air); }
 
 		/** The SPIR-V OpCapability operands declared by this library's module. */
-		const std::set<uint32_t>& capabilities() const { return _capabilities; }
-		const std::vector<uint32_t>& words() const { return _words; }
+		const std::set<uint32_t>& capabilities(const std::string& entry) const;
+		const std::vector<uint32_t>& words(const std::string& entry) const;
 
 	private:
 		// the module's words, kept when a library has a fragment function (see fragmentModuleLinkedTo)
 		std::vector<uint32_t> _words;
+		std::unordered_map<std::string, std::vector<uint32_t>> _entryPointWords;
+		struct EntryModuleInfo {
+			Sha256Digest digest;
+			std::set<uint32_t> capabilities;
+		};
+		std::unordered_map<std::string, EntryModuleInfo> _entryPointModuleInfo;
 		std::mutex _linkedMutex;
 		std::map<std::pair<std::string, std::vector<uint32_t>>, VkShaderModule> _linkedModules;
 		std::map<std::tuple<std::string, TessellationPartitionMode, Winding>, VkShaderModule> _tessellationModules;

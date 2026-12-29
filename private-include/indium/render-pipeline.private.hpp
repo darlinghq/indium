@@ -40,7 +40,10 @@ namespace Indium {
 			PrimitiveTopologyClass _primitiveTopology;
 			VkSampleCountFlagBits _rasterSampleCount;
 			std::shared_ptr<PrivateFunction> _vertexFunction;
+			std::shared_ptr<PrivateFunction> _objectFunction;
+			std::shared_ptr<PrivateFunction> _meshFunction;
 			std::shared_ptr<PrivateFunction> _fragmentFunction;
+			bool _meshPipeline = false;
 			std::optional<VertexDescriptor> _vertexDescriptor;
 			std::shared_ptr<LinkedFunctions> _vertexLinkedFunctions;
 			std::shared_ptr<LinkedFunctions> _fragmentLinkedFunctions;
@@ -65,6 +68,7 @@ namespace Indium {
 				std::shared_ptr<PipelineRecipe> recipe;
 				PipelineArray pipelines {};
 				std::map<uint32_t, VkPipeline> variants;
+				std::map<std::vector<uint32_t>, VkPipeline> meshPipelines;
 			};
 			std::array<PassClass, 2> _passClasses;
 			std::mutex _mutex;
@@ -74,6 +78,7 @@ namespace Indium {
 
 		public:
 			PrivateRenderPipelineState(std::shared_ptr<PrivateDevice> device, const RenderPipelineDescriptor& descriptor);
+			PrivateRenderPipelineState(std::shared_ptr<PrivateDevice> device, const MeshRenderPipelineDescriptor& descriptor);
 			~PrivateRenderPipelineState();
 
 			virtual std::shared_ptr<Device> device() override;
@@ -95,15 +100,24 @@ namespace Indium {
 			 * the pass the draw is made in. A device that lacks the Vulkan feature behind a mode ignores it.
 			 */
 			VkPipeline pipelineFor(size_t topologyClass, bool lines, bool clamp, bool inputAttachments, VkRenderPass renderPass);
+			VkPipeline meshPipelineFor(Size objectThreads, Size meshThreads,
+				const std::unordered_map<size_t, size_t>& objectThreadgroupMemoryLengths,
+				bool lines, bool clamp, bool inputAttachments, VkRenderPass renderPass);
 
 			/** "render <vertex function> <fragment function>", the name pipeline timing reports. */
 			std::string timingName() const;
 
 			const FunctionInfo& vertexFunctionInfo();
+			const FunctionInfo& objectFunctionInfo();
+			const FunctionInfo& meshFunctionInfo();
 			const FunctionInfo& fragmentFunctionInfo();
 			bool tessellation() const { return _tessellationStages != nullptr; }
 			uint32_t tessellationControlPointCount() const;
 			const std::optional<VertexDescriptor>& vertexDescriptor() const { return _vertexDescriptor; }
+			bool meshPipeline() const { return _meshPipeline; }
+			bool hasObjectFunction() const { return !!_objectFunction; }
+			size_t fragmentResourceIndex() const { return _meshPipeline ? 2 : 1; }
+			size_t descriptorSetCount() const { return _meshPipeline ? 3 : 2; }
 
 			INDIUM_PROPERTY_READONLY_OBJECT(PrivateDevice, p, P,rivateDevice);
 
@@ -116,7 +130,7 @@ namespace Indium {
 			// whether a function reads textures or samplers from the resource heap, whose set the layout has (see pipelineSetLayouts)
 			INDIUM_PROPERTY_READONLY(bool, u,U,sesResourceHeap) = false;
 
-			INDIUM_PROPERTY_REF(DescriptorSetLayouts<2>, d, D,escriptorSetLayouts);
+			INDIUM_PROPERTY_REF(DescriptorSetLayouts<3>, d, D,escriptorSetLayouts);
 
 			// the Metal buffer index of each vertex buffer binding, in binding order
 			INDIUM_PROPERTY_READONLY_REF(std::vector<size_t>, v,V,ertexInputBindings);

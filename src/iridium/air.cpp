@@ -2187,7 +2187,8 @@ static thread_local bool g_layoutFreeTypes = false;
 // are reached through access chains and cannot be reinterpreted.
 static bool isLogicalStorageClass(Iridium::SPIRV::StorageClass storageClass) {
 	using Iridium::SPIRV::StorageClass;
-	return storageClass == StorageClass::Function || storageClass == StorageClass::Private || storageClass == StorageClass::Workgroup;
+	return storageClass == StorageClass::Function || storageClass == StorageClass::Private || storageClass == StorageClass::Workgroup
+		|| storageClass == StorageClass::TaskPayloadWorkgroupEXT;
 }
 
 class LayoutFreeScope {
@@ -8784,6 +8785,24 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	SPIRV::ResultID computeLocalSizeY = SPIRV::ResultIDInvalid;
 	SPIRV::ResultID computeLocalSizeZ = SPIRV::ResultIDInvalid;
 	SPIRV::ResultID globalInvocationIdVar = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID objectGridVariable = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID meshPrimitiveCountVariable = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID taskPayloadVariable = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID meshPositionVariable = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID meshPrimitiveIndicesVariable = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID meshPrimitiveIndicesStagingVariable = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID meshPrimitiveIndexElementType = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID meshCullVariable = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID meshCullStagingVariable = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID meshLayerVariable = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID meshViewportVariable = SPIRV::ResultIDInvalid;
+	SPIRV::ResultID meshPrimitiveIdVariable = SPIRV::ResultIDInvalid;
+	std::unordered_map<uint32_t, SPIRV::ResultID> meshVertexVariables;
+	std::unordered_map<uint32_t, SPIRV::ResultID> meshPrimitiveVariables;
+	uint32_t meshMaxVertices = 0;
+	uint32_t meshMaxPrimitives = 0;
+	uint32_t meshIndicesPerPrimitive = 0;
+	bool meshHasCullOutput = false;
 	std::unordered_map<uint32_t, SPIRV::ResultID> computeInputVars;
 	std::unordered_map<uint32_t, SPIRV::ResultID> stageIntegerInputVars;
 	struct PatchControlPointInput {
@@ -8844,9 +8863,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	// operand 1 contains information about the function's return value,
 	// and operand 2 contains information about the function's parameters.
 	std::vector<LLVMValueRef> rootInfoOperands;
-	const char* stages[] = { "air.vertex", "air.fragment", "air.kernel" };
+	const char* stages[] = { "air.vertex", "air.fragment", "air.kernel", "air.object", "air.mesh" };
 	size_t selectedStage = SIZE_MAX;
-	for (size_t stage = 0; stage < 3; ++stage) {
+	for (size_t stage = 0; stage < std::size(stages); ++stage) {
 		auto count = DynamicLLVM::LLVMGetNamedMetadataNumOperands(_module.get(), stages[stage]);
 		std::vector<LLVMValueRef> entries(count);
 		DynamicLLVM::LLVMGetNamedMetadataOperands(_module.get(), stages[stage], entries.data());
@@ -9078,6 +9097,279 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				throw ImpossibleResultID("air.max_work_group_size is 0");
 			}
 		}
+	} else if (selectedStage == 3 || selectedStage == 4) {
+		const bool object = selectedStage == 3;
+		funcInfo.type = object ? FunctionType::Object : FunctionType::Mesh;
+		builder.requireCapability(SPIRV::Capability::MeshShadingEXT);
+		builder.requireExtension("SPV_EXT_mesh_shader");
+
+		computeLocalSizeX = builder.declareConstantScalar<uint32_t>(0, 0);
+		computeLocalSizeY = builder.declareConstantScalar<uint32_t>(0, 1);
+		computeLocalSizeZ = builder.declareConstantScalar<uint32_t>(0, 2);
+		builder.addEntryPoint(SPIRV::EntryPoint {
+			object ? SPIRV::ExecutionModel::TaskEXT : SPIRV::ExecutionModel::MeshEXT,
+			funcID.id,
+			_name,
+			{},
+			{
+				{ SPIRV::ExecutionMode::LocalSizeId, true, {
+					computeLocalSizeX, computeLocalSizeY, computeLocalSizeZ,
+				} },
+			},
+		});
+		auto ptrUVec3Type = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Input, uvec3Type, 8));
+		globalInvocationIdVar = builder.addGlobalVariable(ptrUVec3Type, SPIRV::StorageClass::Input);
+		builder.addDecoration(globalInvocationIdVar, SPIRV::Decoration { SPIRV::DecorationType::Builtin,
+			{ static_cast<uint32_t>(SPIRV::BuiltinID::GlobalInvocationId) } });
+		builder.referenceGlobalVariable(globalInvocationIdVar);
+		for (size_t i = 3; i < rootInfoOperands.size(); ++i) {
+			auto attribute = rootInfoOperands[i];
+			if (!attribute || DynamicLLVM::LLVMGetValueKind(attribute) != LLVMMetadataAsValueValueKind
+				|| DynamicLLVM::LLVMIsAMDString(attribute)) continue;
+			std::vector<LLVMValueRef> fields(DynamicLLVM::LLVMGetMDNodeNumOperands(attribute));
+			DynamicLLVM::LLVMGetMDNodeOperands(attribute, fields.data());
+			if (fields.size() == 2 && fields[0] && DynamicLLVM::LLVMIsAMDString(fields[0])
+				&& llvmMDStringToStringView(fields[0]) == "air.max_work_group_size"
+				&& fields[1] && DynamicLLVM::LLVMIsAConstantInt(fields[1])) {
+				funcInfo.maxTotalThreadsPerThreadgroup = DynamicLLVM::LLVMConstIntGetZExtValue(fields[1]);
+				if (!funcInfo.maxTotalThreadsPerThreadgroup) throw ImpossibleResultID("air.max_work_group_size is 0");
+			}
+		}
+
+		if (object) {
+			SPIRV::Type gridType(SPIRV::Type::ArrayTag {}, u32Type, 3, 3 * sizeof(uint32_t), alignof(uint32_t));
+			gridType.layoutFree = true;
+			auto array = builder.declareType(gridType);
+			auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Workgroup, array, 8));
+			objectGridVariable = builder.addGlobalVariable(pointer, SPIRV::StorageClass::Workgroup);
+			builder.referenceGlobalVariable(objectGridVariable);
+			auto elementPointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Workgroup, u32Type, 8));
+			auto boolType = builder.declareType(SPIRV::Type(SPIRV::Type::BooleanTag {}));
+			auto first = builder.encodeOp(SPIRV::Opcode::IEqual, boolType, {
+				computeInput(SPIRV::BuiltinID::LocalInvocationIndex, u32Type), builder.declareConstantScalar<uint32_t>(0),
+			});
+			auto initialize = builder.reserveResultID();
+			auto initialized = builder.reserveResultID();
+			builder.encodeSelectionMerge(initialized);
+			builder.encodeBranchConditional(first, initialize, initialized);
+			builder.insertLabel(initialize);
+			for (uint32_t component = 0; component < 3; ++component) {
+				auto element = builder.encodeAccessChain(elementPointer, objectGridVariable,
+					{ builder.declareConstantScalar<uint32_t>(component) });
+				builder.encodeStore(element, builder.declareConstantScalar<uint32_t>(0));
+			}
+			builder.encodeBranch(initialized);
+			builder.insertLabel(initialized);
+			builder.encodeOpWithoutResult(SPIRV::Opcode::ControlBarrier, {
+				builder.declareConstantScalar<uint32_t>(2), builder.declareConstantScalar<uint32_t>(2),
+				builder.declareConstantScalar<uint32_t>(0x108),
+			});
+
+			for (size_t i = 3; i < rootInfoOperands.size(); ++i) {
+				auto attribute = rootInfoOperands[i];
+				if (!attribute || DynamicLLVM::LLVMGetValueKind(attribute) != LLVMMetadataAsValueValueKind
+					|| DynamicLLVM::LLVMIsAMDString(attribute)) continue;
+				std::vector<LLVMValueRef> fields(DynamicLLVM::LLVMGetMDNodeNumOperands(attribute));
+				DynamicLLVM::LLVMGetMDNodeOperands(attribute, fields.data());
+				if (fields.size() == 2 && fields[0] && DynamicLLVM::LLVMIsAMDString(fields[0])
+					&& llvmMDStringToStringView(fields[0]) == "air.max_mesh_work_groups"
+					&& fields[1] && DynamicLLVM::LLVMIsAConstantInt(fields[1])) {
+					funcInfo.maxTotalThreadgroupsPerMeshGrid = DynamicLLVM::LLVMConstIntGetZExtValue(fields[1]);
+				}
+			}
+		} else {
+			std::vector<LLVMValueRef> parameters(DynamicLLVM::LLVMGetMDNodeNumOperands(rootInfoOperands[2]));
+			DynamicLLVM::LLVMGetMDNodeOperands(rootInfoOperands[2], parameters.data());
+			LLVMValueRef meshInfo = nullptr;
+			for (auto parameter: parameters) {
+				auto info = airParameterOperands(parameter);
+				if (airParameterKind(info) == "air.mesh" && info.size() > 2) {
+					meshInfo = info[2];
+					break;
+				}
+			}
+			if (!meshInfo) throw ImpossibleResultID("mesh function has no air.mesh parameter");
+			std::vector<LLVMValueRef> info(DynamicLLVM::LLVMGetMDNodeNumOperands(meshInfo));
+			DynamicLLVM::LLVMGetMDNodeOperands(meshInfo, info.data());
+			if (info.size() != 6 || !info[0] || !DynamicLLVM::LLVMIsAMDString(info[0])
+				|| llvmMDStringToStringView(info[0]) != "air.mesh_type_info"
+				|| !DynamicLLVM::LLVMIsAConstantInt(info[3]) || !DynamicLLVM::LLVMIsAConstantInt(info[4])
+				|| !info[5] || !DynamicLLVM::LLVMIsAMDString(info[5])) {
+				throw ImpossibleResultID("air.mesh_type_info is malformed");
+			}
+			meshMaxVertices = DynamicLLVM::LLVMConstIntGetZExtValue(info[3]);
+			meshMaxPrimitives = DynamicLLVM::LLVMConstIntGetZExtValue(info[4]);
+			if (!meshMaxVertices || !meshMaxPrimitives) throw ImpossibleResultID("mesh output limits are zero");
+
+			auto arrayVariable = [&](SPIRV::ResultID element, uint32_t count) {
+				auto elementInfo = *builder.reverseLookupType(element);
+				SPIRV::Type arrayType(SPIRV::Type::ArrayTag {}, element, count,
+					allocationSize(elementInfo) * count, elementInfo.alignment);
+				arrayType.layoutFree = true;
+				auto array = builder.declareType(arrayType);
+				auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::Output, array, 8));
+				auto variable = builder.addGlobalVariable(pointer, SPIRV::StorageClass::Output);
+				builder.referenceGlobalVariable(variable);
+				return variable;
+			};
+			meshPositionVariable = arrayVariable(vec4Type, meshMaxVertices);
+			builder.addDecoration(meshPositionVariable, SPIRV::Decoration { SPIRV::DecorationType::Builtin,
+				{ static_cast<uint32_t>(SPIRV::BuiltinID::Position) } });
+
+			auto topology = llvmMDStringToStringView(info[5]);
+			SPIRV::BuiltinID indicesBuiltin;
+			SPIRV::ExecutionMode topologyMode;
+			if (topology == "air.point") {
+				meshIndicesPerPrimitive = 1;
+				indicesBuiltin = SPIRV::BuiltinID::PrimitivePointIndicesEXT;
+				topologyMode = SPIRV::ExecutionMode::OutputPoints;
+			} else if (topology == "air.line") {
+				meshIndicesPerPrimitive = 2;
+				indicesBuiltin = SPIRV::BuiltinID::PrimitiveLineIndicesEXT;
+				topologyMode = SPIRV::ExecutionMode::OutputLinesEXT;
+			} else if (topology == "air.triangle") {
+				meshIndicesPerPrimitive = 3;
+				indicesBuiltin = SPIRV::BuiltinID::PrimitiveTriangleIndicesEXT;
+				topologyMode = SPIRV::ExecutionMode::OutputTrianglesEXT;
+			} else {
+				throw ImpossibleResultID("unknown mesh topology " + std::string(topology));
+			}
+			auto indexElement = meshIndicesPerPrimitive == 1 ? u32Type
+				: builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, meshIndicesPerPrimitive, u32Type));
+			meshPrimitiveIndexElementType = indexElement;
+			meshPrimitiveIndicesVariable = arrayVariable(indexElement, meshMaxPrimitives);
+			builder.addDecoration(meshPrimitiveIndicesVariable, SPIRV::Decoration { SPIRV::DecorationType::Builtin,
+				{ static_cast<uint32_t>(indicesBuiltin) } });
+			SPIRV::Type indicesStagingType(SPIRV::Type::ArrayTag {}, u32Type,
+				meshMaxPrimitives * meshIndicesPerPrimitive,
+				meshMaxPrimitives * meshIndicesPerPrimitive * sizeof(uint32_t), alignof(uint32_t));
+			indicesStagingType.layoutFree = true;
+			auto indicesStagingArray = builder.declareType(indicesStagingType);
+			auto indicesStagingPointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+				SPIRV::StorageClass::Workgroup, indicesStagingArray, 8));
+			meshPrimitiveIndicesStagingVariable = builder.addGlobalVariable(indicesStagingPointer,
+				SPIRV::StorageClass::Workgroup);
+			builder.referenceGlobalVariable(meshPrimitiveIndicesStagingVariable);
+			funcInfo.meshSharedMemoryLength = meshMaxPrimitives * (meshIndicesPerPrimitive + 1) * sizeof(uint32_t);
+
+			auto primitiveCountPointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+				SPIRV::StorageClass::Workgroup, u32Type, 8));
+			meshPrimitiveCountVariable = builder.addGlobalVariable(primitiveCountPointer, SPIRV::StorageClass::Workgroup);
+			builder.referenceGlobalVariable(meshPrimitiveCountVariable);
+			SPIRV::Type cullStagingType(SPIRV::Type::ArrayTag {}, u32Type, meshMaxPrimitives,
+				meshMaxPrimitives * sizeof(uint32_t), alignof(uint32_t));
+			cullStagingType.layoutFree = true;
+			auto cullStagingArray = builder.declareType(cullStagingType);
+			auto cullStagingPointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+				SPIRV::StorageClass::Workgroup, cullStagingArray, 8));
+			meshCullStagingVariable = builder.addGlobalVariable(cullStagingPointer, SPIRV::StorageClass::Workgroup);
+			builder.referenceGlobalVariable(meshCullStagingVariable);
+			auto boolType = builder.declareType(SPIRV::Type(SPIRV::Type::BooleanTag {}));
+			auto first = builder.encodeOp(SPIRV::Opcode::IEqual, boolType, {
+				computeInput(SPIRV::BuiltinID::LocalInvocationIndex, u32Type), builder.declareConstantScalar<uint32_t>(0),
+			});
+			auto initialize = builder.reserveResultID();
+			auto initialized = builder.reserveResultID();
+			builder.encodeSelectionMerge(initialized);
+			builder.encodeBranchConditional(first, initialize, initialized);
+			builder.insertLabel(initialize);
+			builder.encodeStore(meshPrimitiveCountVariable, builder.declareConstantScalar<uint32_t>(0));
+			builder.encodeStore(meshCullStagingVariable, builder.declareNullValue(cullStagingArray));
+			builder.encodeStore(meshPrimitiveIndicesStagingVariable, builder.declareNullValue(indicesStagingArray));
+			builder.encodeBranch(initialized);
+			builder.insertLabel(initialized);
+			builder.encodeOpWithoutResult(SPIRV::Opcode::ControlBarrier, {
+				builder.declareConstantScalar<uint32_t>(2), builder.declareConstantScalar<uint32_t>(2),
+				builder.declareConstantScalar<uint32_t>(0x108),
+			});
+
+			builder.addExecutionMode(funcID.id, { SPIRV::ExecutionMode::OutputVertices, false, { meshMaxVertices } });
+			builder.addExecutionMode(funcID.id, { SPIRV::ExecutionMode::OutputPrimitivesEXT, false, { meshMaxPrimitives } });
+			builder.addExecutionMode(funcID.id, { topologyMode, false, {} });
+
+			auto declareCullVariable = [&]() {
+				auto boolType = builder.declareType(SPIRV::Type(SPIRV::Type::BooleanTag {}));
+				SPIRV::Type blockType(SPIRV::Type::StructureTag {}, {
+					SPIRV::Type::Member { boolType, 0, {
+						SPIRV::Decoration { SPIRV::DecorationType::Builtin,
+							{ static_cast<uint32_t>(SPIRV::BuiltinID::CullPrimitiveEXT) } },
+						SPIRV::Decoration { SPIRV::DecorationType::PerPrimitiveEXT },
+					} },
+				}, 1, 1);
+				blockType.layoutFree = true;
+				auto block = builder.declareType(blockType);
+				builder.addDecoration(block, SPIRV::Decoration { SPIRV::DecorationType::Block });
+				return arrayVariable(block, meshMaxPrimitives);
+			};
+			uint32_t nextPrimitiveLocation = 0;
+			auto declareFields = [&](LLVMValueRef list, bool primitive) {
+				std::vector<LLVMValueRef> fields(DynamicLLVM::LLVMGetMDNodeNumOperands(list));
+				DynamicLLVM::LLVMGetMDNodeOperands(list, fields.data());
+				for (auto descriptor: fields) {
+					std::vector<LLVMValueRef> field(DynamicLLVM::LLVMGetMDNodeNumOperands(descriptor));
+					DynamicLLVM::LLVMGetMDNodeOperands(descriptor, field.data());
+					if (field.empty() || !field[0] || !DynamicLLVM::LLVMIsAMDString(field[0])) continue;
+					auto kind = llvmMDStringToStringView(field[0]);
+					if (kind == "air.position") continue;
+					SPIRV::ResultID variable = SPIRV::ResultIDInvalid;
+					SPIRV::BuiltinID builtin {};
+					bool isBuiltin = true;
+					if (kind == "air.primitive_culled") {
+						variable = declareCullVariable();
+						meshCullVariable = variable;
+						meshHasCullOutput = true;
+						isBuiltin = false;
+					} else if (kind == "air.render_target_array_index" || kind == "air.viewport_array_index" || kind == "air.primitive_id") {
+						variable = arrayVariable(u32Type, meshMaxPrimitives);
+						builtin = kind == "air.render_target_array_index" ? SPIRV::BuiltinID::Layer
+							: kind == "air.viewport_array_index" ? SPIRV::BuiltinID::ViewportIndex : SPIRV::BuiltinID::PrimitiveId;
+						(kind == "air.render_target_array_index" ? meshLayerVariable
+							: kind == "air.viewport_array_index" ? meshViewportVariable : meshPrimitiveIdVariable) = variable;
+					} else if (kind == "air.mesh_vertex_data" || kind == "air.mesh_primitive_data") {
+						if (field.size() < 2 || !DynamicLLVM::LLVMIsAConstantInt(field[1])) throw ImpossibleResultID("mesh output has no location");
+						auto typeNode = findAIMDValue(descriptor, "air.arg_type_name");
+						if (!typeNode) throw ImpossibleResultID("mesh output has no type");
+						auto type = spirvTypeForAIRTypeName(builder, _module.get(), llvmMDStringToStringView(typeNode));
+						uint32_t location = DynamicLLVM::LLVMConstIntGetZExtValue(field[1]);
+						uint32_t outputLocation = primitive ? nextPrimitiveLocation : location;
+						variable = arrayVariable(type, primitive ? meshMaxPrimitives : meshMaxVertices);
+						builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::Location, { outputLocation } });
+						(primitive ? meshPrimitiveVariables : meshVertexVariables)[location] = variable;
+						auto typeInfo = *builder.reverseLookupType(type);
+						uint32_t locationCount = typeInfo.backingType == SPIRV::Type::BackingType::Matrix
+							? static_cast<uint32_t>(typeInfo.entryCount) : 1;
+						if (primitive) nextPrimitiveLocation += locationCount;
+						else nextPrimitiveLocation = std::max(nextPrimitiveLocation, location + locationCount);
+						isBuiltin = false;
+						std::string varyingName, varyingType;
+						if (airGeneratedVarying(descriptor, varyingName, varyingType)) {
+							funcInfo.stageInterface.push_back({ varyingName, varyingType, outputLocation, primitive });
+						}
+					} else {
+						throw ImpossibleResultID("unsupported mesh output " + std::string(kind));
+					}
+					if (isBuiltin) builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::Builtin,
+						{ static_cast<uint32_t>(builtin) } });
+					// CullPrimitiveEXT is a member of a built-in block, so its member already carries PerPrimitiveEXT.
+					if (primitive && kind != "air.primitive_culled") {
+						builder.addDecoration(variable, SPIRV::Decoration { SPIRV::DecorationType::PerPrimitiveEXT });
+					}
+				}
+			};
+			declareFields(info[1], false);
+			declareFields(info[2], true);
+			if (meshCullVariable == SPIRV::ResultIDInvalid) {
+				meshCullVariable = declareCullVariable();
+			}
+
+			// Vulkan makes every mesh output written before OpSetMeshOutputsEXT undefined. Metal lets the
+			// primitive count be set after the other outputs, so expose the declared maxima first and cull
+			// the primitives past Metal's final count at the common exit.
+			builder.encodeOpWithoutResult(SPIRV::Opcode::SetMeshOutputsEXT, {
+				builder.declareConstantScalar<uint32_t>(meshMaxVertices),
+				builder.declareConstantScalar<uint32_t>(meshMaxPrimitives),
+			});
+		}
 	}
 
 	// TODO: inspect the output of some more compiled shaders; the current code is only valid for
@@ -9144,7 +9436,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			stageInterfacePositional = true;
 			return;
 		}
-		funcInfo.stageInterface.push_back({ name, type, location });
+		funcInfo.stageInterface.push_back({ name, type, location, false });
 	};
 
 	if (DynamicLLVM::LLVMGetTypeKind(funcRetType) == LLVMStructTypeKind) {
@@ -9746,6 +10038,45 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			_parameterIDs.push_back(value);
 			builder.associateExistingResultID(value, llparamVal);
 			builder.setResultType(value, type);
+		} else if (kind == "air.mesh" || kind == "air.mesh_grid_properties") {
+			// These opaque handles are consumed by mesh AIR intrinsics, not by ordinary pointer operations.
+			_parameterIDs.push_back(SPIRV::ResultIDInvalid);
+		} else if (kind == "air.payload") {
+			if (funcInfo.type != FunctionType::Object && funcInfo.type != FunctionType::Mesh) {
+				throw ImpossibleResultID("air.payload is not an object or mesh argument");
+			}
+			if (taskPayloadVariable != SPIRV::ResultIDInvalid) {
+				throw ImpossibleResultID("an object or mesh function has more than one payload");
+			}
+			LayoutFreeScope layoutFree(true);
+			auto parameterType = funcParamTypes[i];
+			if (DynamicLLVM::LLVMGetTypeKind(parameterType) != LLVMPointerTypeKind) {
+				throw ImpossibleResultID("air.payload is not a pointer");
+			}
+			LLVMTypeRef payloadLLVMType = declaredElementType(_module.get(), parameterOperand);
+			for (auto use = DynamicLLVM::LLVMGetFirstUse(llparam); !payloadLLVMType && use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+				auto user = DynamicLLVM::LLVMGetUser(use);
+				if (DynamicLLVM::LLVMGetValueKind(user) == LLVMInstructionValueKind
+					&& DynamicLLVM::LLVMGetInstructionOpcode(user) == LLVMGetElementPtr) {
+					payloadLLVMType = DynamicLLVM::LLVMGetGEPSourceElementType(user);
+					break;
+				}
+			}
+			if (!payloadLLVMType) throw ImpossibleResultID("air.payload has no recoverable pointee type");
+			auto payloadType = llvmTypeToSPIRVType(builder, payloadLLVMType, true);
+			auto pointerType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+				SPIRV::StorageClass::TaskPayloadWorkgroupEXT, payloadType, 8));
+			taskPayloadVariable = builder.addGlobalVariable(pointerType, SPIRV::StorageClass::TaskPayloadWorkgroupEXT);
+			builder.referenceGlobalVariable(taskPayloadVariable);
+			_parameterIDs.push_back(taskPayloadVariable);
+			builder.associateExistingResultID(taskPayloadVariable, llparamVal);
+			builder.setResultType(taskPayloadVariable, pointerType);
+			if (auto size = findAIMDValue(parameterOperand, "air.arg_type_size"); size && DynamicLLVM::LLVMIsAConstantInt(size)) {
+				funcInfo.payloadMemoryLength = DynamicLLVM::LLVMConstIntGetZExtValue(size);
+			}
+			if (auto alignment = findAIMDValue(parameterOperand, "air.arg_type_align_size"); alignment && DynamicLLVM::LLVMIsAConstantInt(alignment)) {
+				funcInfo.payloadMemoryAlignment = DynamicLLVM::LLVMConstIntGetZExtValue(alignment);
+			}
 		} else if (kind == "air.vertex_id") {
 			_vertexIDInputIndex = i;
 			auto parameterType = DynamicLLVM::LLVMTypeOf(llparam);
@@ -10863,7 +11194,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 	// Whether the texture bound to the texture argument `texture` is an sRGB one that is written through a UNORM view: its
 	// bit in the per-draw texture flags (see FunctionInfo::textureFlags), which are declared here on their first use.
-	// The two stages of a render pipeline have ranges of their own. ResultIDInvalid for a texture that is not an
+	// Each render stage has its own range. ResultIDInvalid for a texture that is not an
 	// argument (one from the resource heap), which has no bit.
 	SPIRV::ResultID textureFlagsVar = SPIRV::ResultIDInvalid;
 	auto srgbWriteFlag = [&](LLVMValueRef value, SPIRV::ResultID texture) {
@@ -10878,7 +11209,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		auto maskType = builder.declareType(SPIRV::Type(SPIRV::Type::VectorTag {}, 4, u32));
 		if (textureFlagsVar == SPIRV::ResultIDInvalid) {
 			constexpr uint32_t maskSize = 16;
-			const uint32_t base = funcInfo.type == FunctionType::Fragment ? 2 * maskSize : 0;
+			const uint32_t base = funcInfo.type == FunctionType::Fragment ? 2 * maskSize
+				: funcInfo.type == FunctionType::Object ? 4 * maskSize
+				: funcInfo.type == FunctionType::Mesh ? 6 * maskSize : 0;
 			// the decoration also keeps this type apart from any structure of the function that has the same members
 			const std::unordered_set<SPIRV::Decoration> readOnly { SPIRV::Decoration { SPIRV::DecorationType::NonWritable, {} } };
 			auto blockType = builder.declareType(SPIRV::Type(SPIRV::Type::StructureTag {}, {
@@ -10919,6 +11252,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		builder.endFunction();
 		return;
 	}
+
+	const bool meshStage = funcInfo.type == FunctionType::Object || funcInfo.type == FunctionType::Mesh;
+	const auto meshExitLabel = meshStage ? builder.reserveResultID() : SPIRV::ResultIDInvalid;
 
 	// assign an ID to each block
 	bool isFirst = true;
@@ -11058,6 +11394,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		auto merge = nearest(postDominators[i], postDominators, [&](LLVMBasicBlockRef candidate) { return candidate != bb; });
 		if (merge) {
 			cfgInfos[blockID(bb)] = CFGInfo { CFGType::Selection, blockID(merge) };
+		} else if (meshStage) {
+			// Object and mesh invocations converge here before their required uniform terminal operation.
+			cfgInfos[blockID(bb)] = CFGInfo { CFGType::Selection, meshExitLabel };
 		}
 	}
 
@@ -11756,6 +12095,22 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						throw ImpossibleResultID("call of " + std::string(name) + ": " + error.what());
 					}
 
+					auto meshIndex = [&](LLVMValueRef value) {
+						auto result = llvmValueToResultID(builder, value);
+						auto valueType = DynamicLLVM::LLVMTypeOf(value);
+						if (DynamicLLVM::LLVMGetTypeKind(valueType) != LLVMIntegerTypeKind) {
+							throw ImpossibleResultID("mesh index is not an integer");
+						}
+						if (DynamicLLVM::LLVMGetIntTypeWidth(valueType) == 32) return builder.encodeBitcast(u32Type, result);
+						return builder.encodeUConvert(u32Type, result);
+					};
+					auto meshOutputElement = [&](SPIRV::ResultID variable, SPIRV::ResultID elementType,
+						std::vector<SPIRV::ResultID> indices) {
+						auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+							SPIRV::StorageClass::Output, elementType, 8));
+						return builder.encodeAccessChain(pointer, variable, indices);
+					};
+
 					if (name == "_Z2CP.MTL_CONTROL_POINT_FN") {
 						if (!postTessellationVertex || patchControlPointInputs.empty()) {
 							throw ImpossibleResultID("control-point intrinsic is outside a patch function");
@@ -11800,6 +12155,83 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						&& DynamicLLVM::LLVMGetValueKind(DynamicLLVM::LLVMGetOperand(inst, 0)) == LLVMConstantAggregateZeroValueKind) {
 						// Zero is represented by zero in every channel of the public R11G11B10 floating-point format.
 						resID = integerConstantOfType(builder, type, 0);
+					} else if (name == "air.set_threadgroups_per_grid_mesh_properties") {
+						if (funcInfo.type != FunctionType::Object || objectGridVariable == SPIRV::ResultIDInvalid) {
+							throw ImpossibleResultID("mesh grid size is set outside an object function");
+						}
+						auto grid = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 1));
+						auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+							SPIRV::StorageClass::Workgroup, u32Type, 8));
+						for (uint32_t component = 0; component < 3; ++component) {
+							auto value = builder.encodeCompositeExtract(intType, grid, { component });
+							builder.encodeStore(builder.encodeAccessChain(pointer, objectGridVariable,
+								{ builder.declareConstantScalar<uint32_t>(component) }), builder.encodeBitcast(u32Type, value));
+						}
+					} else if (name == "air.set_position_mesh") {
+						auto index = meshIndex(DynamicLLVM::LLVMGetOperand(inst, 1));
+						auto pointer = meshOutputElement(meshPositionVariable, vec4Type, { index });
+						builder.encodeStore(pointer, llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 2)));
+					} else if (name.rfind("air.set_vertex_data_mesh.", 0) == 0) {
+						auto locationValue = DynamicLLVM::LLVMGetOperand(inst, 1);
+						if (!DynamicLLVM::LLVMIsAConstantInt(locationValue)) throw ImpossibleResultID("mesh vertex output has a dynamic location");
+						auto found = meshVertexVariables.find(DynamicLLVM::LLVMConstIntGetZExtValue(locationValue));
+						if (found == meshVertexVariables.end()) throw ImpossibleResultID("mesh vertex output has an unknown location");
+						auto value = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 3));
+						auto valueType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(inst, 3)));
+						builder.encodeStore(meshOutputElement(found->second, valueType,
+							{ meshIndex(DynamicLLVM::LLVMGetOperand(inst, 2)) }), value);
+					} else if (name.rfind("air.set_primitive_data_mesh.", 0) == 0) {
+						auto locationValue = DynamicLLVM::LLVMGetOperand(inst, 1);
+						if (!DynamicLLVM::LLVMIsAConstantInt(locationValue)) throw ImpossibleResultID("mesh primitive output has a dynamic location");
+						auto found = meshPrimitiveVariables.find(DynamicLLVM::LLVMConstIntGetZExtValue(locationValue));
+						if (found == meshPrimitiveVariables.end()) throw ImpossibleResultID("mesh primitive output has an unknown location");
+						auto value = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 3));
+						auto valueType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(inst, 3)));
+						builder.encodeStore(meshOutputElement(found->second, valueType,
+							{ meshIndex(DynamicLLVM::LLVMGetOperand(inst, 2)) }), value);
+					} else if (name == "air.set_primitive_culled_mesh") {
+						auto value = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 2));
+						auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+							SPIRV::StorageClass::Workgroup, u32Type, 8));
+						builder.encodeStore(builder.encodeAccessChain(pointer, meshCullStagingVariable,
+							{ meshIndex(DynamicLLVM::LLVMGetOperand(inst, 1)) }),
+							builder.encodeOp(SPIRV::Opcode::Select, u32Type, { value,
+								builder.declareConstantScalar<uint32_t>(1), builder.declareConstantScalar<uint32_t>(0) }));
+					} else if (name.rfind("air.set_render_target_array_index_mesh.", 0) == 0 || name.rfind("air.set_viewport_array_index_mesh.", 0) == 0
+						|| name == "air.set_primitive_id_mesh") {
+						auto variable = name.rfind("air.set_render_target_array_index_mesh.", 0) == 0 ? meshLayerVariable
+							: name.rfind("air.set_viewport_array_index_mesh.", 0) == 0 ? meshViewportVariable : meshPrimitiveIdVariable;
+						auto value = meshIndex(DynamicLLVM::LLVMGetOperand(inst, 2));
+						builder.encodeStore(meshOutputElement(variable, u32Type,
+							{ meshIndex(DynamicLLVM::LLVMGetOperand(inst, 1)) }), value);
+					} else if (name == "air.set_index_mesh") {
+						auto linear = meshIndex(DynamicLLVM::LLVMGetOperand(inst, 1));
+						auto value = meshIndex(DynamicLLVM::LLVMGetOperand(inst, 2));
+						auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+							SPIRV::StorageClass::Workgroup, u32Type, 8));
+						builder.encodeStore(builder.encodeAccessChain(pointer,
+							meshPrimitiveIndicesStagingVariable, { linear }), value);
+					} else if (name.rfind("air.set_indices_mesh.", 0) == 0) {
+						auto first = meshIndex(DynamicLLVM::LLVMGetOperand(inst, 1));
+						auto llvmValue = DynamicLLVM::LLVMGetOperand(inst, 2);
+						auto llvmType = DynamicLLVM::LLVMTypeOf(llvmValue);
+						if (DynamicLLVM::LLVMGetTypeKind(llvmType) != LLVMVectorTypeKind) {
+							throw ImpossibleResultID("mesh indices are not a vector");
+						}
+						auto value = llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 2));
+						auto sourceElementType = llvmTypeToSPIRVType(builder, DynamicLLVM::LLVMGetElementType(llvmType));
+						for (uint32_t component = 0; component < DynamicLLVM::LLVMGetVectorSize(llvmType); ++component) {
+							auto linear = component == 0 ? first : builder.encodeArithBinop(SPIRV::Opcode::IAdd, u32Type,
+								first, builder.declareConstantScalar<uint32_t>(component));
+							auto element = builder.encodeCompositeExtract(sourceElementType, value, { component });
+							element = builder.encodeUConvert(u32Type, element);
+							auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+								SPIRV::StorageClass::Workgroup, u32Type, 8));
+							builder.encodeStore(builder.encodeAccessChain(pointer,
+								meshPrimitiveIndicesStagingVariable, { linear }), element);
+						}
+					} else if (name == "air.set_primitive_count_mesh") {
+						builder.encodeStore(meshPrimitiveCountVariable, meshIndex(DynamicLLVM::LLVMGetOperand(inst, 1)));
 					} else if (name == "air.is_function_constant_defined") {
 						// the argument is the constant's variable, possibly through a pointer cast
 						auto constant = DynamicLLVM::LLVMGetOperand(inst, 0);
@@ -12466,7 +12898,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						}
 					}
 
-					builder.encodeReturn();
+					if (meshStage) builder.encodeBranch(meshExitLabel);
+					else builder.encodeReturn();
 				} break;
 
 				case LLVMFCmp: {
@@ -12691,6 +13124,106 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 				default:
 					throw std::runtime_error("Unhandled instruction opcode: " + std::to_string(opcode));
 			}
+		}
+	}
+
+	if (meshStage) {
+		builder.insertLabel(meshExitLabel);
+		builder.encodeOpWithoutResult(SPIRV::Opcode::ControlBarrier, {
+			builder.declareConstantScalar<uint32_t>(2), builder.declareConstantScalar<uint32_t>(2),
+			builder.declareConstantScalar<uint32_t>(0x108),
+		});
+		if (funcInfo.type == FunctionType::Object) {
+			auto pointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+				SPIRV::StorageClass::Workgroup, u32Type, 8));
+			std::vector<SPIRV::ResultID> operands;
+			for (uint32_t component = 0; component < 3; ++component) {
+				auto element = builder.encodeAccessChain(pointer, objectGridVariable,
+					{ builder.declareConstantScalar<uint32_t>(component) });
+				operands.push_back(builder.encodeLoad(u32Type, element));
+			}
+			if (taskPayloadVariable != SPIRV::ResultIDInvalid) operands.push_back(taskPayloadVariable);
+			builder.encodeOpWithoutResult(SPIRV::Opcode::EmitMeshTasksEXT, operands);
+		} else {
+			auto boolType = builder.declareType(SPIRV::Type(SPIRV::Type::BooleanTag {}));
+			auto first = builder.encodeOp(SPIRV::Opcode::IEqual, boolType, {
+				computeInput(SPIRV::BuiltinID::LocalInvocationIndex, u32Type), builder.declareConstantScalar<uint32_t>(0),
+			});
+			auto writePrimitives = builder.reserveResultID();
+			auto returnLabel = builder.reserveResultID();
+			builder.encodeSelectionMerge(returnLabel);
+			builder.encodeBranchConditional(first, writePrimitives, returnLabel);
+			builder.insertLabel(writePrimitives);
+			auto count = builder.encodeLoad(u32Type, meshPrimitiveCountVariable);
+			auto stagedIndexPointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+				SPIRV::StorageClass::Workgroup, u32Type, 8));
+			auto outputIndexPointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+				SPIRV::StorageClass::Output, meshPrimitiveIndexElementType, 8));
+			auto boolPointer = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+				SPIRV::StorageClass::Output, boolType, 8));
+			auto writePrimitive = [&](SPIRV::ResultID index, auto linearIndex) {
+				std::vector<SPIRV::ResultID> components;
+				for (uint32_t component = 0; component < meshIndicesPerPrimitive; ++component) {
+					components.push_back(builder.encodeLoad(u32Type, builder.encodeAccessChain(stagedIndexPointer,
+						meshPrimitiveIndicesStagingVariable, { linearIndex(component) })));
+				}
+				auto value = meshIndicesPerPrimitive == 1 ? components.front()
+					: builder.encodeOp(SPIRV::Opcode::CompositeConstruct,
+						meshPrimitiveIndexElementType, components);
+				// GLSL_EXT_mesh_shader: the indices of a primitive are written as a whole, never by component. Metal sets them one at a time.
+				builder.encodeStore(builder.encodeAccessChain(outputIndexPointer, meshPrimitiveIndicesVariable, { index }), value);
+				auto beyond = builder.encodeOp(SPIRV::Opcode::UGreaterThanEqual, boolType, { index, count });
+				auto pointer = builder.encodeAccessChain(boolPointer, meshCullVariable,
+					{ index, builder.declareConstantScalar<uint32_t>(0) });
+				if (meshHasCullOutput) {
+					auto staged = builder.encodeLoad(u32Type, builder.encodeAccessChain(stagedIndexPointer,
+						meshCullStagingVariable, { index }));
+					auto existing = builder.encodeOp(SPIRV::Opcode::INotEqual, boolType,
+						{ staged, builder.declareConstantScalar<uint32_t>(0) });
+					beyond = builder.encodeOp(SPIRV::Opcode::Select, boolType,
+						{ beyond, builder.declareConstantScalar<bool>(true), existing });
+				}
+				builder.encodeStore(pointer, beyond);
+			};
+			if (meshMaxPrimitives <= 16 / meshIndicesPerPrimitive) {
+				for (uint32_t primitive = 0; primitive < meshMaxPrimitives; ++primitive) {
+					writePrimitive(builder.declareConstantScalar<uint32_t>(primitive), [&](uint32_t component) {
+						return builder.declareConstantScalar<uint32_t>(primitive * meshIndicesPerPrimitive + component);
+					});
+				}
+			} else {
+				auto counter = builder.addFunctionVariable(builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {},
+					SPIRV::StorageClass::Function, u32Type, 8)));
+				auto header = builder.reserveResultID();
+				auto body = builder.reserveResultID();
+				auto advance = builder.reserveResultID();
+				auto merge = builder.reserveResultID();
+				builder.encodeStore(counter, builder.declareConstantScalar<uint32_t>(0));
+				builder.encodeBranch(header);
+				builder.insertLabel(header);
+				auto index = builder.encodeLoad(u32Type, counter);
+				auto more = builder.encodeOp(SPIRV::Opcode::ULessThan, boolType,
+					{ index, builder.declareConstantScalar<uint32_t>(meshMaxPrimitives) });
+				builder.encodeLoopMerge(merge, advance);
+				builder.encodeBranchConditional(more, body, merge);
+				builder.insertLabel(body);
+				auto base = meshIndicesPerPrimitive == 1 ? index : builder.encodeArithBinop(SPIRV::Opcode::IMul, u32Type,
+					index, builder.declareConstantScalar<uint32_t>(meshIndicesPerPrimitive));
+				writePrimitive(index, [&](uint32_t component) {
+					return component == 0 ? base : builder.encodeArithBinop(SPIRV::Opcode::IAdd, u32Type,
+						base, builder.declareConstantScalar<uint32_t>(component));
+				});
+				builder.encodeBranch(advance);
+				builder.insertLabel(advance);
+				auto next = builder.encodeArithBinop(SPIRV::Opcode::IAdd, u32Type,
+					index, builder.declareConstantScalar<uint32_t>(1));
+				builder.encodeStore(counter, next);
+				builder.encodeBranch(header);
+				builder.insertLabel(merge);
+			}
+			builder.encodeBranch(returnLabel);
+			builder.insertLabel(returnLabel);
+			builder.encodeReturn();
 		}
 	}
 
@@ -12962,7 +13495,8 @@ std::vector<FunctionListEntry> readFunctionList(const void* data, size_t size) {
 
 bool isEntryFunction(Iridium::AIR::Function::Type type) {
 	using Type = Iridium::AIR::Function::Type;
-	return type == Type::Vertex || type == Type::Fragment || type == Type::Kernel;
+	return type == Type::Vertex || type == Type::Fragment || type == Type::Kernel
+		|| type == Type::Mesh || type == Type::Object;
 }
 
 }
@@ -12978,9 +13512,9 @@ bool Iridium::inspect(const void* inputData, size_t inputSize, LibraryInfo& info
 	}
 }
 
-// Only vertex, fragment and kernel functions are entry points. The others (visible functions, among them) are linked
+// Graphics, mesh and kernel functions are entry points. The others (visible functions, among them) are linked
 // into the entry functions that call them, so they are known before any entry function is made.
-Iridium::AIR::Library::Library(const void* data, size_t size) {
+Iridium::AIR::Library::Library(const void* data, size_t size, const std::string* entryName) {
 	auto contents = readMetalLibrary(data, size);
 	auto& entries = contents.functions;
 	_link.imports.insert(contents.info.imports.begin(), contents.info.imports.end());
@@ -12992,15 +13526,16 @@ Iridium::AIR::Library::Library(const void* data, size_t size) {
 			throw std::runtime_error("Function " + entry.name + " has no bitcode");
 		}
 		_link.linkable.try_emplace(entry.name, LinkableFunction { static_cast<uint8_t>(entry.type), entry.bitcode, entry.bitcodeSize });
-		if (entry.type == Function::Type::Visible) {
+		if (!entryName && entry.type == Function::Type::Visible) {
 			_outputInfo.functionInfos[entry.name].type = FunctionType::Visible;
 		}
 	}
 	for (auto& entry: entries) {
-		if (isEntryFunction(entry.type)) {
+		if (isEntryFunction(entry.type) && (!entryName || entry.name == *entryName)) {
 			_functions.try_emplace(entry.name, entry.type, entry.name, entry.bitcode, entry.bitcodeSize, &_link);
 		}
 	}
+	if (entryName && _functions.empty()) throw std::runtime_error("The library has no entry function " + *entryName);
 };
 
 Iridium::AIR::Library::Library(const void* data, size_t size, const std::string& entryName, const std::vector<LinkedFunction>& linked) {

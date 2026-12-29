@@ -27,6 +27,8 @@ bool known(Iridium::FunctionType value) {
 		case Iridium::FunctionType::Fragment:
 		case Iridium::FunctionType::Kernel:
 		case Iridium::FunctionType::Visible:
+		case Iridium::FunctionType::Mesh:
+		case Iridium::FunctionType::Object:
 		case Iridium::FunctionType::PostTessellationVertex:
 			return true;
 	}
@@ -331,10 +333,11 @@ void write(Writer& out, const Iridium::ArgumentBufferInfo& value) {
 }
 
 void write(Writer& out, const Iridium::FunctionInfo::StageInterfaceField& value) {
-	const auto& [name, type, location] = value;
+	const auto& [name, type, location, perPrimitive] = value;
 	out.string(name);
 	out.string(type);
 	out.u32(location);
+	out.boolean(perPrimitive);
 }
 
 void write(Writer& out, const Iridium::FunctionInfo::ThreadgroupArgumentInfo& value) {
@@ -358,6 +361,7 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 		baseInstancePatchLocation, implicitImageblock, fragmentImageblock, imageblock, tileAttachments,
 		functionConstants, bindings, embeddedSamplers, arguments, argumentBuffers,
 		stageInterface, threadgroupArguments, staticThreadgroupMemoryLength, maxTotalThreadsPerThreadgroup,
+		maxTotalThreadgroupsPerMeshGrid, payloadMemoryLength, payloadMemoryAlignment, meshSharedMemoryLength,
 		stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions,
 		callsThroughAddresses, usesResourceHeap, textureFlags] = value;
 	out.enumerator(type);
@@ -410,6 +414,10 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 	}
 	out.u64(staticThreadgroupMemoryLength);
 	out.u64(maxTotalThreadsPerThreadgroup);
+	out.u64(maxTotalThreadgroupsPerMeshGrid);
+	out.u64(payloadMemoryLength);
+	out.u64(payloadMemoryAlignment);
+	out.u64(meshSharedMemoryLength);
 	out.boolean(stageInRegionSpecializationIDs.has_value());
 	if (stageInRegionSpecializationIDs) {
 		for (auto id: *stageInRegionSpecializationIDs) {
@@ -458,12 +466,12 @@ constexpr size_t minFunctionConstantBytes = 4 + 1 + 8 + 4 + 4 + 4;
 constexpr size_t minBindingBytes = 1 + 8 + 8 + 1 + 8 + 1;
 constexpr size_t minEmbeddedSamplerBytes = 3 + 2 + 1 + 1 + 1 + 1 + 1 + 4 + 4;
 constexpr size_t minMemberBytes = 8 + 4 + 4;
-constexpr size_t minStageInterfaceFieldBytes = 4 + 4 + 4;
+constexpr size_t minStageInterfaceFieldBytes = 4 + 4 + 4 + 1;
 constexpr size_t minArgumentBytes = 1 + 8 + 4 + 4 + 8 + 8 + 4;
 constexpr size_t minArgumentBufferMemberBytes = 4 + 1 + 4 * 8 + 1 + 1 + 1;
 constexpr size_t minArgumentBufferBytes = 8 + 4 + 8 + 8 + 4;
 constexpr size_t minThreadgroupArgumentBytes = 8 + 4 + 8;
-constexpr size_t minFunctionBytes = 1 + 1 + 4 + 1 + 1 + 7 * 4 + 8 + 1 + 1 + 4 + 1 + 1 + 1;
+constexpr size_t minFunctionBytes = 2 + 4 + 6 + 8 * 4 + 6 * 8 + 2 + 4 + 3;
 
 void read(Reader& in, Iridium::FunctionConstantInfo& value) {
 	value.name = in.string();
@@ -515,6 +523,7 @@ void read(Reader& in, Iridium::FunctionInfo::StageInterfaceField& value) {
 	value.name = in.string();
 	value.type = in.string();
 	value.location = in.u32();
+	value.perPrimitive = in.boolean();
 }
 
 void read(Reader& in, Iridium::FunctionInfo::ThreadgroupArgumentInfo& value) {
@@ -614,6 +623,10 @@ void read(Reader& in, Iridium::FunctionInfo& value) {
 	readList(in, value.threadgroupArguments, minThreadgroupArgumentBytes);
 	value.staticThreadgroupMemoryLength = in.size();
 	value.maxTotalThreadsPerThreadgroup = in.size();
+	value.maxTotalThreadgroupsPerMeshGrid = in.size();
+	value.payloadMemoryLength = in.size();
+	value.payloadMemoryAlignment = in.size();
+	value.meshSharedMemoryLength = in.size();
 	if (in.boolean()) {
 		std::array<uint32_t, 6> ids;
 		for (auto& id: ids) {

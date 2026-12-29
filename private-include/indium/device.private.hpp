@@ -133,6 +133,8 @@ namespace Indium {
 		bool _shaderDrawParameters = false;
 		bool _shaderOutputLayer = false;
 		bool _shaderOutputViewportIndex = false;
+		bool _meshShader = false;
+		VkPhysicalDeviceMeshShaderPropertiesEXT _meshShaderProperties {};
 		bool _depthBounds = false;
 		bool _occlusionQueryPrecise = false;
 		bool _hostQueryReset = false;
@@ -188,6 +190,7 @@ namespace Indium {
 			FragmentShaderBarycentric             = 1 << 23,
 			FragmentShaderPixelInterlock          = 1 << 24,
 			FragmentShaderSampleInterlock         = 1 << 25,
+			MeshShader                           = 1 << 26,
 		};
 
 		friend inline Feature operator|(Feature lhs, Feature rhs) {
@@ -250,6 +253,7 @@ namespace Indium {
 		virtual std::shared_ptr<CommandQueue> newCommandQueue() override;
 		virtual std::shared_ptr<RenderPipelineState> newRenderPipelineState(const RenderPipelineDescriptor& descriptor) override;
 		virtual std::shared_ptr<RenderPipelineState> newTileRenderPipelineState(const TileRenderPipelineDescriptor& descriptor) override;
+		virtual std::shared_ptr<RenderPipelineState> newRenderPipelineState(const MeshRenderPipelineDescriptor& descriptor) override;
 		virtual std::shared_ptr<ComputePipelineState> newComputePipelineState(const ComputePipelineDescriptor& descriptor, PipelineOption options, std::shared_ptr<ComputePipelineReflection> reflection) override;
 		virtual std::shared_ptr<ComputePipelineState> newComputePipelineState(std::shared_ptr<Function> computeFunction, PipelineOption options = PipelineOption::None, std::shared_ptr<ComputePipelineReflection> reflection = nullptr) override;
 		virtual std::shared_ptr<Buffer> newBuffer(size_t length, ResourceOptions options) override;
@@ -418,6 +422,8 @@ namespace Indium {
 		bool shaderDrawParametersEnabled() const { return _shaderDrawParameters; }
 		bool shaderOutputLayerEnabled() const { return _shaderOutputLayer; }
 		bool shaderOutputViewportIndexEnabled() const { return _shaderOutputViewportIndex; }
+		bool meshShaderEnabled() const { return _meshShader; }
+		const VkPhysicalDeviceMeshShaderPropertiesEXT& meshShaderProperties() const { return _meshShaderProperties; }
 
 		/** Whether the depth bounds test is available (Vulkan's depthBounds, enabled when the device has it). */
 		bool depthBoundsEnabled() const { return _depthBounds; }

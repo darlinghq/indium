@@ -60,7 +60,7 @@ Indium::PrivateTileRenderPipelineState::PrivateTileRenderPipelineState(std::shar
 		}
 		throw std::invalid_argument("Per-sample tile imageblocks are not implemented");
 	}
-	const auto& capabilities = function->library()->capabilities();
+	const auto& capabilities = function->library()->capabilities(function->name());
 	if (capabilities.count(SpirvCapability::StorageImageReadWithoutFormat)) {
 		_storageRequirements |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
 	}

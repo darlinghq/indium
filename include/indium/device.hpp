@@ -21,6 +21,7 @@ namespace Indium {
 	class RenderPipelineState;
 	struct RenderPipelineDescriptor;
 	struct TileRenderPipelineDescriptor;
+	struct MeshRenderPipelineDescriptor;
 	class Buffer;
 	class Library;
 	class Texture;
@@ -213,6 +214,7 @@ namespace Indium {
 		virtual std::shared_ptr<CommandQueue> newCommandQueue() = 0;
 		virtual std::shared_ptr<RenderPipelineState> newRenderPipelineState(const RenderPipelineDescriptor& descriptor) = 0;
 		virtual std::shared_ptr<RenderPipelineState> newTileRenderPipelineState(const TileRenderPipelineDescriptor& descriptor) = 0;
+		virtual std::shared_ptr<RenderPipelineState> newRenderPipelineState(const MeshRenderPipelineDescriptor& descriptor) = 0;
 		virtual std::shared_ptr<ComputePipelineState> newComputePipelineState(const ComputePipelineDescriptor& descriptor, PipelineOption options, std::shared_ptr<ComputePipelineReflection> reflection) = 0;
 		virtual std::shared_ptr<ComputePipelineState> newComputePipelineState(std::shared_ptr<Function> computeFunction, PipelineOption options = PipelineOption::None, std::shared_ptr<ComputePipelineReflection> reflection = nullptr) = 0;
 		virtual std::shared_ptr<Buffer> newBuffer(size_t length, ResourceOptions options) = 0;

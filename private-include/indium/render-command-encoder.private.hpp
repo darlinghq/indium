@@ -9,9 +9,9 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <unordered_map>
 #include <variant>
 #include <vector>
-#include <unordered_map>
 
 namespace Indium {
 	class PrivateCommandBuffer;
@@ -60,9 +60,11 @@ namespace Indium {
 		size_t _tessellationFactorInstanceStride = 0;
 		float _tessellationFactorScale = 1.0f;
 		// one per stage; see saveFunctionResources()
-		std::array<SavedFunctionResources, 2> _savedFunctionResources;
+		std::array<SavedFunctionResources, 4> _savedFunctionResources;
 
-		std::array<FunctionResources, 2> _functionResources {};
+		// Vertex, fragment, object and mesh resources have independent Metal namespaces.
+		std::array<FunctionResources, 4> _functionResources {};
+		std::unordered_map<size_t, size_t> _objectThreadgroupMemoryLengths;
 		std::vector<std::shared_ptr<Buffer>> _keepAliveBuffers;
 		ScratchArena _scratch;
 
@@ -257,6 +259,31 @@ namespace Indium {
 		virtual void dispatchThreadsPerTile(Size threadsPerTile) override;
 		virtual size_t tileWidth() const override;
 		virtual size_t tileHeight() const override;
+		virtual void setObjectBytes(const void* bytes, size_t length, size_t index) override;
+		virtual void setObjectBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) override;
+		virtual void setObjectBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) override;
+		virtual void setObjectBufferOffset(size_t offset, size_t index) override;
+		virtual void setObjectSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) override;
+		virtual void setObjectSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) override;
+		virtual void setObjectSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) override;
+		virtual void setObjectSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) override;
+		virtual void setObjectTexture(const std::shared_ptr<Texture>& texture, size_t index) override;
+		virtual void setObjectTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) override;
+		virtual void setObjectThreadgroupMemoryLength(size_t length, size_t index) override;
+		virtual void setMeshBytes(const void* bytes, size_t length, size_t index) override;
+		virtual void setMeshBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) override;
+		virtual void setMeshBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) override;
+		virtual void setMeshBufferOffset(size_t offset, size_t index) override;
+		virtual void setMeshSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) override;
+		virtual void setMeshSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) override;
+		virtual void setMeshSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) override;
+		virtual void setMeshSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) override;
+		virtual void setMeshTexture(const std::shared_ptr<Texture>& texture, size_t index) override;
+		virtual void setMeshTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) override;
+		virtual void drawMeshThreadgroups(Size threadgroupsPerGrid, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) override;
+		virtual void drawMeshThreads(Size threadsPerGrid, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) override;
+		virtual void drawMeshThreadgroups(const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset,
+			Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) override;
 
 		virtual void useResource(std::shared_ptr<Resource> resource, ResourceUsage usage, RenderStages stages) override;
 		virtual void useResources(const std::vector<std::shared_ptr<Resource>>& resources, ResourceUsage usage, RenderStages stages) override;

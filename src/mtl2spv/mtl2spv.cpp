@@ -86,6 +86,10 @@ int main(int argc, char** argv) {
 				funcTypeCode = 'x';
 			} else if (it->second.type == Iridium::FunctionType::PostTessellationVertex) {
 				funcTypeCode = 't';
+			} else if (it->second.type == Iridium::FunctionType::Mesh) {
+				funcTypeCode = 'm';
+			} else if (it->second.type == Iridium::FunctionType::Object) {
+				funcTypeCode = 'o';
 			}
 
 			outFileJSON << "\t\t\"" << funcTypeCode << '@' << it->first << "\": {" << std::endl;

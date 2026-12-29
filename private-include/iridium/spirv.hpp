@@ -31,6 +31,8 @@ namespace Iridium {
 			TessellationEvaluation = 2,
 			Fragment = 4,
 			GLCompute = 5,
+			TaskEXT = 5364,
+			MeshEXT = 5365,
 		};
 
 		enum class DecorationType: uint32_t {
@@ -50,6 +52,7 @@ namespace Iridium {
 			Offset = 35,
 			NoContraction = 42,
 			InputAttachmentIndex = 43,
+			PerPrimitiveEXT = 5271,
 			NonUniform = 5300,
 		};
 
@@ -88,6 +91,10 @@ namespace Iridium {
 			FragStencilRefEXT = 5014,
 			BaryCoordKHR = 5286,
 			BaryCoordNoPerspKHR = 5287,
+			PrimitivePointIndicesEXT = 5294,
+			PrimitiveLineIndicesEXT = 5295,
+			PrimitiveTriangleIndicesEXT = 5296,
+			CullPrimitiveEXT = 5299,
 		};
 
 		enum class StorageClass: uint32_t {
@@ -100,6 +107,7 @@ namespace Iridium {
 			Function = 7,
 			PushConstant = 9,
 			StorageBuffer = 12,
+			TaskPayloadWorkgroupEXT = 5402,
 			PhysicalStorageBuffer = 5349,
 		};
 
@@ -145,6 +153,7 @@ namespace Iridium {
 			DrawParameters = 4427,
 			SampleMaskPostDepthCoverage = 4447,
 			StencilExportEXT = 5013,
+			MeshShadingEXT = 5283,
 			AtomicFloat32AddEXT = 6033,
 			FragmentBarycentricKHR = 5284,
 			FragmentShaderSampleInterlockEXT = 5363,
@@ -197,6 +206,10 @@ namespace Iridium {
 			Triangles = 22,
 			Quads = 24,
 			OutputVertices = 26,
+			OutputPoints = 27,
+			OutputLinesEXT = 5269,
+			OutputPrimitivesEXT = 5270,
+			OutputTrianglesEXT = 5298,
 			LocalSizeId = 38,
 			PostDepthCoverage = 4446,
 			StencilRefReplacingEXT = 5027,
@@ -709,6 +722,8 @@ namespace Iridium {
 			BeginInvocationInterlockEXT = 5364,
 			EndInvocationInterlockEXT = 5365,
 			DemoteToHelperInvocationEXT = 5380,
+			EmitMeshTasksEXT = 5294,
+			SetMeshOutputsEXT = 5295,
 		};
 
 		enum class GLSLOpcode: uint16_t {

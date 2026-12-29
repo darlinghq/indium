@@ -159,6 +159,34 @@ namespace Indium {
 		virtual size_t tileWidth() const { return 0; }
 		virtual size_t tileHeight() const { return 0; }
 
+		virtual void setObjectBytes(const void* bytes, size_t length, size_t index) = 0;
+		virtual void setObjectBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) = 0;
+		virtual void setObjectBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) = 0;
+		virtual void setObjectBufferOffset(size_t offset, size_t index) = 0;
+		virtual void setObjectSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) = 0;
+		virtual void setObjectSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) = 0;
+		virtual void setObjectSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) = 0;
+		virtual void setObjectSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) = 0;
+		virtual void setObjectTexture(const std::shared_ptr<Texture>& texture, size_t index) = 0;
+		virtual void setObjectTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) = 0;
+		virtual void setObjectThreadgroupMemoryLength(size_t length, size_t index) = 0;
+
+		virtual void setMeshBytes(const void* bytes, size_t length, size_t index) = 0;
+		virtual void setMeshBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) = 0;
+		virtual void setMeshBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) = 0;
+		virtual void setMeshBufferOffset(size_t offset, size_t index) = 0;
+		virtual void setMeshSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) = 0;
+		virtual void setMeshSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) = 0;
+		virtual void setMeshSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) = 0;
+		virtual void setMeshSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) = 0;
+		virtual void setMeshTexture(const std::shared_ptr<Texture>& texture, size_t index) = 0;
+		virtual void setMeshTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) = 0;
+
+		virtual void drawMeshThreadgroups(Size threadgroupsPerGrid, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) = 0;
+		virtual void drawMeshThreads(Size threadsPerGrid, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) = 0;
+		virtual void drawMeshThreadgroups(const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset,
+			Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) = 0;
+
 		virtual void useResource(std::shared_ptr<Resource> resource, ResourceUsage usage, RenderStages stages) = 0;
 		virtual void useResources(const std::vector<std::shared_ptr<Resource>>& resources, ResourceUsage usage, RenderStages stages) = 0;
 		virtual void useResource(std::shared_ptr<Resource> resource, ResourceUsage usage) = 0;

@@ -75,6 +75,32 @@ namespace Indium {
 		Size requiredThreadsPerThreadgroup { 0, 0, 0 };
 	};
 
+	struct MeshRenderPipelineDescriptor {
+		std::shared_ptr<Function> objectFunction;
+		std::shared_ptr<Function> meshFunction;
+		std::shared_ptr<Function> fragmentFunction;
+		size_t maxTotalThreadsPerObjectThreadgroup = 0;
+		size_t maxTotalThreadsPerMeshThreadgroup = 0;
+		bool objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = false;
+		bool meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = false;
+		size_t payloadMemoryLength = 0;
+		size_t maxTotalThreadgroupsPerMeshGrid = 0;
+		std::unordered_map<size_t, PipelineBufferDescriptor> objectBuffers;
+		std::unordered_map<size_t, PipelineBufferDescriptor> meshBuffers;
+		std::unordered_map<size_t, PipelineBufferDescriptor> fragmentBuffers;
+		std::vector<RenderPipelineColorAttachmentDescriptor> colorAttachments;
+		PixelFormat depthAttachmentPixelFormat = PixelFormat::Invalid;
+		PixelFormat stencilAttachmentPixelFormat = PixelFormat::Invalid;
+		size_t rasterSampleCount = 1;
+		bool alphaToCoverageEnabled = false;
+		bool alphaToOneEnabled = false;
+		bool rasterizationEnabled = true;
+		size_t maxVertexAmplificationCount = 1;
+		bool supportIndirectCommandBuffers = false;
+		Size requiredThreadsPerObjectThreadgroup {};
+		Size requiredThreadsPerMeshThreadgroup {};
+	};
+
 	class RenderPipelineState {
 	public:
 		virtual ~RenderPipelineState() = 0;
@@ -101,5 +127,8 @@ namespace Indium {
 		INDIUM_PROPERTY_READONLY(size_t, m, M,axTotalThreadsPerMeshThreadgroup);
 		INDIUM_PROPERTY_READONLY(size_t, o, O,bjectThreadExecutionWidth);
 		INDIUM_PROPERTY_READONLY(size_t, m, M,eshThreadExecutionWidth);
+		INDIUM_PROPERTY_READONLY(size_t, m, M,axTotalThreadgroupsPerMeshGrid);
+		INDIUM_PROPERTY_READONLY(Size, r, R,equiredThreadsPerObjectThreadgroup);
+		INDIUM_PROPERTY_READONLY(Size, r, R,equiredThreadsPerMeshThreadgroup);
 	};
 };

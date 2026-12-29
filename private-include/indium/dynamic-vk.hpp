@@ -113,6 +113,8 @@ namespace Indium {
 			_macro(vkCmdDrawIndexed) \
 			_macro(vkCmdDrawIndexedIndirect) \
 			_macro(vkCmdDrawIndirect) \
+			_macro(vkCmdDrawMeshTasksEXT) \
+			_macro(vkCmdDrawMeshTasksIndirectEXT) \
 			_macro(vkCmdEndQuery) \
 			_macro(vkCmdEndRenderPass) \
 			_macro(vkCmdWriteTimestamp) \

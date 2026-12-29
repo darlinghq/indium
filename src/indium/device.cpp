@@ -5,6 +5,7 @@
 #include <indium/device-order.private.hpp>
 
 #include <cctype>
+#include <cstdlib>
 #include <iostream>
 #include <iterator>
 #include <indium/instance.private.hpp>
@@ -227,6 +228,12 @@ namespace {
 				case Iridium::FunctionType::Visible:
 					functionInfo.functionType = Indium::FunctionType::Visible;
 					break;
+				case Iridium::FunctionType::Mesh:
+					functionInfo.functionType = Indium::FunctionType::Mesh;
+					break;
+				case Iridium::FunctionType::Object:
+					functionInfo.functionType = Indium::FunctionType::Object;
+					break;
 			}
 			functionInfo.patchType = static_cast<Indium::PatchType>(info.patchTopology);
 			functionInfo.patchControlPointCount = info.patchControlPointCount;
@@ -315,7 +322,8 @@ namespace {
 				}
 				if (distinct) {
 					for (const auto& field: info.stageInterface) {
-						functionInfo.stageInterface.push_back(Indium::StageInterfaceField { field.name, field.type, field.location });
+						functionInfo.stageInterface.push_back(Indium::StageInterfaceField {
+							field.name, field.type, field.location, field.perPrimitive });
 					}
 				}
 			}
@@ -336,6 +344,10 @@ namespace {
 			}
 
 			functionInfo.maxTotalThreadsPerThreadgroup = info.maxTotalThreadsPerThreadgroup;
+			functionInfo.maxTotalThreadgroupsPerMeshGrid = info.maxTotalThreadgroupsPerMeshGrid;
+			functionInfo.payloadMemoryLength = info.payloadMemoryLength;
+			functionInfo.payloadMemoryAlignment = info.payloadMemoryAlignment;
+			functionInfo.meshSharedMemoryLength = info.meshSharedMemoryLength;
 		}
 
 		return functionInfos;
@@ -347,6 +359,8 @@ namespace {
 			case Indium::FunctionType::PostTessellationVertex: return 2;
 			case Indium::FunctionType::Fragment: return 4;
 			case Indium::FunctionType::Kernel: return 5;
+			case Indium::FunctionType::Object: return 5364;
+			case Indium::FunctionType::Mesh: return 5365;
 			default: return std::numeric_limits<uint32_t>::max();
 		}
 	}
@@ -726,6 +740,28 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		}
 	}
 
+	if (std::any_of(extProps.begin(), extProps.end(), [](const VkExtensionProperties& prop) {
+		return strcmp(prop.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME) == 0;
+	})) {
+		VkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures {};
+		meshFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+		VkPhysicalDeviceFeatures2 query {};
+		query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+		query.pNext = &meshFeatures;
+		DynamicVK::vkGetPhysicalDeviceFeatures2(_physicalDevice, &query);
+		if (meshFeatures.taskShader && meshFeatures.meshShader) {
+			_enabledExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+			indiumFeatures = indiumFeatures | Feature::MeshShader;
+			_meshShader = true;
+			_shaderCapabilityFeatures.meshShader = true;
+			_meshShaderProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+			VkPhysicalDeviceProperties2 properties {};
+			properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+			properties.pNext = &_meshShaderProperties;
+			DynamicVK::vkGetPhysicalDeviceProperties2(_physicalDevice, &properties);
+		}
+	}
+
 	// Enable only nullDescriptor from VK_EXT_robustness2, not its costlier robust access features: it
 	// lets an unbound vertex buffer or texture be bound as VK_NULL_HANDLE, which reads as zero.
 	if (std::any_of(extProps.begin(), extProps.end(), [](const VkExtensionProperties& prop) {
@@ -935,6 +971,15 @@ void Indium::PrivateDevice::createLogicalDevice() {
 		interlock.fragmentShaderSampleInterlock = !!(_features & Feature::FragmentShaderSampleInterlock);
 		interlock.pNext = features13.pNext;
 		features13.pNext = &interlock;
+	}
+
+	VkPhysicalDeviceMeshShaderFeaturesEXT meshFeatures {};
+	if (!!(_features & Feature::MeshShader)) {
+		meshFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+		meshFeatures.taskShader = VK_TRUE;
+		meshFeatures.meshShader = VK_TRUE;
+		meshFeatures.pNext = features13.pNext;
+		features13.pNext = &meshFeatures;
 	}
 
 	VkDeviceCreateInfo deviceCreateInfo {};
@@ -1511,6 +1556,11 @@ std::shared_ptr<Indium::RenderPipelineState> Indium::PrivateDevice::newTileRende
 	return std::make_shared<PrivateTileRenderPipelineState>(shared_from_this(), descriptor);
 };
 
+std::shared_ptr<Indium::RenderPipelineState> Indium::PrivateDevice::newRenderPipelineState(const MeshRenderPipelineDescriptor& descriptor) {
+	ensureLogicalDevice();
+	return std::make_shared<PrivateRenderPipelineState>(shared_from_this(), descriptor);
+};
+
 std::shared_ptr<Indium::ComputePipelineState> Indium::PrivateDevice::newComputePipelineState(const ComputePipelineDescriptor& descriptor, PipelineOption options, std::shared_ptr<ComputePipelineReflection> reflection) {
 	ensureLogicalDevice();
 	// The reflection options only ask for argument information, which every function carries
@@ -1747,10 +1797,32 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
 	bool linking = metalLibraryInfo.dynamic || !metalLibraryInfo.imports.empty() || std::any_of(functionInfos.begin(), functionInfos.end(), [](const auto& function) {
 		return function.second.functionType == FunctionType::Visible || function.second.callsThroughAddresses || !function.second.externalFunctions.empty();
 	});
+	bool meshEntries = std::any_of(functionInfos.begin(), functionInfos.end(), [](const auto& function) {
+		return function.second.functionType == FunctionType::Object || function.second.functionType == FunctionType::Mesh;
+	});
+	std::unordered_map<std::string, std::vector<uint32_t>> entryPointWords;
+	if (meshEntries) {
+		// Primitive-index builtins constrain the topology of every mesh entry in a Vulkan module.
+		for (const auto& [name, function]: functionInfos) {
+			if (function.functionType == FunctionType::Visible) continue;
+			Iridium::OutputInfo outputInfo;
+			size_t size = 0;
+			std::string error;
+			std::unique_ptr<void, decltype(&std::free)> module(
+				Iridium::translateEntry(data, length, name, size, outputInfo, &error), std::free);
+			if (!module) {
+				if (errorMessage) *errorMessage = "The entry point '" + name + "' could not be translated: " + error;
+				return nullptr;
+			}
+			const auto* words = static_cast<const uint32_t*>(module.get());
+			entryPointWords.emplace(name, std::vector<uint32_t>(words, words + size / sizeof(uint32_t)));
+		}
+	}
 	auto library = hasEntryPoint
-		? std::make_shared<PrivateLibrary>(shared_from_this(), reinterpret_cast<const char*>(entry->spirv.data()), entry->spirv.size(), std::move(functionInfos))
+		? std::make_shared<PrivateLibrary>(shared_from_this(), reinterpret_cast<const char*>(entry->spirv.data()), entry->spirv.size(),
+			std::move(functionInfos), std::move(entryPointWords))
 		: std::make_shared<PrivateLibrary>(shared_from_this(), nullptr, 0, std::move(functionInfos));
-	if (linking) {
+	if (linking || meshEntries) {
 		auto bytes = static_cast<const uint8_t*>(data);
 		library->setAir(std::make_shared<const std::vector<uint8_t>>(bytes, bytes + length));
 	}
@@ -1804,6 +1876,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 	}
 
 	PrivateLibrary::FunctionInfoMap functionInfos;
+	std::unordered_map<std::string, std::vector<uint32_t>> entryPointWords;
 
 	if (reflection.functions.empty()) {
 		return fail("reflection describes no functions");
@@ -1813,6 +1886,22 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 	auto spirvScan = scanSpirv(spirv, length);
 	if (!spirvScan) {
 		return fail("SPIR-V module is malformed");
+	}
+	std::unordered_map<std::string, SpirvScan> entryPointScans;
+	for (const auto& [name, module]: reflection.entryPointModules) {
+		auto function = reflection.functions.find(name);
+		if (function == reflection.functions.end()) {
+			return fail("a separate entry-point module names unknown function '" + name + "'");
+		}
+		auto scanned = scanSpirv(module.data(), module.size());
+		auto stage = spirvExecutionModelForFunctionType(function->second.functionType);
+		if (!scanned || scanned->entryPoints.count({ stage, name }) == 0) {
+			return fail("the separate module for function '" + name + "' is malformed or has no matching entry point");
+		}
+		std::vector<uint32_t> words(module.size() / sizeof(uint32_t));
+		if (!module.empty()) memcpy(words.data(), module.data(), words.size() * sizeof(uint32_t));
+		entryPointWords.emplace(name, std::move(words));
+		entryPointScans.emplace(name, std::move(*scanned));
 	}
 
 	for (const auto& [name, functionReflection]: reflection.functions) {
@@ -1828,7 +1917,9 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		if (functionReflection.functionType != FunctionType::Vertex &&
 			functionReflection.functionType != FunctionType::PostTessellationVertex &&
 			functionReflection.functionType != FunctionType::Fragment &&
-			functionReflection.functionType != FunctionType::Kernel) {
+			functionReflection.functionType != FunctionType::Kernel &&
+			functionReflection.functionType != FunctionType::Object &&
+			functionReflection.functionType != FunctionType::Mesh) {
 			return fail("function '" + name + "' has a stage indium cannot bind resources for");
 		}
 		if (functionReflection.functionType == FunctionType::PostTessellationVertex) {
@@ -1855,7 +1946,8 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		auto moduleBegin = static_cast<const char*>(spirv);
 		auto moduleEnd = moduleBegin + length;
 
-		if (std::search(moduleBegin, moduleEnd, nameWithTerminator.begin(), nameWithTerminator.end()) == moduleEnd) {
+		if (entryPointWords.count(name) == 0
+			&& std::search(moduleBegin, moduleEnd, nameWithTerminator.begin(), nameWithTerminator.end()) == moduleEnd) {
 			return fail("function '" + name + "' does not occur in the module");
 		}
 
@@ -1867,6 +1959,8 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		functionInfo.patchIDPatchLocation = functionReflection.patchIDPatchLocation;
 		functionInfo.instanceIDPatchLocation = functionReflection.instanceIDPatchLocation;
 		functionInfo.baseInstancePatchLocation = functionReflection.baseInstancePatchLocation;
+		const SpirvScan& functionSpirvScan = entryPointScans.count(name) != 0
+			? entryPointScans.at(name) : *spirvScan;
 
 		// One descriptor binding number per resource in the set, so a producer
 		// that numbers two of them the same gets a set layout Vulkan rejects.
@@ -2030,20 +2124,20 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				functionInfo.argumentBuffers.push_back(argumentBuffer);
 
 				// a descriptor of another type than the module's image is a GPU fault, not an error Vulkan reports
-				const auto entryIt = spirvScan->entryPoints.find({ spirvExecutionModelForFunctionType(functionReflection.functionType), name });
+				const auto entryIt = functionSpirvScan.entryPoints.find({ spirvExecutionModelForFunctionType(functionReflection.functionType), name });
 				for (const auto& member: argumentBuffer.members) {
 					if (functionReflection.usesResourceHeap || member.kind != ArgumentBufferMemberKind::Texture || member.internalIndex > std::numeric_limits<uint32_t>::max()) {
 						continue;
 					}
 					const auto key = static_cast<uint32_t>(member.internalIndex);
 					const SpirvImageType* image = nullptr;
-					if (entryIt != spirvScan->entryPoints.end()) {
+					if (entryIt != functionSpirvScan.entryPoints.end()) {
 						if (auto found = entryIt->second.images.find(key); found != entryIt->second.images.end()) {
 							image = &found->second;
 						}
 					}
-					if (!image && spirvScan->version < 0x00010400u) {
-						if (auto found = spirvScan->moduleImages.find(key); found != spirvScan->moduleImages.end()) {
+					if (!image && functionSpirvScan.version < 0x00010400u) {
+						if (auto found = functionSpirvScan.moduleImages.find(key); found != functionSpirvScan.moduleImages.end()) {
 							image = &found->second;
 						}
 					}
@@ -2057,7 +2151,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				}
 			}
 
-			functionInfo.resourceArrayUnavailableReason = unsupportedResourceArrays(*this, functionInfo, name, *spirvScan);
+			functionInfo.resourceArrayUnavailableReason = unsupportedResourceArrays(*this, functionInfo, name, functionSpirvScan);
 		}
 
 		functionInfo.embeddedSamplers = functionReflection.embeddedSamplers;
@@ -2065,8 +2159,8 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		{
 			std::set<std::pair<ArgumentKind, size_t>> seenArguments;
 			const uint32_t execModel = spirvExecutionModelForFunctionType(functionReflection.functionType);
-			const auto entryIt = spirvScan->entryPoints.find({ execModel, name });
-			const SpirvEntryPoint* entry = entryIt != spirvScan->entryPoints.end() ? &entryIt->second : nullptr;
+			const auto entryIt = functionSpirvScan.entryPoints.find({ execModel, name });
+			const SpirvEntryPoint* entry = entryIt != functionSpirvScan.entryPoints.end() ? &entryIt->second : nullptr;
 
 			for (const auto& argument: functionReflection.arguments) {
 				if (static_cast<size_t>(argument.kind) > static_cast<size_t>(ArgumentKind::VertexInput)) {
@@ -2110,8 +2204,8 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 								}
 							}
 							// a module before SPIR-V 1.4 does not list its resources in the entry point's interface
-							if (!image && spirvScan->version < 0x00010400u) {
-								if (auto found = spirvScan->moduleImages.find(key); found != spirvScan->moduleImages.end()) {
+							if (!image && functionSpirvScan.version < 0x00010400u) {
+								if (auto found = functionSpirvScan.moduleImages.find(key); found != functionSpirvScan.moduleImages.end()) {
 									image = &found->second;
 								}
 							}
@@ -2158,7 +2252,9 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 					if (!specializationIDs.insert(id).second) {
 						return fail("function '" + name + "' uses specialization ID " + std::to_string(id) + " for two function constants");
 					}
-					if (functionReflection.functionType == FunctionType::Kernel && id < 3) {
+					if ((functionReflection.functionType == FunctionType::Kernel
+						|| functionReflection.functionType == FunctionType::Object
+						|| functionReflection.functionType == FunctionType::Mesh) && id < 3) {
 						return fail("function '" + name + "' uses specialization ID " + std::to_string(id) + ", which carries the threadgroup size, for a function constant");
 					}
 				}
@@ -2224,8 +2320,9 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				functionInfo.textureFlags = flags;
 			}
 
-			if (!functionReflection.threadgroupArguments.empty() && functionReflection.functionType != FunctionType::Kernel) {
-				return fail("function '" + name + "' is not a kernel and has threadgroup memory arguments");
+			if (!functionReflection.threadgroupArguments.empty() && functionReflection.functionType != FunctionType::Kernel
+				&& functionReflection.functionType != FunctionType::Object) {
+				return fail("function '" + name + "' is not a kernel or object function and has threadgroup memory arguments");
 			}
 			std::unordered_set<size_t> threadgroupIndices;
 			for (const auto& argument: functionReflection.threadgroupArguments) {
@@ -2246,13 +2343,32 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 			functionInfo.staticThreadgroupMemoryLength = functionReflection.staticThreadgroupMemoryLength;
 		}
 
-		if (functionReflection.maxTotalThreadsPerThreadgroup && functionReflection.functionType != FunctionType::Kernel) {
-			return fail("function '" + name + "' is not a kernel and has a threadgroup size limit");
+		if (functionReflection.maxTotalThreadsPerThreadgroup && functionReflection.functionType != FunctionType::Kernel
+			&& functionReflection.functionType != FunctionType::Object && functionReflection.functionType != FunctionType::Mesh) {
+			return fail("function '" + name + "' has a threadgroup size limit but is not a kernel, object or mesh function");
 		}
-		if (functionReflection.staticThreadgroupMemoryLength && functionReflection.functionType != FunctionType::Kernel) {
-			return fail("function '" + name + "' is not a kernel and has static threadgroup memory");
+		if (functionReflection.staticThreadgroupMemoryLength && functionReflection.functionType != FunctionType::Kernel
+			&& functionReflection.functionType != FunctionType::Object && functionReflection.functionType != FunctionType::Mesh) {
+			return fail("function '" + name + "' has static threadgroup memory but is not a kernel, object or mesh function");
 		}
 		functionInfo.maxTotalThreadsPerThreadgroup = functionReflection.maxTotalThreadsPerThreadgroup;
+		if (functionReflection.maxTotalThreadgroupsPerMeshGrid && functionReflection.functionType != FunctionType::Object) {
+			return fail("function '" + name + "' is not an object function and has a mesh grid limit");
+		}
+		if (functionReflection.meshSharedMemoryLength && functionReflection.functionType != FunctionType::Mesh) {
+			return fail("function '" + name + "' is not a mesh function and has mesh shared memory");
+		}
+		if ((functionReflection.payloadMemoryLength == 0) != (functionReflection.payloadMemoryAlignment == 0)) {
+			return fail("function '" + name + "' has an incomplete payload layout");
+		}
+		if (functionReflection.payloadMemoryLength && functionReflection.functionType != FunctionType::Object
+			&& functionReflection.functionType != FunctionType::Mesh) {
+			return fail("function '" + name + "' is not an object or mesh function and has a payload layout");
+		}
+		functionInfo.maxTotalThreadgroupsPerMeshGrid = functionReflection.maxTotalThreadgroupsPerMeshGrid;
+		functionInfo.payloadMemoryLength = functionReflection.payloadMemoryLength;
+		functionInfo.payloadMemoryAlignment = functionReflection.payloadMemoryAlignment;
+		functionInfo.meshSharedMemoryLength = functionReflection.meshSharedMemoryLength;
 
 		// The translation in library.cpp turns an unrecognised enum value into a
 		// sampler state that works but is not the one that was asked for, so
@@ -2279,6 +2395,13 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		}
 	}
 
+	for (const auto& [name, function]: functionInfos) {
+		if (((function.functionType == FunctionType::Object || function.functionType == FunctionType::Mesh)
+			|| !entryPointWords.empty()) && entryPointWords.count(name) == 0) {
+			return fail("function '" + name + "' has no separate entry-point module");
+		}
+	}
+
 	// A module may ask for float controls (mslc does, on its entry points) that the device cannot give. Vulkan refuses
 	// the pipeline of such an entry point, so the library is refused here, where the module is known. Judged by the
 	// module's own execution modes: Iridium never sets this one, so libraries made from AIR are not affected.
@@ -2289,6 +2412,12 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 		if (!unsupported.empty()) {
 			return fail(unsupported);
 		}
+		for (const auto& [name, module]: entryPointWords) {
+			unsupported = unsupportedSignedZeroInfNanPreserve(module.data(), module.size(), _signedZeroInfNanPreserve);
+			if (!unsupported.empty()) {
+				return fail(unsupported);
+			}
+		}
 	}
 
 	*errorMessage = "";
@@ -2297,7 +2426,8 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 	// this constructor, which copies them, so the caller's buffer is not ours
 	// to free and does not have to outlive the call.
 	try {
-		return std::make_shared<PrivateLibrary>(shared_from_this(), static_cast<const char*>(spirv), length, functionInfos);
+		return std::make_shared<PrivateLibrary>(shared_from_this(), static_cast<const char*>(spirv), length,
+			functionInfos, std::move(entryPointWords));
 	} catch (const std::runtime_error& error) {
 		return fail(error.what());
 	}

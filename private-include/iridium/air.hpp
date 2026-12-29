@@ -51,6 +51,8 @@ namespace Iridium {
 				Visible = 4,
 				Extern = 5,
 				Intersection = 6,
+				Mesh = 7,
+				Object = 8,
 			};
 
 		private:
@@ -118,7 +120,7 @@ namespace Iridium {
 			OutputInfo _outputInfo;
 
 		public:
-			Library(const void* data, size_t size);
+			Library(const void* data, size_t size, const std::string* entry = nullptr);
 
 			/**
 			 * The library with only its entry function `entry`, which calls the visible functions `linked` (of this

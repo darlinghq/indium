@@ -72,7 +72,7 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 		_descriptor.linkedFunctions, _descriptor.preloadedLibraries);
 	if (functionInfo().imageblock || tileFunction) {
 		auto function = std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction);
-		const auto& capabilities = function->library()->capabilities();
+		const auto& capabilities = function->library()->capabilities(function->name());
 		const auto& features = _privateDevice->shaderCapabilityFeatures();
 		if (!missingShaderCapabilities(capabilities, features).empty()) {
 			throw std::invalid_argument(formatPipelineCreationFailure(
@@ -309,7 +309,7 @@ std::shared_ptr<Indium::ComputePipelineVariant> Indium::PrivateComputePipelineSt
 	info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
 	info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-	info.stage.module = func->library()->shaderModule();
+	info.stage.module = func->library()->entryPointModule(func->name());
 	info.stage.pName = funcName.c_str();
 	info.stage.pSpecializationInfo = &specInfo;
 	info.layout = _layout;
@@ -329,7 +329,7 @@ std::shared_ptr<Indium::ComputePipelineVariant> Indium::PrivateComputePipelineSt
 	// Everything the Vulkan pipeline is made from. The set layouts and the push constants make up
 	// its layout: pipelines of states whose layouts are defined identically can be used with either.
 	Sha256 hash;
-	const auto& code = func->library()->moduleDigest();
+	const auto& code = func->library()->moduleDigest(funcName);
 	hash.update(code.data(), code.size());
 	const uint32_t sizes[] = { static_cast<uint32_t>(funcName.size()), static_cast<uint32_t>(mapEntries.size()),
 		static_cast<uint32_t>(specializationData.size()), info.stage.flags, _requireSimdgroupWidth ? simdgroupWidth : 0,
@@ -351,7 +351,7 @@ std::shared_ptr<Indium::ComputePipelineVariant> Indium::PrivateComputePipelineSt
 		if (_privateDevice->createComputePipeline(info, &pipeline) != VK_SUCCESS) {
 			throw std::runtime_error(formatPipelineCreationFailure(
 				"compute pipeline \"" + funcName + "\"",
-				func->library()->capabilities(),
+				func->library()->capabilities(funcName),
 				_privateDevice->shaderCapabilityFeatures()));
 		}
 		variant = shared.insert(sharedKey, std::make_shared<ComputePipelineVariant>(_privateDevice, pipeline, sharedKey));
@@ -381,7 +381,7 @@ const Indium::FunctionInfo& Indium::PrivateComputePipelineState::functionInfo() 
 VkFormatFeatureFlags2 Indium::PrivateComputePipelineState::imageblockStorageFormatRequirements() const {
 	if (!functionInfo().imageblock) return 0;
 	auto function = std::dynamic_pointer_cast<PrivateFunction>(_descriptor.computeFunction);
-	const auto& capabilities = function->library()->capabilities();
+	const auto& capabilities = function->library()->capabilities(function->name());
 	VkFormatFeatureFlags2 required = 0;
 	if (capabilities.count(SpirvCapability::StorageImageReadWithoutFormat)) {
 		required |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;

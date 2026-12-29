@@ -224,8 +224,8 @@ namespace {
 	};
 
 	PushConstants pushConstants(Builder& builder, const CommonTypes& types) {
-		Type block(Type::StructureTag {}, { Type::Member { types.ulongType, 0, {} } },
-			sizeof(uint64_t), alignof(uint64_t));
+		Type block(Type::StructureTag {}, { Type::Member { types.ulongType, Indium::tessellationDrawAddressOffset, {} } },
+			Indium::tessellationDrawAddressOffset + sizeof(uint64_t), alignof(uint64_t));
 		const Id blockType = builder.declareType(block);
 		builder.addDecoration(blockType, { Iridium::SPIRV::DecorationType::Block, {} });
 		const Id result = builder.addGlobalVariable(pointer(builder, Storage::PushConstant, blockType), Storage::PushConstant);
@@ -792,7 +792,7 @@ Indium::TessellationStages::TessellationStages(std::shared_ptr<PrivateDevice> de
 	const PrivateFunction& function, const RenderPipelineDescriptor& descriptor): _device(std::move(device)) {
 	_controlPointCount = std::max(function.functionInfo().patchControlPointCount, 1u);
 	if (_controlPointCount > 32) throw std::runtime_error("A post-tessellation function has too many control points");
-	const auto interface = readInterface(function.library()->words(), function.name(), function.functionInfo());
+	const auto interface = readInterface(function.library()->words(function.name()), function.name(), function.functionInfo());
 	const auto& functionInfo = function.functionInfo();
 	const bool needsVertexDescriptor = std::any_of(interface.values.begin(), interface.values.end(), [&](const auto& value) {
 		return functionInfo.patchIDPatchLocation != value.location && functionInfo.instanceIDPatchLocation != value.location

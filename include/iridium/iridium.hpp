@@ -38,6 +38,8 @@ namespace Iridium {
 		// function can name. Its FunctionInfo has nothing but the type.
 		Visible = 4,
 		PostTessellationVertex = 5,
+		Mesh = 6,
+		Object = 7,
 	};
 
 	enum class PatchTopology {
@@ -261,6 +263,7 @@ namespace Iridium {
 			std::string name;
 			std::string type;
 			uint32_t location = 0;
+			bool perPrimitive = false;
 		};
 		std::vector<StageInterfaceField> stageInterface;
 
@@ -281,6 +284,13 @@ namespace Iridium {
 
 		/** For a kernel: the most threads a threadgroup may have, as the module declares it, or 0 when it declares none. */
 		size_t maxTotalThreadsPerThreadgroup = 0;
+		/** For an object function: the most mesh threadgroups it may emit, or 0 when no limit is declared. */
+		size_t maxTotalThreadgroupsPerMeshGrid = 0;
+		/** The object payload size and alignment, or zero when the function has no payload. */
+		size_t payloadMemoryLength = 0;
+		size_t payloadMemoryAlignment = 0;
+		/** Workgroup memory added by mesh output lowering. */
+		size_t meshSharedMemoryLength = 0;
 
 		/**
 		 * For a kernel that reads the stage-in region (MSL's [[grid_origin]] and [[grid_size]]): the SpecIds of its
@@ -394,6 +404,10 @@ namespace Iridium {
 		std::string* errorMessage = nullptr);
 	void* translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo,
 		std::string* errorMessage, const TranslationLimits* limits);
+
+	/** Translates one library entry with the library's own visible functions. */
+	void* translateEntry(const void* inputData, size_t inputSize, const std::string& entry,
+		size_t& outputSize, OutputInfo& outputInfo, std::string* errorMessage = nullptr);
 
 	/** A visible function a pipeline links: the function `name` of the library in `libraryData`. */
 	struct LinkedFunction {

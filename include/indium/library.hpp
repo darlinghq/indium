@@ -417,8 +417,12 @@ namespace Indium {
 		/** The Location of the variable in the module. */
 		uint32_t location = 0;
 
+		/** Whether a mesh output or fragment input is per primitive. */
+		bool perPrimitive = false;
+
 		bool operator==(const StageInterfaceField& other) const {
-			return name == other.name && type == other.type && location == other.location;
+			return name == other.name && type == other.type && location == other.location
+				&& perPrimitive == other.perPrimitive;
 		}
 	};
 
@@ -445,8 +449,8 @@ namespace Indium {
 	 */
 	struct FunctionReflection {
 		/**
-		 * The stage this function is entered at. Must be Vertex, Fragment or
-		 * Kernel: indium derives the descriptor set layout, the shader stage
+		 * The stage this function is entered at. Must be Vertex, Fragment, Kernel,
+		 * Object or Mesh. For kernels, indium derives the descriptor set layout, the shader stage
 		 * flags and the compute pipeline from it.
 		 */
 		FunctionType functionType = FunctionType::Invalid;
@@ -560,6 +564,16 @@ namespace Indium {
 		 */
 		size_t maxTotalThreadsPerThreadgroup = 0;
 
+		/** For an object function: the most mesh threadgroups it may emit, or 0 when not declared. */
+		size_t maxTotalThreadgroupsPerMeshGrid = 0;
+
+		/** Object payload size and alignment, or zero when the function has no payload. */
+		size_t payloadMemoryLength = 0;
+		size_t payloadMemoryAlignment = 0;
+
+		/** Workgroup memory added by mesh output lowering. */
+		size_t meshSharedMemoryLength = 0;
+
 		/**
 		 * The buffers, textures, samplers and vertex inputs the function declares, which
 		 * Function::argumentInfo() returns. Two arguments of a function may not have the same kind and
@@ -598,6 +612,9 @@ namespace Indium {
 		 * `vkCreateComputePipelines`/`vkCreateGraphicsPipelines` as `pName`.
 		 */
 		std::unordered_map<std::string, FunctionReflection> functions;
+
+		/** Separate Vulkan modules for entry points, keyed by function name. */
+		std::unordered_map<std::string, std::vector<uint8_t>> entryPointModules;
 	};
 
 	class Function {

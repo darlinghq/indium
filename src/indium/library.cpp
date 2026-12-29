@@ -5,8 +5,10 @@
 #include <indium/dynamic-vk.hpp>
 #include <indium/texture.hpp>
 #include <indium/spirv-scan.private.hpp>
+#include <indium/shader-capabilities.private.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <set>
@@ -165,17 +167,50 @@ Indium::PrivateFunction::PrivateFunction(std::shared_ptr<PrivateLibrary> library
 
 namespace {
 	std::unordered_map<std::string, std::optional<std::set<uint32_t>>> spirvComparisonSamplers(const uint32_t* words, size_t wordCount);
+	constexpr uint32_t spirvDecorationPerPrimitiveEXT = 5271;
+
+	// A source module can declare mesh shading because another entry in the source uses it.
+	void removeUnusedMeshShading(std::vector<uint32_t>& words) {
+		std::optional<size_t> capability;
+		std::optional<size_t> extension;
+		for (size_t at = 5; at < words.size();) {
+			const uint32_t count = words[at] >> 16;
+			const uint32_t opcode = words[at] & 0xffff;
+			if (count == 0 || count > words.size() - at) return;
+			if ((opcode == 15 && count >= 4 && (words[at + 1] == 5364 || words[at + 1] == 5365)) ||
+				(opcode == 71 && count >= 3 && words[at + 2] == spirvDecorationPerPrimitiveEXT) ||
+				(opcode == 72 && count >= 4 && words[at + 3] == spirvDecorationPerPrimitiveEXT)) return;
+			if (opcode == 17 && count == 2 && words[at + 1] == Indium::SpirvCapability::MeshShadingEXT) capability = at;
+			if (opcode == 10 && count >= 2) {
+				size_t end = 0;
+				std::string name;
+				if (Indium::readSpirvLiteralString(words, at + 1, at + count, name, end) && name == "SPV_EXT_mesh_shader") {
+					extension = at;
+				}
+			}
+			at += count;
+		}
+		if (capability && extension && *capability >= *extension) return;
+		if (extension) {
+			words.erase(words.begin() + *extension, words.begin() + *extension + (words[*extension] >> 16));
+		}
+		if (capability) words.erase(words.begin() + *capability, words.begin() + *capability + 2);
+	}
 };
 
-Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, const char* data, size_t dataLength, std::unordered_map<std::string, FunctionInfo> functionInfos):
+Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, const char* data, size_t dataLength,
+	std::unordered_map<std::string, FunctionInfo> functionInfos,
+	std::unordered_map<std::string, std::vector<uint32_t>> entryPointWords):
 	_privateDevice(device),
-	_functionInfos(functionInfos)
+	_functionInfos(functionInfos),
+	_entryPointWords(std::move(entryPointWords))
 {
 	// A device may not be given a module that declares a capability for a feature it lacks. Make each interface
 	// variable that needs such a feature private, then refuse only the entry points that used it.
 	std::vector<uint32_t> withoutUnsupportedStageIO;
 	const auto* initialWords = reinterpret_cast<const uint32_t*>(data);
-	uint32_t declaredStageIO = spirvDeclaredStageIOFeatures(initialWords, dataLength / sizeof(uint32_t));
+	const uint32_t declaredStageIO = _entryPointWords.empty()
+		? spirvDeclaredStageIOFeatures(initialWords, dataLength / sizeof(uint32_t)) : 0;
 	auto removeStageIO = [&](StageIOFeature feature, bool supported) {
 		if (!(declaredStageIO & stageIOFeatureBit(feature))) return;
 		const auto* words = reinterpret_cast<const uint32_t*>(data);
@@ -210,6 +245,31 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 	removeStageIO(StageIOFeature::PrimitiveId, _privateDevice->geometryShaderEnabled());
 	removeStageIO(StageIOFeature::DrawParameters, _privateDevice->shaderDrawParametersEnabled());
 	removeStageIO(StageIOFeature::PostDepthCoverage, !!(_privateDevice->features() & PrivateDevice::Feature::PostDepthCoverage));
+	const auto markSeparateStageIO = [&](StageIOFeature feature, bool supported) {
+		for (const auto& [name, words]: _entryPointWords) {
+			if (!(spirvDeclaredStageIOFeatures(words.data(), words.size()) & stageIOFeatureBit(feature))) continue;
+			auto info = _functionInfos.find(name);
+			if (info == _functionInfos.end()) continue;
+			info->second.stageIOFeatures |= stageIOFeatureBit(feature);
+			if (!supported) {
+				info->second.unsupportedStageIOFeatures |= stageIOFeatureBit(feature);
+				if (feature == StageIOFeature::StencilExport) info->second.writesStencilUnsupported = true;
+			}
+		}
+	};
+	markSeparateStageIO(StageIOFeature::StencilExport, !!(_privateDevice->features() & PrivateDevice::Feature::ShaderStencilExport));
+	markSeparateStageIO(StageIOFeature::Layer, _privateDevice->shaderOutputLayerEnabled());
+	markSeparateStageIO(StageIOFeature::ViewportIndex,
+		_privateDevice->shaderOutputViewportIndexEnabled() && _privateDevice->multiViewportEnabled());
+	markSeparateStageIO(StageIOFeature::ClipDistance, _privateDevice->shaderClipDistanceEnabled());
+	markSeparateStageIO(StageIOFeature::SampleRateShading, _privateDevice->sampleRateShadingEnabled());
+	markSeparateStageIO(StageIOFeature::PrimitiveId, _privateDevice->geometryShaderEnabled());
+	markSeparateStageIO(StageIOFeature::DrawParameters, _privateDevice->shaderDrawParametersEnabled());
+	markSeparateStageIO(StageIOFeature::PostDepthCoverage, !!(_privateDevice->features() & PrivateDevice::Feature::PostDepthCoverage));
+	markSeparateStageIO(StageIOFeature::Barycentric, !!(_privateDevice->features() & PrivateDevice::Feature::FragmentShaderBarycentric));
+	markSeparateStageIO(StageIOFeature::PixelInterlock, !!(_privateDevice->features() & PrivateDevice::Feature::FragmentShaderPixelInterlock));
+	markSeparateStageIO(StageIOFeature::SampleInterlock, !!(_privateDevice->features() & PrivateDevice::Feature::FragmentShaderSampleInterlock));
+
 	removeStageIO(StageIOFeature::Barycentric, !!(_privateDevice->features() & PrivateDevice::Feature::FragmentShaderBarycentric));
 	removeStageIO(StageIOFeature::PixelInterlock, !!(_privateDevice->features() & PrivateDevice::Feature::FragmentShaderPixelInterlock));
 	removeStageIO(StageIOFeature::SampleInterlock, !!(_privateDevice->features() & PrivateDevice::Feature::FragmentShaderSampleInterlock));
@@ -217,11 +277,13 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 	// Two kinds of functions need a copy of the module for each pipeline: the varyings of a fragment function may have to
 	// be renumbered for a vertex function (fragmentModuleLinkedTo), and the spacing and winding of a post-tessellation
 	// function are the pipeline's (tessellationEvaluationModule).
-	for (const auto& [name, funcInfo]: _functionInfos) {
-		if (funcInfo.functionType == FunctionType::Fragment || funcInfo.patchType != PatchType::None) {
-			const auto* words = reinterpret_cast<const uint32_t*>(data);
-			_words.assign(words, words + dataLength / sizeof(uint32_t));
-			break;
+	if (_entryPointWords.empty()) {
+		for (const auto& [name, funcInfo]: _functionInfos) {
+			if (funcInfo.functionType == FunctionType::Fragment || funcInfo.patchType != PatchType::None) {
+				const auto* words = reinterpret_cast<const uint32_t*>(data);
+				_words.assign(words, words + dataLength / sizeof(uint32_t));
+				break;
+			}
 		}
 	}
 
@@ -243,7 +305,7 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 			return binding.type == BindingType::Sampler;
 		});
 	});
-	if (samplers) {
+	if (samplers && _entryPointWords.empty()) {
 		auto comparisons = spirvComparisonSamplers(reinterpret_cast<const uint32_t*>(data), dataLength / sizeof(uint32_t));
 		for (auto& [name, funcInfo]: _functionInfos) {
 			auto found = comparisons.find(name);
@@ -260,13 +322,15 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 		}
 	}
 
-	VkShaderModuleCreateInfo createInfo {};
-	createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-	createInfo.codeSize = dataLength;
-	createInfo.pCode = reinterpret_cast<const uint32_t*>(data);
+	if (_entryPointWords.empty()) {
+		VkShaderModuleCreateInfo createInfo {};
+		createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+		createInfo.codeSize = dataLength;
+		createInfo.pCode = reinterpret_cast<const uint32_t*>(data);
 
-	if (DynamicVK::vkCreateShaderModule(_privateDevice->device(), &createInfo, nullptr, &_shaderModule) != VK_SUCCESS) {
-		throw std::runtime_error("Vulkan rejected the SPIR-V shader module");
+		if (DynamicVK::vkCreateShaderModule(_privateDevice->device(), &createInfo, nullptr, &_shaderModule) != VK_SUCCESS) {
+			throw std::runtime_error("Vulkan rejected the SPIR-V shader module");
+		}
 	}
 
 	// the image type of each texture binding, which tells which of several arguments at one texture index a texture can be
@@ -276,7 +340,7 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 			hasTextures = hasTextures || binding.type == BindingType::Texture;
 		}
 	}
-	if (hasTextures && scanned) {
+	if (hasTextures && scanned && _entryPointWords.empty()) {
 		auto shapes = spirvImageShapes(*scanned);
 		for (auto& [name, funcInfo]: _functionInfos) {
 			auto entry = shapes.find(name);
@@ -287,6 +351,42 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 				auto shape = binding.type == BindingType::Texture ? entry->second.find(static_cast<uint32_t>(binding.internalIndex)) : entry->second.end();
 				if (shape != entry->second.end()) {
 					funcInfo.imageShapes[binding.internalIndex] = shape->second;
+				}
+			}
+		}
+	}
+
+	for (auto& [name, words]: _entryPointWords) {
+		const auto stage = _functionInfos.at(name).functionType;
+		if (stage != FunctionType::Object && stage != FunctionType::Mesh) {
+			removeUnusedMeshShading(words);
+		}
+		const auto size = words.size() * sizeof(uint32_t);
+		auto& module = _entryPointModuleInfo[name];
+		module.digest = Sha256::of(words.data(), size);
+		auto entryScan = scanSpirv(words.data(), size);
+		if (!entryScan) continue;
+		module.capabilities = entryScan->capabilities;
+		auto& function = _functionInfos.at(name);
+		if (std::any_of(function.bindings.begin(), function.bindings.end(), [](const auto& binding) {
+			return binding.type == BindingType::Sampler;
+		})) {
+			auto comparisons = spirvComparisonSamplers(words.data(), words.size());
+			auto found = comparisons.find(name);
+			function.comparisonSamplersUntraced = found == comparisons.end() || !found->second;
+			function.comparisonSamplerBindings.clear();
+			if (!function.comparisonSamplersUntraced) {
+				function.comparisonSamplerBindings.insert(found->second->begin(), found->second->end());
+			}
+		}
+		if (std::any_of(function.bindings.begin(), function.bindings.end(), [](const auto& binding) {
+			return binding.type == BindingType::Texture;
+		})) {
+			auto shapes = spirvImageShapes(*entryScan);
+			function.imageShapes.clear();
+			if (auto found = shapes.find(name); found != shapes.end()) {
+				for (const auto& [binding, shape]: found->second) {
+					function.imageShapes.emplace(binding, shape);
 				}
 			}
 		}
@@ -413,7 +513,7 @@ VkShaderModule Indium::PrivateLibrary::tessellationEvaluationModule(const std::s
 		return found->second;
 	}
 
-	std::vector<uint32_t> words = _words;
+	std::vector<uint32_t> words = this->words(entry);
 	uint32_t function = 0;
 	for (size_t at = 5; at < words.size();) {
 		const uint32_t count = words[at] >> 16;
@@ -457,12 +557,29 @@ VkShaderModule Indium::PrivateLibrary::tessellationEvaluationModule(const std::s
 	return module;
 }
 
+const Indium::Sha256Digest& Indium::PrivateLibrary::moduleDigest(const std::string& entry) const {
+	auto found = _entryPointModuleInfo.find(entry);
+	return found == _entryPointModuleInfo.end() ? _moduleDigest : found->second.digest;
+}
+
+const std::set<uint32_t>& Indium::PrivateLibrary::capabilities(const std::string& entry) const {
+	auto found = _entryPointModuleInfo.find(entry);
+	return found == _entryPointModuleInfo.end() ? _capabilities : found->second.capabilities;
+}
+
+const std::vector<uint32_t>& Indium::PrivateLibrary::words(const std::string& entry) const {
+	auto found = _entryPointWords.find(entry);
+	return found == _entryPointWords.end() ? _words : found->second;
+}
+
 namespace {
 	constexpr uint32_t spirvOpEntryPoint = 15;
 	constexpr uint32_t spirvOpVariable = 59;
 	constexpr uint32_t spirvOpDecorate = 71;
 	constexpr uint32_t spirvDecorationLocation = 30;
+	constexpr uint32_t spirvCapabilityMeshShadingEXT = Indium::SpirvCapability::MeshShadingEXT;
 	constexpr uint32_t spirvDecorationIndex = 32;
+	constexpr uint32_t spirvDecorationDescriptorSet = 34;
 	constexpr uint32_t spirvStorageClassInput = 1;
 	constexpr size_t spirvHeaderWords = 5;
 
@@ -476,6 +593,101 @@ namespace {
 	constexpr uint32_t spirvOpCopyObject = 83;
 	constexpr uint32_t spirvOpSampledImage = 86;
 	constexpr uint32_t spirvDecorationBinding = 33;
+
+	/** Declares the capability and the extension of mesh shading in a well-formed module that lacks them. */
+	void requireMeshShading(std::vector<uint32_t>& words) {
+		constexpr uint32_t opExtension = 10, opCapability = 17;
+		static const char name[] = "SPV_EXT_mesh_shader";
+		std::vector<uint32_t> nameWords(sizeof(name) / sizeof(uint32_t) + (sizeof(name) % sizeof(uint32_t) != 0));
+		memcpy(nameWords.data(), name, sizeof(name));
+
+		// capabilities come first in a module, then the extensions
+		bool capability = false, extension = false;
+		size_t at = spirvHeaderWords;
+		size_t afterCapabilities = at;
+		while (at < words.size()) {
+			const uint32_t count = words[at] >> 16, opcode = words[at] & 0xffff;
+			if (opcode == opCapability) {
+				capability = capability || words[at + 1] == spirvCapabilityMeshShadingEXT;
+				afterCapabilities = at + count;
+			} else if (opcode == opExtension) {
+				extension = extension || (count == nameWords.size() + 1
+					&& std::equal(nameWords.begin(), nameWords.end(), words.begin() + at + 1));
+			} else {
+				break;
+			}
+			at += count;
+		}
+
+		std::vector<uint32_t> added;
+		if (!capability) added.insert(added.end(), { (2u << 16) | opCapability, spirvCapabilityMeshShadingEXT });
+		if (!extension) {
+			added.push_back(static_cast<uint32_t>((nameWords.size() + 1) << 16) | opExtension);
+			added.insert(added.end(), nameWords.begin(), nameWords.end());
+		}
+		words.insert(words.begin() + afterCapabilities, added.begin(), added.end());
+	}
+
+	/** Decorates the wanted inputs, and no others, as per primitive; declares what the decoration needs. */
+	bool setPerPrimitiveInputs(std::vector<uint32_t>& words, const std::unordered_map<uint32_t, bool>& wanted) {
+		std::unordered_set<uint32_t> present;
+		std::vector<uint32_t> result(words.begin(), words.begin() + std::min(words.size(), spirvHeaderWords));
+		bool inserted = false;
+		for (size_t at = spirvHeaderWords; at < words.size();) {
+			uint32_t count = words[at] >> 16;
+			uint32_t opcode = words[at] & 0xffff;
+			if (count == 0 || at + count > words.size()) return false;
+			if (!inserted && opcode >= 19 && opcode <= 39) {
+				for (const auto& [variable, perPrimitive]: wanted) {
+					if (perPrimitive && present.count(variable) == 0) {
+						result.insert(result.end(), { (3u << 16) | spirvOpDecorate, variable,
+							spirvDecorationPerPrimitiveEXT });
+					}
+				}
+				inserted = true;
+			}
+			if (opcode == spirvOpDecorate && count == 3 && words[at + 2] == spirvDecorationPerPrimitiveEXT) {
+				auto found = wanted.find(words[at + 1]);
+				if (found != wanted.end()) {
+					if (found->second) {
+						present.insert(words[at + 1]);
+						result.insert(result.end(), words.begin() + at, words.begin() + at + count);
+					}
+					at += count;
+					continue;
+				}
+			}
+			result.insert(result.end(), words.begin() + at, words.begin() + at + count);
+			at += count;
+		}
+		if (!inserted && std::any_of(wanted.begin(), wanted.end(), [](const auto& item) { return item.second; })) {
+			return false;
+		}
+		words = std::move(result);
+		if (std::any_of(wanted.begin(), wanted.end(), [](const auto& item) { return item.second; })) {
+			requireMeshShading(words);
+		}
+		return true;
+	}
+
+	bool remapDescriptorSets(std::vector<uint32_t>& words, uint32_t oldOwnSet, uint32_t ownSet, uint32_t heapSet) {
+		for (size_t at = spirvHeaderWords; at < words.size();) {
+			uint32_t count = words[at] >> 16;
+			uint32_t opcode = words[at] & 0xffff;
+			if (count == 0 || at + count > words.size()) {
+				return false;
+			}
+			if (opcode == spirvOpDecorate && count == 4 && words[at + 2] == spirvDecorationDescriptorSet) {
+				if (words[at + 3] == oldOwnSet) {
+					words[at + 3] = ownSet;
+				} else if (words[at + 3] == Iridium::resourceHeapSet) {
+					words[at + 3] = heapSet;
+				}
+			}
+			at += count;
+		}
+		return true;
+	}
 
 	// The opcodes that sample or gather with a depth comparison. Each has its sampled image as its third operand.
 	bool spirvIsDrefOp(uint32_t opcode) {
@@ -1094,10 +1306,62 @@ bool makeInputsPrivate(std::vector<uint32_t>& words, const std::set<uint32_t>& v
 
 }
 
-VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs, const std::vector<OutputClamp>& clamps, bool multisampleInputs) {
+VkShaderModule Indium::PrivateLibrary::entryPointModule(const std::string& entry) {
+	if (_entryPointWords.empty()) return _shaderModule;
+	std::lock_guard lock(_linkedMutex);
+	auto key = std::make_pair(entry, std::vector<uint32_t> { UINT32_MAX - 1 });
+	if (auto existing = _linkedModules.find(key); existing != _linkedModules.end()) return existing->second;
+	auto found = _entryPointWords.find(entry);
+	if (found == _entryPointWords.end()) return VK_NULL_HANDLE;
+	VkShaderModuleCreateInfo createInfo {};
+	createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	createInfo.codeSize = found->second.size() * sizeof(uint32_t);
+	createInfo.pCode = found->second.data();
+	VkShaderModule module = VK_NULL_HANDLE;
+	if (DynamicVK::vkCreateShaderModule(_privateDevice->device(), &createInfo, nullptr, &module) != VK_SUCCESS) {
+		return VK_NULL_HANDLE;
+	}
+	_linkedModules.emplace(std::move(key), module);
+	return module;
+}
+
+VkShaderModule Indium::PrivateLibrary::meshPipelineEntryModule(const std::string& entry, uint32_t ownSet, uint32_t heapSet) {
+	std::vector<uint32_t> keyWords { UINT32_MAX, ownSet, heapSet };
+	std::lock_guard lock(_linkedMutex);
+	auto key = std::make_pair(entry, keyWords);
+	if (auto existing = _linkedModules.find(key); existing != _linkedModules.end()) {
+		return existing->second;
+	}
+
+	auto entryWords = _entryPointWords.find(entry);
+	if (entryWords == _entryPointWords.end()) return VK_NULL_HANDLE;
+	auto words = entryWords->second;
+	if (!remapDescriptorSets(words, 0, ownSet, heapSet)) {
+		return VK_NULL_HANDLE;
+	}
+
+	VkShaderModuleCreateInfo createInfo {};
+	createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+	createInfo.codeSize = words.size() * sizeof(uint32_t);
+	createInfo.pCode = words.data();
+	VkShaderModule module = VK_NULL_HANDLE;
+	if (DynamicVK::vkCreateShaderModule(_privateDevice->device(), &createInfo, nullptr, &module) != VK_SUCCESS) {
+		return VK_NULL_HANDLE;
+	}
+	_linkedModules.emplace(std::move(key), module);
+	return module;
+}
+
+VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string& entry, const std::vector<StageInterfaceField>& vertexOutputs,
+	const std::vector<OutputClamp>& clamps, bool multisampleInputs, uint32_t ownSet, uint32_t heapSet) {
 	const auto info = _functionInfos.find(entry);
-	if (info == _functionInfos.end() || (info->second.stageInterface.empty() && clamps.empty() && !multisampleInputs) || _words.empty()) {
-		return _shaderModule;
+	const bool remapSets = ownSet != 1 || heapSet != Iridium::resourceHeapSet;
+	const bool ordinaryMeshInputs = !remapSets && capabilities(entry).count(SpirvCapability::MeshShadingEXT) != 0;
+	const auto separate = _entryPointWords.find(entry);
+	const std::vector<uint32_t>& sourceWords = separate == _entryPointWords.end() ? _words : separate->second;
+	if (info == _functionInfos.end() || (!remapSets && !ordinaryMeshInputs && info->second.stageInterface.empty()
+		&& clamps.empty() && !multisampleInputs) || sourceWords.empty()) {
+		return entryPointModule(entry);
 	}
 	const auto& inputs = info->second.stageInterface;
 
@@ -1110,6 +1374,7 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		nextFree = std::max(nextFree, output.location + 1);
 	}
 	std::vector<uint32_t> wanted;
+	std::vector<bool> wantedPrimitive;
 	bool unchanged = true;
 	for (const auto& input: inputs) {
 		uint32_t location = 0;
@@ -1118,14 +1383,19 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		});
 		if (partner != vertexOutputs.end()) {
 			location = partner->location;
+			wantedPrimitive.push_back(partner->perPrimitive);
 		} else {
 			location = vertexOutputs.empty() ? nextFree++ : unpairedInput;
+			wantedPrimitive.push_back(false);
 		}
-		unchanged = unchanged && location == input.location;
+		unchanged = unchanged && location == input.location && wantedPrimitive.back() == input.perPrimitive;
 		wanted.push_back(location);
 	}
-	if (unchanged && clamps.empty() && !multisampleInputs) {
-		return _shaderModule;
+	if (!remapSets && !ordinaryMeshInputs && unchanged && clamps.empty() && !multisampleInputs) {
+		return entryPointModule(entry);
+	}
+	for (bool perPrimitive: wantedPrimitive) {
+		wanted.push_back(perPrimitive ? 1 : 0);
 	}
 	for (const auto& clamp: clamps) {
 		// the clamps are part of what makes a module different
@@ -1140,6 +1410,9 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		wanted.push_back(UINT32_MAX);
 		wanted.push_back(UINT32_MAX);
 	}
+	wanted.push_back(UINT32_MAX);
+	wanted.push_back(ownSet);
+	wanted.push_back(heapSet);
 
 	std::lock_guard lock(_linkedMutex);
 	auto key = std::make_pair(entry, wanted);
@@ -1147,7 +1420,7 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 		return existing->second;
 	}
 
-	std::vector<uint32_t> words = _words;
+	std::vector<uint32_t> words = sourceWords;
 	std::set<uint32_t> interfaceIDs;
 	std::set<uint32_t> inputVariables;
 	for (size_t at = spirvHeaderWords; at < words.size();) {
@@ -1171,7 +1444,13 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 	}
 
 	std::set<uint32_t> unpairedVariables;
-	for (size_t at = spirvHeaderWords; at < words.size() && !unchanged;) {
+	std::unordered_map<uint32_t, bool> perPrimitiveInputs;
+	if (ordinaryMeshInputs) {
+		for (uint32_t variable: interfaceIDs) {
+			if (inputVariables.count(variable)) perPrimitiveInputs.emplace(variable, false);
+		}
+	}
+	for (size_t at = spirvHeaderWords; at < words.size();) {
 		uint32_t count = words[at] >> 16;
 		uint32_t opcode = words[at] & 0xffff;
 		if (opcode == spirvOpDecorate && count == 4 && words[at + 2] == spirvDecorationLocation
@@ -1182,6 +1461,7 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 						unpairedVariables.insert(words[at + 1]);
 					} else {
 						words[at + 3] = wanted[i];
+						perPrimitiveInputs[words[at + 1]] = wantedPrimitive[i];
 					}
 					break;
 				}
@@ -1193,10 +1473,19 @@ VkShaderModule Indium::PrivateLibrary::fragmentModuleLinkedTo(const std::string&
 	if (!unpairedVariables.empty() && !makeInputsPrivate(words, unpairedVariables)) {
 		return VK_NULL_HANDLE;
 	}
+	if (!setPerPrimitiveInputs(words, perPrimitiveInputs)) {
+		return VK_NULL_HANDLE;
+	}
+	if (ordinaryMeshInputs) {
+		removeUnusedMeshShading(words);
+	}
 	if (multisampleInputs && !multisampleInputAttachments(words, entry)) {
 		return VK_NULL_HANDLE;
 	}
 	if (!clamps.empty() && !clampFragmentOutputs(words, entry, clamps)) {
+		return VK_NULL_HANDLE;
+	}
+	if (remapSets && !remapDescriptorSets(words, 1, ownSet, heapSet)) {
 		return VK_NULL_HANDLE;
 	}
 
@@ -1220,6 +1509,13 @@ std::vector<std::string> Indium::PrivateLibrary::functionNames() const {
 	return names;
 };
 
+static const char* unavailableFunctionFeature(Indium::FunctionType type, const Indium::PrivateDevice& device) {
+	if ((type == Indium::FunctionType::Object || type == Indium::FunctionType::Mesh) && !device.meshShaderEnabled()) {
+		return "Object and mesh functions need VK_EXT_mesh_shader with taskShader and meshShader";
+	}
+	return nullptr;
+}
+
 std::shared_ptr<Indium::Function> Indium::PrivateLibrary::newFunction(const std::string& name) {
 	// Not operator[]: a missing key would default-construct a FunctionInfo and
 	// hand back a Function for a name the library does not have, so the caller
@@ -1237,6 +1533,10 @@ std::shared_ptr<Indium::Function> Indium::PrivateLibrary::newFunction(const std:
 	}
 	if (missing & stageIOFeatureBit(StageIOFeature::SampleInterlock)) {
 		throw std::runtime_error("fragmentShaderSampleInterlock (VK_EXT_fragment_shader_interlock) is not supported");
+	}
+
+	if (auto reason = unavailableFunctionFeature(info->second.functionType, *_privateDevice)) {
+		throw std::runtime_error(reason);
 	}
 
 	auto function = std::make_shared<PrivateFunction>(shared_from_this(), name, info->second);
@@ -1261,6 +1561,10 @@ std::shared_ptr<Indium::Function> Indium::PrivateLibrary::newFunction(const std:
 	}
 	if (missing & stageIOFeatureBit(StageIOFeature::SampleInterlock)) {
 		if (errorMessage) *errorMessage = "fragmentShaderSampleInterlock (VK_EXT_fragment_shader_interlock) is not supported";
+	}
+
+	if (auto reason = unavailableFunctionFeature(info->second.functionType, *_privateDevice)) {
+		if (errorMessage) *errorMessage = reason;
 		return nullptr;
 	}
 

@@ -134,6 +134,18 @@ Indium::TranslationCache::Entry handMade() {
 	tile.implicitImageblock = true;
 	tile.tileAttachments.push_back(FunctionInfo::TileAttachmentInfo { 1, 127, 16, 8, "half4", "color" });
 	entry.outputInfo.functionInfos["tile"] = tile;
+	FunctionInfo mesh;
+	mesh.type = FunctionType::Mesh;
+	mesh.payloadMemoryLength = 80;
+	mesh.payloadMemoryAlignment = 16;
+	mesh.meshSharedMemoryLength = 32;
+	mesh.stageInterface.push_back({ "color", "Dv4_f", 0, true });
+	entry.outputInfo.functionInfos["mesh"] = mesh;
+	FunctionInfo object;
+	object.type = FunctionType::Object;
+	object.maxTotalThreadsPerThreadgroup = 64;
+	object.maxTotalThreadgroupsPerMeshGrid = 8;
+	entry.outputInfo.functionInfos["object"] = object;
 	return entry;
 }
 
@@ -192,7 +204,15 @@ void testHandMade() {
 		&& tile.tileAttachments[0].offset == 16 && tile.tileAttachments[0].size == 8
 		&& tile.tileAttachments[0].typeName == "half4" && tile.tileAttachments[0].name == "color",
 		"tile imageblock attachment");
-	report(!kernel.stageInRegionSpecializationIDs && decoded.outputInfo.functionInfos.size() == 3, "an absent stage-in region stays absent");
+	const auto& mesh = decoded.outputInfo.functionInfos.at("mesh");
+	report(mesh.type == Iridium::FunctionType::Mesh && mesh.payloadMemoryLength == 80
+		&& mesh.payloadMemoryAlignment == 16 && mesh.meshSharedMemoryLength == 32
+		&& mesh.stageInterface.size() == 1 && mesh.stageInterface[0].perPrimitive,
+		"mesh payload, shared memory and per-primitive output");
+	const auto& object = decoded.outputInfo.functionInfos.at("object");
+	report(object.type == Iridium::FunctionType::Object && object.maxTotalThreadsPerThreadgroup == 64
+		&& object.maxTotalThreadgroupsPerMeshGrid == 8, "object threadgroup and grid limits");
+	report(!kernel.stageInRegionSpecializationIDs && decoded.outputInfo.functionInfos.size() == 5, "an absent stage-in region stays absent");
 	report(vertex.textureFlags && vertex.textureFlags->pushConstantOffset == 32 && vertex.textureFlags->pushConstantSize == 48 && vertex.textureFlags->nullMaskOffset == 36 &&
 		vertex.textureFlags->srgbWriteMaskOffset == 64 && !decoded.outputInfo.functionInfos.at("a_kernel").textureFlags, "texture flags survive and absent ones stay absent");
 	report(vertex.gridSizeSpecializationIDs && (*vertex.gridSizeSpecializationIDs)[2] == 9 && !decoded.outputInfo.functionInfos.at("a_kernel").gridSizeSpecializationIDs, "grid size constants survive and absent ones stay absent");
