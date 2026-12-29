@@ -974,7 +974,7 @@ class FunctionPointerResolver {
 		if (name.size() > referenceSuffix.size() && name.compare(name.size() - referenceSuffix.size(), referenceSuffix.size(), referenceSuffix) == 0) {
 			return name.substr(0, name.size() - referenceSuffix.size());
 		}
-		return _link.linkable.count(name) ? name : std::string();
+		return (_link.linkable.count(name) || _link.imports.count(name)) ? name : std::string();
 	}
 
 	// The functions the entry function can reach: what it calls, the visible functions linked into the module, and
@@ -11417,8 +11417,44 @@ struct FunctionListEntry {
 	size_t bitcodeSize;
 };
 
+struct MetalLibraryContents {
+	std::vector<FunctionListEntry> functions;
+	Iridium::LibraryInfo info;
+};
+
+void readNameList(Iridium::ByteReader reader, std::vector<std::string>& names) {
+	auto count = reader.readIntegerLE<uint32_t>();
+	for (uint32_t i = 0; i < count; ++i) {
+		auto groupSize = reader.readIntegerLE<uint32_t>();
+		if (groupSize < sizeof(uint32_t)) {
+			throw std::runtime_error("Invalid Metal library name-list entry size");
+		}
+		auto group = reader.subrange(groupSize - sizeof(uint32_t));
+		std::string name;
+		while (group.remainingSize() >= 4) {
+			auto tag = group.readString(4);
+			if (tag == "ENDT") break;
+			auto tagSize = group.readIntegerLE<uint16_t>();
+			auto payload = group.subrange(tagSize);
+			if (tag == "NAME") name = std::string(payload.readVariableString());
+		}
+		if (!name.empty()) names.push_back(std::move(name));
+	}
+}
+
+void readDynamicInfo(Iridium::ByteReader reader, Iridium::LibraryInfo& info) {
+	while (reader.remainingSize() >= 4) {
+		auto tag = reader.readString(4);
+		if (tag == "ENDT") break;
+		auto tagSize = reader.readIntegerLE<uint16_t>();
+		auto payload = reader.subrange(tagSize);
+		if (tag == "NAME") info.installName = std::string(payload.readVariableString());
+		else if (tag == "DYNL") info.dependencies.emplace_back(payload.readVariableString());
+	}
+}
+
 // The functions a Metal library lists, with their bitcode.
-std::vector<FunctionListEntry> readFunctionList(const void* data, size_t size) {
+MetalLibraryContents readMetalLibrary(const void* data, size_t size) {
 	using namespace Iridium;
 	using Iridium::AIR::Function;
 	ByteReader reader(data, size);
@@ -11455,7 +11491,8 @@ std::vector<FunctionListEntry> readFunctionList(const void* data, size_t size) {
 
 	auto funcEntryCount = reader.readIntegerLE<uint32_t>();
 
-	std::vector<FunctionListEntry> entries;
+	MetalLibraryContents contents;
+	contents.info.dynamic = libType == 2;
 
 	for (size_t i = 0; i < funcEntryCount; ++i) {
 		auto tagGroupSize = reader.readIntegerLE<uint32_t>();
@@ -11508,10 +11545,56 @@ std::vector<FunctionListEntry> readFunctionList(const void* data, size_t size) {
 			}
 		}
 
-		entries.push_back(FunctionListEntry { funcType, funcName, bitcode, bitcodeSize });
+		contents.functions.push_back(FunctionListEntry { funcType, funcName, bitcode, bitcodeSize });
+		if (contents.info.dynamic && funcType == Function::Type::Unqualified) {
+			contents.info.exports.push_back(funcName);
+		}
 	}
 
-	return entries;
+	const uint64_t functionListEnd = funcListOffset + funcListSize;
+	uint64_t extensionEnd = bcOffset;
+	for (uint64_t section: { pubMetaOffset, privMetaOffset, bcOffset }) {
+		if (section >= functionListEnd) {
+			extensionEnd = std::min(extensionEnd, section);
+		}
+	}
+	if (extensionEnd < reader.offset()) {
+		throw std::runtime_error("Invalid Metal library metadata offset");
+	}
+	auto metadata = reader.subrange(extensionEnd - reader.offset());
+	auto extendedInfo = contents.info;
+	bool validExtension = false;
+	try {
+		while (metadata.remainingSize() >= 4) {
+			auto tag = metadata.readString(4);
+			if (tag == "ENDT") {
+				validExtension = true;
+				break;
+			}
+			if (metadata.remainingSize() < sizeof(uint16_t)) break;
+			auto tagSize = metadata.readIntegerLE<uint16_t>();
+			if (tagSize > metadata.remainingSize()) break;
+			auto tagPayload = metadata.subrange(tagSize);
+			if ((tag == "HDYN" || tag == "ILST") && tagSize == 16) {
+				auto offset = tagPayload.readIntegerLE<uint64_t>();
+				auto length = tagPayload.readIntegerLE<uint64_t>();
+				ByteReader payload(data, size);
+				payload.seek(offset);
+				auto range = payload.subrange(length);
+				if (tag == "HDYN") readDynamicInfo(range, extendedInfo);
+				else readNameList(range, extendedInfo.imports);
+			}
+		}
+	} catch (const std::runtime_error&) {
+		validExtension = false;
+	}
+	if (validExtension) contents.info = std::move(extendedInfo);
+
+	return contents;
+}
+
+std::vector<FunctionListEntry> readFunctionList(const void* data, size_t size) {
+	return readMetalLibrary(data, size).functions;
 }
 
 bool isEntryFunction(Iridium::AIR::Function::Type type) {
@@ -11521,10 +11604,23 @@ bool isEntryFunction(Iridium::AIR::Function::Type type) {
 
 }
 
+bool Iridium::inspect(const void* inputData, size_t inputSize, LibraryInfo& info, std::string* errorMessage) {
+	try {
+		info = readMetalLibrary(inputData, inputSize).info;
+		return true;
+	} catch (const std::exception& error) {
+		if (errorMessage) *errorMessage = error.what();
+		info = {};
+		return false;
+	}
+}
+
 // Only vertex, fragment and kernel functions are entry points. The others (visible functions, among them) are linked
 // into the entry functions that call them, so they are known before any entry function is made.
 Iridium::AIR::Library::Library(const void* data, size_t size) {
-	auto entries = readFunctionList(data, size);
+	auto contents = readMetalLibrary(data, size);
+	auto& entries = contents.functions;
+	_link.imports.insert(contents.info.imports.begin(), contents.info.imports.end());
 	for (auto& entry: entries) {
 		if (isEntryFunction(entry.type)) {
 			continue;
@@ -11545,7 +11641,9 @@ Iridium::AIR::Library::Library(const void* data, size_t size) {
 };
 
 Iridium::AIR::Library::Library(const void* data, size_t size, const std::string& entryName, const std::vector<LinkedFunction>& linked) {
-	auto entries = readFunctionList(data, size);
+	auto contents = readMetalLibrary(data, size);
+	auto& entries = contents.functions;
+	_link.imports.insert(contents.info.imports.begin(), contents.info.imports.end());
 	for (auto& entry: entries) {
 		if (!isEntryFunction(entry.type) && entry.bitcode && entry.bitcodeSize) {
 			_link.linkable.try_emplace(entry.name, LinkableFunction { static_cast<uint8_t>(entry.type), entry.bitcode, entry.bitcodeSize });
@@ -11561,11 +11659,15 @@ Iridium::AIR::Library::Library(const void* data, size_t size, const std::string&
 		auto found = std::find_if(it->second.begin(), it->second.end(), [&](const FunctionListEntry& entry) {
 			return entry.name == function.name;
 		});
-		if (found == it->second.end() || found->type != Function::Type::Visible || !found->bitcode || !found->bitcodeSize) {
-			throw std::runtime_error("The linked function " + function.name + " is not a visible function of its library");
+		const auto linkedInfo = readMetalLibrary(function.libraryData, function.librarySize).info;
+		const bool allowed = function.dynamicExport
+			? linkedInfo.dynamic && std::find(linkedInfo.exports.begin(), linkedInfo.exports.end(), function.name) != linkedInfo.exports.end()
+			: found != it->second.end() && found->type == Function::Type::Visible;
+		if (found == it->second.end() || !allowed || !found->bitcode || !found->bitcodeSize) {
+			throw std::runtime_error("The linked function " + function.name + " is not exported by its library");
 		}
 		_link.linkable[function.name] = LinkableFunction { static_cast<uint8_t>(found->type), found->bitcode, found->bitcodeSize };
-		_candidates.insert(function.name);
+		if (!function.dynamicExport) _candidates.insert(function.name);
 	}
 	// what a linked function calls directly may be in its own library
 	for (auto& [data, entries]: libraries) {

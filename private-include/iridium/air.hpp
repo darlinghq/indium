@@ -35,6 +35,8 @@ namespace Iridium {
 		/** The visible functions an entry function's calls can reach. */
 		struct LinkContext {
 			LinkableFunctions linkable;
+			// Functions declared by this library and supplied by a dynamic library at pipeline creation.
+			std::set<std::string> imports;
 			// the functions a call through an address can call, or nullptr for every visible function in `linkable`
 			const std::set<std::string>* candidates = nullptr;
 		};

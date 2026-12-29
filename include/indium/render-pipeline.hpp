@@ -15,6 +15,7 @@
 
 namespace Indium {
 	class Device;
+	class Library;
 	class RenderCommandEncoder;
 
 	struct RenderPipelineColorAttachmentDescriptor {
@@ -58,6 +59,8 @@ namespace Indium {
 		bool supportAddingVertexBinaryFunctions;
 		bool supportAddingFragmentBinaryFunctions;
 		std::vector<std::shared_ptr<BinaryArchive>> binaryArchives;
+		std::vector<std::shared_ptr<Library>> vertexPreloadedLibraries;
+		std::vector<std::shared_ptr<Library>> fragmentPreloadedLibraries;
 		std::shared_ptr<LinkedFunctions> vertexLinkedFunctions;
 		std::shared_ptr<LinkedFunctions> fragmentLinkedFunctions;
 	};

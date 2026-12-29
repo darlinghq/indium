@@ -10,6 +10,7 @@
 
 namespace Indium {
 	class Function;
+	class Library;
 	class PrivateDevice;
 	class PrivateFunction;
 
@@ -51,7 +52,9 @@ namespace Indium {
 	 * to be a visible function, and the function's direct calls of visible functions of other libraries have to be
 	 * linked. Throws std::invalid_argument when they are not, and std::runtime_error when the translation fails.
 	 */
-	std::shared_ptr<Function> linkPipelineFunction(const std::shared_ptr<PrivateDevice>& device, const std::shared_ptr<Function>& function, const std::shared_ptr<LinkedFunctions>& linked);
+	std::shared_ptr<Function> linkPipelineFunction(const std::shared_ptr<PrivateDevice>& device,
+		const std::shared_ptr<Function>& function, const std::shared_ptr<LinkedFunctions>& linked,
+		const std::vector<std::shared_ptr<Library>>& dynamicLibraries = {});
 
 	/**
 	 * Checks the same for a stage of a render pipeline, which links visible functions of the stage function's own

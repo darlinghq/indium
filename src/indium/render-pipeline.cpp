@@ -49,6 +49,12 @@ Indium::PrivateRenderPipelineState::PrivateRenderPipelineState(std::shared_ptr<P
 	}
 	checkRenderLinkedFunctions(descriptor.vertexFunction, descriptor.vertexLinkedFunctions);
 	checkRenderLinkedFunctions(descriptor.fragmentFunction, descriptor.fragmentLinkedFunctions);
+	_vertexFunction = std::dynamic_pointer_cast<PrivateFunction>(linkPipelineFunction(_privateDevice,
+		descriptor.vertexFunction, descriptor.vertexLinkedFunctions, descriptor.vertexPreloadedLibraries));
+	if (descriptor.fragmentFunction) {
+		_fragmentFunction = std::dynamic_pointer_cast<PrivateFunction>(linkPipelineFunction(_privateDevice,
+			descriptor.fragmentFunction, descriptor.fragmentLinkedFunctions, descriptor.fragmentPreloadedLibraries));
+	}
 	_vertexLinkedFunctions = descriptor.vertexLinkedFunctions;
 	_fragmentLinkedFunctions = descriptor.fragmentLinkedFunctions;
 	for (const auto& function: { _vertexFunction, _fragmentFunction }) {

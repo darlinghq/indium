@@ -106,25 +106,32 @@ namespace {
 	}
 
 	// throws when the function calls a visible function that neither its library nor `linked` has
-	void checkExternalFunctions(const Indium::PrivateFunction& function, const std::vector<std::shared_ptr<Indium::PrivateFunction>>& linked) {
+	void checkExternalFunctions(const Indium::PrivateFunction& function,
+		const std::vector<std::shared_ptr<Indium::PrivateFunction>>& linked,
+		const std::vector<std::shared_ptr<Indium::Library>>& dynamicLibraries) {
 		for (const auto& name: function.functionInfo().externalFunctions) {
 			bool found = std::any_of(linked.begin(), linked.end(), [&](const auto& candidate) {
 				return candidate->name() == name;
 			});
+			found = found || std::any_of(dynamicLibraries.begin(), dynamicLibraries.end(), [&](const auto& library) {
+				return library && std::find(library->exportedFunctions().begin(), library->exportedFunctions().end(), name) != library->exportedFunctions().end();
+			});
 			if (!found) {
-				throw std::invalid_argument("The function " + function.name() + " calls the visible function " + name + ", which the pipeline does not link");
+				throw std::invalid_argument("The function " + function.name() + " calls the missing symbol " + name);
 			}
 		}
 	}
 };
 
-std::shared_ptr<Indium::Function> Indium::linkPipelineFunction(const std::shared_ptr<PrivateDevice>& device, const std::shared_ptr<Function>& function, const std::shared_ptr<LinkedFunctions>& linked) {
+std::shared_ptr<Indium::Function> Indium::linkPipelineFunction(const std::shared_ptr<PrivateDevice>& device,
+	const std::shared_ptr<Function>& function, const std::shared_ptr<LinkedFunctions>& linked,
+	const std::vector<std::shared_ptr<Library>>& dynamicLibraries) {
 	auto privateFunction = std::dynamic_pointer_cast<PrivateFunction>(function);
 	auto functions = allLinked(linked);
 	if (!privateFunction) {
 		return function;
 	}
-	checkExternalFunctions(*privateFunction, functions);
+	checkExternalFunctions(*privateFunction, functions, dynamicLibraries);
 	const auto& info = privateFunction->functionInfo();
 	// the library's translation has no direct calls of visible functions of other libraries, and calls every visible
 	// function of the library through addresses, which covers a pipeline that links none of other libraries
@@ -146,6 +153,19 @@ std::shared_ptr<Indium::Function> Indium::linkPipelineFunction(const std::shared
 			throw std::invalid_argument("The linked function " + candidate->name() + " was not made from a Metal library");
 		}
 		linkedFunctions.push_back(Iridium::LinkedFunction { candidateAir->data(), candidateAir->size(), candidate->name() });
+	}
+	// translateLinked replaces an earlier definition of the same symbol with a later one. Add the
+	// libraries backwards so the first library in Metal's lookup order wins.
+	for (auto library = dynamicLibraries.rbegin(); library != dynamicLibraries.rend(); ++library) {
+		auto privateLibrary = std::dynamic_pointer_cast<PrivateLibrary>(*library);
+		if (!privateLibrary || !privateLibrary->isDynamic() || !privateLibrary->air()) {
+			throw std::invalid_argument("A preloaded library is not a dynamic Metal library");
+		}
+		for (const auto& name: privateLibrary->exportedFunctions()) {
+			linkedFunctions.push_back(Iridium::LinkedFunction {
+				privateLibrary->air()->data(), privateLibrary->air()->size(), name, true
+			});
+		}
 	}
 
 	size_t size = 0;
@@ -175,9 +195,6 @@ void Indium::checkRenderLinkedFunctions(const std::shared_ptr<Function>& functio
 		if (candidate->library() != privateFunction->library()) {
 			throw std::invalid_argument("The linked function " + candidate->name() + " is not in the library of the stage's function; a render pipeline links visible functions of that library only");
 		}
-	}
-	for (const auto& name: privateFunction->functionInfo().externalFunctions) {
-		throw std::invalid_argument("The function " + privateFunction->name() + " calls the visible function " + name + " of another library, which a render pipeline cannot link");
 	}
 };
 

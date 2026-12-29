@@ -604,5 +604,12 @@ namespace Indium {
 
 		/** The names of the functions newFunction can make, in no particular order. */
 		virtual std::vector<std::string> functionNames() const = 0;
+
+		/** Whether this came from a dynamic Metal library container. */
+		virtual bool isDynamic() const = 0;
+		virtual const std::string& installName() const = 0;
+		virtual const std::vector<std::string>& dynamicDependencies() const = 0;
+		virtual const std::vector<std::string>& importedFunctions() const = 0;
+		virtual const std::vector<std::string>& exportedFunctions() const = 0;
 	};
 };

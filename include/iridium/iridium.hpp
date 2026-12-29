@@ -278,6 +278,18 @@ namespace Iridium {
 		std::unordered_map<std::string, FunctionInfo> functionInfos;
 	};
 
+	/** The dynamic-linking information carried by a Metal library container. */
+	struct LibraryInfo {
+		bool dynamic = false;
+		std::string installName;
+		std::vector<std::string> dependencies;
+		std::vector<std::string> imports;
+		std::vector<std::string> exports;
+	};
+
+	/** Reads container metadata without translating its AIR modules. */
+	bool inspect(const void* inputData, size_t inputSize, LibraryInfo& info, std::string* errorMessage = nullptr);
+
 	/**
 	 * Identifies this build of the translator: its sources and flags, the LLVM it was built against and the
 	 * LLVM it loaded (after init()). Two builds with the same id translate the same AIR to the same SPIR-V, so
@@ -304,6 +316,8 @@ namespace Iridium {
 		const void* libraryData = nullptr;
 		size_t librarySize = 0;
 		std::string name;
+		/** Dynamic-library exports are direct calls, not function-table candidates. */
+		bool dynamicExport = false;
 	};
 
 	/**

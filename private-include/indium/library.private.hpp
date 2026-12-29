@@ -362,6 +362,12 @@ namespace Indium {
 		virtual std::shared_ptr<Function> newFunction(const std::string& name, const FunctionConstantValues& values, std::string* errorMessage = nullptr) override;
 		virtual std::shared_ptr<Device> device() override;
 		virtual std::vector<std::string> functionNames() const override;
+		virtual bool isDynamic() const override { return _metalLibraryInfo.dynamic; }
+		virtual const std::string& installName() const override { return _metalLibraryInfo.installName; }
+		virtual const std::vector<std::string>& dynamicDependencies() const override { return _metalLibraryInfo.dependencies; }
+		virtual const std::vector<std::string>& importedFunctions() const override { return _metalLibraryInfo.imports; }
+		virtual const std::vector<std::string>& exportedFunctions() const override { return _metalLibraryInfo.exports; }
+		void setMetalLibraryInfo(Iridium::LibraryInfo info) { _metalLibraryInfo = std::move(info); }
 
 		/** The hash of the module's code. */
 		const Sha256Digest& moduleDigest() const { return _moduleDigest; }
@@ -396,6 +402,7 @@ public:
 		std::map<std::pair<std::string, std::vector<uint32_t>>, VkShaderModule> _linkedModules;
 		std::set<uint32_t> _capabilities;
 		std::shared_ptr<const std::vector<uint8_t>> _air;
+		Iridium::LibraryInfo _metalLibraryInfo;
 	};
 
 	/** The functions of a library Iridium translated, as indium describes them. */

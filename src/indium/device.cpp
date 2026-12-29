@@ -1580,6 +1580,12 @@ Indium::PrivateLibrary::FunctionInfoMap Indium::functionInfosFromTranslation(con
 
 std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* data, size_t length, std::string* errorMessage) {
 	ensureLogicalDevice();
+	Iridium::LibraryInfo metalLibraryInfo;
+	std::string inspectError;
+	if (!Iridium::inspect(data, length, metalLibraryInfo, &inspectError)) {
+		if (errorMessage) *errorMessage = inspectError;
+		return nullptr;
+	}
 
 	// The module depends on nothing but the library's bytes (function constants are specialization constants
 	// of the module and are applied per function), so a library seen before, by this process or an earlier
@@ -1597,7 +1603,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
 		return function.second.functionType != FunctionType::Visible;
 	});
 	// a pipeline may translate a function again with the functions it links, from this library's bytes
-	bool linking = std::any_of(functionInfos.begin(), functionInfos.end(), [](const auto& function) {
+	bool linking = metalLibraryInfo.dynamic || !metalLibraryInfo.imports.empty() || std::any_of(functionInfos.begin(), functionInfos.end(), [](const auto& function) {
 		return function.second.functionType == FunctionType::Visible || function.second.callsThroughAddresses || !function.second.externalFunctions.empty();
 	});
 	auto library = hasEntryPoint
@@ -1607,6 +1613,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
 		auto bytes = static_cast<const uint8_t*>(data);
 		library->setAir(std::make_shared<const std::vector<uint8_t>>(bytes, bytes + length));
 	}
+	library->setMetalLibraryInfo(std::move(metalLibraryInfo));
 	return library;
 };
 

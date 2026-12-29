@@ -65,7 +65,8 @@ Indium::PrivateComputePipelineState::PrivateComputePipelineState(std::shared_ptr
 	if (!functionInfo().resourceArrayUnavailableReason.empty()) {
 		throw std::invalid_argument(functionInfo().resourceArrayUnavailableReason);
 	}
-	_descriptor.computeFunction = linkPipelineFunction(_privateDevice, _descriptor.computeFunction, _descriptor.linkedFunctions);
+	_descriptor.computeFunction = linkPipelineFunction(_privateDevice, _descriptor.computeFunction,
+		_descriptor.linkedFunctions, _descriptor.preloadedLibraries);
 
 	if (_descriptor.stageInputDescriptor) {
 		// TODO
