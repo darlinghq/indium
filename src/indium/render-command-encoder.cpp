@@ -1483,6 +1483,7 @@ void Indium::PrivateRenderCommandEncoder::useResources(const std::vector<std::sh
 	if (auto commandBuffer = _privateCommandBuffer.lock()) {
 		for (const auto& resource: resources) {
 			commandBuffer->noteTextureReference(std::dynamic_pointer_cast<Texture>(resource));
+			commandBuffer->retainResource(resource);
 		}
 	}
 	// The resources are reached through memory the draws' bindings do not show, and the pass cannot take a

@@ -56,6 +56,17 @@ bool known(Iridium::TextureAccessType value) {
 	return false;
 }
 
+bool known(Iridium::ArgumentBufferMemberKind value) {
+	switch (value) {
+		case Iridium::ArgumentBufferMemberKind::Texture:
+		case Iridium::ArgumentBufferMemberKind::Sampler:
+		case Iridium::ArgumentBufferMemberKind::Pointer:
+		case Iridium::ArgumentBufferMemberKind::Data:
+			return true;
+	}
+	return false;
+}
+
 bool known(Iridium::FunctionConstantInfo::Type value) {
 	switch (value) {
 		case Iridium::FunctionConstantInfo::Type::Bool:
@@ -159,6 +170,7 @@ public:
 
 	bool ok() const { return _ok; };
 	bool atEnd() const { return _position == _end; };
+	void invalidate() { _ok = false; };
 
 	uint8_t u8() { return take(1) ? *(_position - 1) : 0; };
 	uint32_t u32() { return take(4) ? get32(_position - 4) : 0; };
@@ -277,6 +289,36 @@ void write(Writer& out, const Iridium::ArgumentInfo& value) {
 	}
 }
 
+void write(Writer& out, const Iridium::ArgumentBufferInfo& value);
+
+void write(Writer& out, const Iridium::ArgumentBufferMemberInfo& value) {
+	const auto& [name, kind, id, arrayLength, offset, byteSize, textureAccessType, writable, nestedArgumentBuffer] = value;
+	out.string(name);
+	out.enumerator(kind);
+	out.u64(id);
+	out.u64(arrayLength);
+	out.u64(offset);
+	out.u64(byteSize);
+	out.enumerator(textureAccessType);
+	out.boolean(writable);
+	out.boolean(nestedArgumentBuffer != nullptr);
+	if (nestedArgumentBuffer) {
+		write(out, *nestedArgumentBuffer);
+	}
+}
+
+void write(Writer& out, const Iridium::ArgumentBufferInfo& value) {
+	const auto& [index, name, encodedLength, alignment, members] = value;
+	out.u64(index);
+	out.string(name);
+	out.u64(encodedLength);
+	out.u64(alignment);
+	out.u32(static_cast<uint32_t>(members.size()));
+	for (const auto& member: members) {
+		write(out, member);
+	}
+}
+
 void write(Writer& out, const Iridium::FunctionInfo::StageInterfaceField& value) {
 	const auto& [name, type, location] = value;
 	out.string(name);
@@ -292,7 +334,7 @@ void write(Writer& out, const Iridium::FunctionInfo::ThreadgroupArgumentInfo& va
 }
 
 void write(Writer& out, const Iridium::FunctionInfo& value) {
-	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, stageInterface, threadgroupArguments, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions, callsThroughAddresses, usesResourceHeap, textureFlags] = value;
+	const auto& [type, functionConstants, bindings, embeddedSamplers, arguments, argumentBuffers, stageInterface, threadgroupArguments, maxTotalThreadsPerThreadgroup, stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions, callsThroughAddresses, usesResourceHeap, textureFlags] = value;
 	out.enumerator(type);
 	out.u32(static_cast<uint32_t>(functionConstants.size()));
 	for (const auto& item: functionConstants) {
@@ -308,6 +350,10 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 	}
 	out.u32(static_cast<uint32_t>(arguments.size()));
 	for (const auto& item: arguments) {
+		write(out, item);
+	}
+	out.u32(static_cast<uint32_t>(argumentBuffers.size()));
+	for (const auto& item: argumentBuffers) {
 		write(out, item);
 	}
 	out.u32(static_cast<uint32_t>(stageInterface.size()));
@@ -369,8 +415,10 @@ constexpr size_t minEmbeddedSamplerBytes = 3 + 2 + 1 + 1 + 1 + 1 + 1 + 4 + 4;
 constexpr size_t minMemberBytes = 8 + 4 + 4;
 constexpr size_t minStageInterfaceFieldBytes = 4 + 4 + 4;
 constexpr size_t minArgumentBytes = 1 + 8 + 4 + 4 + 8 + 8 + 4;
+constexpr size_t minArgumentBufferMemberBytes = 4 + 1 + 4 * 8 + 1 + 1 + 1;
+constexpr size_t minArgumentBufferBytes = 8 + 4 + 8 + 8 + 4;
 constexpr size_t minThreadgroupArgumentBytes = 8 + 4 + 8;
-constexpr size_t minFunctionBytes = 1 + 6 * 4 + 8 + 1 + 1 + 4 + 1 + 1 + 1;
+constexpr size_t minFunctionBytes = 1 + 7 * 4 + 8 + 1 + 1 + 4 + 1 + 1 + 1;
 
 void read(Reader& in, Iridium::FunctionConstantInfo& value) {
 	value.name = in.string();
@@ -443,6 +491,38 @@ void read(Reader& in, Iridium::ArgumentInfo& value) {
 	}
 }
 
+void read(Reader& in, Iridium::ArgumentBufferInfo& value, size_t depth);
+
+void read(Reader& in, Iridium::ArgumentBufferMemberInfo& value, size_t depth) {
+	value.name = in.string();
+	value.kind = in.enumerator<Iridium::ArgumentBufferMemberKind>();
+	value.id = in.size();
+	value.arrayLength = in.size();
+	value.offset = in.size();
+	value.byteSize = in.size();
+	value.textureAccessType = in.enumerator<Iridium::TextureAccessType>();
+	value.writable = in.boolean();
+	if (in.boolean()) {
+		if (depth == 16) {
+			in.invalidate();
+			return;
+		}
+		value.nestedArgumentBuffer = std::make_shared<Iridium::ArgumentBufferInfo>();
+		read(in, *value.nestedArgumentBuffer, depth + 1);
+	}
+}
+
+void read(Reader& in, Iridium::ArgumentBufferInfo& value, size_t depth) {
+	value.index = in.size();
+	value.name = in.string();
+	value.encodedLength = in.size();
+	value.alignment = in.size();
+	value.members.resize(in.count(minArgumentBufferMemberBytes));
+	for (auto& member: value.members) {
+		read(in, member, depth);
+	}
+}
+
 template<class T>
 void readList(Reader& in, std::vector<T>& list, size_t minimumBytes) {
 	list.resize(in.count(minimumBytes));
@@ -457,6 +537,10 @@ void read(Reader& in, Iridium::FunctionInfo& value) {
 	readList(in, value.bindings, minBindingBytes);
 	readList(in, value.embeddedSamplers, minEmbeddedSamplerBytes);
 	readList(in, value.arguments, minArgumentBytes);
+	value.argumentBuffers.resize(in.count(minArgumentBufferBytes));
+	for (auto& argumentBuffer: value.argumentBuffers) {
+		read(in, argumentBuffer, 0);
+	}
 	readList(in, value.stageInterface, minStageInterfaceFieldBytes);
 	readList(in, value.threadgroupArguments, minThreadgroupArgumentBytes);
 	value.maxTotalThreadsPerThreadgroup = in.size();

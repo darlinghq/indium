@@ -343,6 +343,8 @@ namespace Indium {
 		 * members, a member without elements, or ids that two members have.
 		 */
 		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(const std::vector<ArgumentEncoderMember>& members) = 0;
+		/** Whether resource IDs in program-written argument buffers can address the device-wide resource heap. */
+		virtual bool supportsArgumentBuffersTier2() = 0;
 		virtual std::shared_ptr<DepthStencilState> newDepthStencilState(const DepthStencilDescriptor& descriptor) = 0;
 
 		/**

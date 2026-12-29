@@ -73,6 +73,45 @@ namespace {
 		return result;
 	}
 
+	Indium::ArgumentBufferInfo argumentBufferInfoFromIridium(const Iridium::ArgumentBufferInfo& source) {
+		static_assert(static_cast<uint8_t>(Iridium::ArgumentBufferMemberKind::Texture)
+			== static_cast<uint8_t>(Indium::ArgumentBufferMemberKind::Texture));
+		static_assert(static_cast<uint8_t>(Iridium::ArgumentBufferMemberKind::Sampler)
+			== static_cast<uint8_t>(Indium::ArgumentBufferMemberKind::Sampler));
+		static_assert(static_cast<uint8_t>(Iridium::ArgumentBufferMemberKind::Pointer)
+			== static_cast<uint8_t>(Indium::ArgumentBufferMemberKind::Pointer));
+		static_assert(static_cast<uint8_t>(Iridium::ArgumentBufferMemberKind::Data)
+			== static_cast<uint8_t>(Indium::ArgumentBufferMemberKind::Data));
+		static_assert(static_cast<uint8_t>(Iridium::TextureAccessType::Sample)
+			== static_cast<uint8_t>(Indium::TextureAccessType::Sample));
+		static_assert(static_cast<uint8_t>(Iridium::TextureAccessType::Fetch)
+			== static_cast<uint8_t>(Indium::TextureAccessType::Fetch));
+		Indium::ArgumentBufferInfo result;
+		result.index = source.index;
+		result.name = source.name;
+		result.encodedLength = source.encodedLength;
+		result.alignment = source.alignment;
+		result.readsMemory = true;
+		result.membersHaveBindings = false;
+		for (const auto& sourceMember: source.members) {
+			Indium::ArgumentBufferMember member;
+			member.name = sourceMember.name;
+			member.kind = static_cast<Indium::ArgumentBufferMemberKind>(sourceMember.kind);
+			member.id = sourceMember.id;
+			member.arrayLength = sourceMember.arrayLength;
+			member.offset = sourceMember.offset;
+			member.byteSize = sourceMember.byteSize;
+			member.textureAccessType = static_cast<Indium::TextureAccessType>(sourceMember.textureAccessType);
+			member.writable = sourceMember.writable;
+			if (sourceMember.nestedArgumentBuffer) {
+				member.nestedArgumentBuffer = std::make_shared<Indium::ArgumentBufferInfo>(
+					argumentBufferInfoFromIridium(*sourceMember.nestedArgumentBuffer));
+			}
+			result.members.push_back(std::move(member));
+		}
+		return result;
+	}
+
 	/**
 	 * Why the device cannot bind the arrays of textures and samplers the function's argument buffers have (each is
 	 * one descriptor binding with a descriptor count), or an empty string when it can, or when there are none.
@@ -108,7 +147,7 @@ namespace {
 		}
 		for (const auto& argumentBuffer: function.argumentBuffers) {
 			for (const auto& member: argumentBuffer.members) {
-				if (member.kind == Kind::Pointer || member.arrayLength == 1) {
+				if (member.kind == Kind::Pointer || member.kind == Kind::Data || member.arrayLength == 1) {
 					continue;
 				}
 				textureArrays = textureArrays || member.kind == Kind::Texture;
@@ -231,6 +270,9 @@ namespace {
 
 			for (const auto& argument: info.arguments) {
 				functionInfo.arguments.push_back(argumentInfoFromIridium(argument));
+			}
+			for (const auto& argumentBuffer: info.argumentBuffers) {
+				functionInfo.argumentBuffers.push_back(argumentBufferInfoFromIridium(argumentBuffer));
 			}
 
 			functionInfo.stageInRegionSpecializationIDs = info.stageInRegionSpecializationIDs;
@@ -1707,6 +1749,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 
 		auto& functionInfo = functionInfos[name];
 		functionInfo.functionType = functionReflection.functionType;
+		functionInfo.usesResourceHeap = functionReflection.usesResourceHeap;
 
 		// One descriptor binding number per resource in the set, so a producer
 		// that numbers two of them the same gets a set layout Vulkan rejects.
@@ -1814,7 +1857,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				std::map<size_t, size_t> byteRanges;
 
 				for (const auto& member: argumentBuffer.members) {
-					if (static_cast<size_t>(member.kind) > static_cast<size_t>(ArgumentBufferMemberKind::Pointer)) {
+					if (static_cast<size_t>(member.kind) > static_cast<size_t>(ArgumentBufferMemberKind::Data)) {
 						return fail(where + " has a member of an unknown kind");
 					}
 					if (member.arrayLength == 0) {
@@ -1834,7 +1877,10 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 					}
 					idRanges.emplace(member.id, member.id + member.arrayLength);
 
-					const size_t bytes = member.arrayLength * sizeof(uint64_t);
+					if (member.byteSize == 0 || member.arrayLength > std::numeric_limits<size_t>::max() / member.byteSize) {
+						return fail(where + " has the member '" + member.name + "' with a byte size that does not fit");
+					}
+					const size_t bytes = member.arrayLength * member.byteSize;
 					if (member.offset > argumentBuffer.encodedLength || bytes > argumentBuffer.encodedLength - member.offset) {
 						return fail(where + " has the member '" + member.name + "' at bytes " + std::to_string(member.offset) + " to " + std::to_string(member.offset + bytes) + ", outside its encoded length of " + std::to_string(argumentBuffer.encodedLength));
 					}
@@ -1845,12 +1891,15 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 					}
 					byteRanges.emplace(member.offset, member.offset + bytes);
 
-					if (member.kind != ArgumentBufferMemberKind::Pointer) {
+					if (!functionReflection.usesResourceHeap &&
+						(member.kind == ArgumentBufferMemberKind::Texture || member.kind == ArgumentBufferMemberKind::Sampler)) {
 						if (!usedInternalIndices.insert(member.internalIndex).second) {
 							return fail(where + " has the member '" + member.name + "' at descriptor binding " + std::to_string(member.internalIndex) + ", which another binding has");
 						}
-					} else if (member.arrayLength != 1) {
+					} else if (member.kind == ArgumentBufferMemberKind::Pointer && member.arrayLength != 1) {
 						return fail(where + " has the pointer member '" + member.name + "' with " + std::to_string(member.arrayLength) + " elements, and a pointer member is one");
+					} else if (member.kind == ArgumentBufferMemberKind::Data) {
+						// Data has no descriptor or address-block binding to validate.
 					} else if (!member.addressBlockMember) {
 						// read from the argument buffer's memory
 					} else if (*member.addressBlockMember >= maxBlockMembers) {
@@ -1866,7 +1915,7 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 				// a descriptor of another type than the module's image is a GPU fault, not an error Vulkan reports
 				const auto entryIt = spirvScan->entryPoints.find({ spirvExecutionModelForFunctionType(functionReflection.functionType), name });
 				for (const auto& member: argumentBuffer.members) {
-					if (member.kind != ArgumentBufferMemberKind::Texture || member.internalIndex > std::numeric_limits<uint32_t>::max()) {
+					if (functionReflection.usesResourceHeap || member.kind != ArgumentBufferMemberKind::Texture || member.internalIndex > std::numeric_limits<uint32_t>::max()) {
 						continue;
 					}
 					const auto key = static_cast<uint32_t>(member.internalIndex);
@@ -2232,9 +2281,15 @@ std::shared_ptr<Indium::ArgumentEncoder> Indium::PrivateDevice::newArgumentEncod
 	// descriptor encoder lays its members out in the order they are listed".
 	for (const auto& member: members) {
 		const size_t id = member.id;
-		if (member.arrayLength > (std::numeric_limits<uint32_t>::max() - info.encodedLength) / sizeof(uint64_t)) {
+		const size_t elementSize = member.kind == ArgumentBufferMemberKind::Data ? member.byteSize : sizeof(uint64_t);
+		const size_t alignment = member.kind == ArgumentBufferMemberKind::Data ? member.alignment : sizeof(uint64_t);
+		if (elementSize == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 ||
+			info.encodedLength > std::numeric_limits<uint32_t>::max() - (alignment - 1) ||
+			member.arrayLength > (std::numeric_limits<uint32_t>::max() - info.encodedLength) / elementSize) {
 			return nullptr;
 		}
+		info.encodedLength = (info.encodedLength + alignment - 1) & ~(alignment - 1);
+		info.alignment = std::max(info.alignment, alignment);
 
 		ArgumentBufferMember out;
 		out.name = "id " + std::to_string(id);
@@ -2242,10 +2297,17 @@ std::shared_ptr<Indium::ArgumentEncoder> Indium::PrivateDevice::newArgumentEncod
 		out.id = id;
 		out.arrayLength = member.arrayLength;
 		out.offset = info.encodedLength;
+		out.byteSize = elementSize;
 		info.members.push_back(std::move(out));
-		info.encodedLength += member.arrayLength * sizeof(uint64_t);
+		info.encodedLength += member.arrayLength * elementSize;
 	}
+	info.encodedLength = (info.encodedLength + info.alignment - 1) & ~(info.alignment - 1);
 	return std::make_shared<PrivateArgumentEncoder>(shared_from_this(), std::move(info));
+};
+
+bool Indium::PrivateDevice::supportsArgumentBuffersTier2() {
+	ensureLogicalDevice();
+	return argumentBuffersTier2ForResourceHeap(resourceHeap().layout() != VK_NULL_HANDLE);
 };
 
 std::shared_ptr<Indium::SamplerState> Indium::PrivateDevice::newSamplerState(const SamplerDescriptor& descriptor) {

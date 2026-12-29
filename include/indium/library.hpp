@@ -163,7 +163,11 @@ namespace Indium {
 		Sampler = 1,
 		/** A `device T*` or `constant T*` member: the address of a buffer. */
 		Pointer = 2,
+		/** Plain constant data stored in the argument buffer. */
+		Data = 3,
 	};
+
+	struct ArgumentBufferInfo;
 
 	/**
 	 * A member of an argument buffer, one resource (or an array of them) the app encodes with an
@@ -194,6 +198,10 @@ namespace Indium {
 		 * `offset + 8 * j`.
 		 */
 		size_t offset = 0;
+		/** Data members only: the bytes occupied by one array element. */
+		size_t byteSize = sizeof(uint64_t);
+		/** Pointer members only: the argument-buffer layout reached through the pointer, when known. */
+		std::shared_ptr<ArgumentBufferInfo> nestedArgumentBuffer;
 
 		/**
 		 * Pointer members only: the index of the member of the address block that holds the buffer's address. None
@@ -224,6 +232,11 @@ namespace Indium {
 		 * address block member): the Buffer binding at the same index is that memory, bound as any other buffer.
 		 */
 		bool readsMemory = false;
+		/**
+		 * Texture and Sampler members have descriptor bindings of their own (ArgumentBufferMember::internalIndex). Not so
+		 * for a function made from AIR, which reaches them through the resource heap, if it reads them at all.
+		 */
+		bool membersHaveBindings = true;
 	};
 
 	/**
@@ -235,6 +248,9 @@ namespace Indium {
 		size_t id = 0;
 		size_t arrayLength = 1;
 		ArgumentBufferMemberKind kind = ArgumentBufferMemberKind::Texture;
+		/** Data members only: size and required alignment of one element. */
+		size_t byteSize = sizeof(uint64_t);
+		size_t alignment = sizeof(uint64_t);
 	};
 
 	/**
@@ -442,6 +458,8 @@ namespace Indium {
 		 * shader cannot reach no matter what the caller binds.
 		 */
 		std::vector<BindingDescriptor> bindings;
+		/** The module indexes the device-wide resource heap with resource IDs read from argument-buffer memory. */
+		bool usesResourceHeap = false;
 
 		/**
 		 * The samplers the function carries with it. `bindings` entries with an
@@ -568,7 +586,7 @@ namespace Indium {
 		/** The function constants the function declares, in no particular order. */
 		virtual const std::vector<FunctionConstantInfo>& functionConstants() const = 0;
 
-		/** The argument buffers the function takes (FunctionReflection::argumentBuffers); none for a library made from AIR. */
+		/** The argument buffers the function takes (FunctionReflection::argumentBuffers). */
 		virtual const std::vector<ArgumentBufferInfo>& argumentBuffers() const = 0;
 
 		/**

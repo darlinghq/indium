@@ -274,12 +274,15 @@ namespace Indium {
 
 		// the resources recorded for the argument buffers are reached like the ones bound by index
 		for (const auto& argumentBuffer: info.argumentBuffers) {
+			if (info.usesResourceHeap || !argumentBuffer.membersHaveBindings) {
+				continue;
+			}
 			auto table = argumentTableOf(resources, argumentBuffer);
 			if (!table) {
 				continue;
 			}
 			for (const auto& member: argumentBuffer.members) {
-				if (member.kind == ArgumentBufferMemberKind::Sampler) {
+				if (member.kind == ArgumentBufferMemberKind::Sampler || member.kind == ArgumentBufferMemberKind::Data) {
 					continue;
 				}
 				for (size_t element = 0; element < member.arrayLength; ++element) {
@@ -472,8 +475,11 @@ namespace Indium {
 				}
 			}
 			for (const auto& argumentBuffer: info.argumentBuffers) {
+				if (info.usesResourceHeap || !argumentBuffer.membersHaveBindings) {
+					continue;
+				}
 				for (const auto& member: argumentBuffer.members) {
-					if (member.kind == ArgumentBufferMemberKind::Pointer) {
+					if (member.kind == ArgumentBufferMemberKind::Pointer || member.kind == ArgumentBufferMemberKind::Data) {
 						continue;
 					}
 					auto type = member.kind == ArgumentBufferMemberKind::Sampler ? VK_DESCRIPTOR_TYPE_SAMPLER : textureDescriptorType(bindingOfMember(member));
@@ -780,9 +786,12 @@ namespace Indium {
 				if (table) {
 					scratch.arguments.retain(table);
 				}
+				if (funcInfo.usesResourceHeap || !argumentBuffer.membersHaveBindings) {
+					continue;
+				}
 
 				for (const auto& member: argumentBuffer.members) {
-					if (member.kind == ArgumentBufferMemberKind::Pointer) {
+					if (member.kind == ArgumentBufferMemberKind::Pointer || member.kind == ArgumentBufferMemberKind::Data) {
 						continue;
 					}
 					const auto binding = bindingOfMember(member);

@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 #include <vector>
 #include <optional>
@@ -131,6 +132,35 @@ namespace Iridium {
 		std::vector<StructMemberInfo> members;
 	};
 
+	enum class ArgumentBufferMemberKind: uint8_t {
+		Texture,
+		Sampler,
+		Pointer,
+		Data,
+	};
+
+	struct ArgumentBufferInfo;
+
+	struct ArgumentBufferMemberInfo {
+		std::string name;
+		ArgumentBufferMemberKind kind = ArgumentBufferMemberKind::Data;
+		size_t id = 0;
+		size_t arrayLength = 1;
+		size_t offset = 0;
+		size_t byteSize = sizeof(uint64_t);
+		TextureAccessType textureAccessType = TextureAccessType::Sample;
+		bool writable = false;
+		std::shared_ptr<ArgumentBufferInfo> nestedArgumentBuffer;
+	};
+
+	struct ArgumentBufferInfo {
+		size_t index = 0;
+		std::string name;
+		size_t encodedLength = 0;
+		size_t alignment = 8;
+		std::vector<ArgumentBufferMemberInfo> members;
+	};
+
 	/**
 	 * A function constant ([[function_constant(n)]]) of a function, which the translated module exposes
 	 * as a SPIR-V specialization constant.
@@ -164,6 +194,7 @@ namespace Iridium {
 		std::vector<BindingInfo> bindings;
 		std::vector<EmbeddedSampler> embeddedSamplers;
 		std::vector<ArgumentInfo> arguments;
+		std::vector<ArgumentBufferInfo> argumentBuffers;
 
 		/**
 		 * The varyings that link a vertex function to a fragment function: for a vertex function its outputs, for

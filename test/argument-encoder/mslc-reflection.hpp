@@ -187,26 +187,39 @@ inline Indium::TextureAccessType textureAccess(const std::string& access) {
 	throw std::runtime_error("unknown texture access '" + access + "'");
 }
 
+inline Indium::ArgumentBufferInfo readArgumentBuffer(const Json& json);
+
 inline Indium::ArgumentBufferMember readMember(const Json& json) {
 	Indium::ArgumentBufferMember member;
 	member.name = json.at("name").str();
 	member.id = json.at("id").size_t_();
 	member.arrayLength = json.at("array_length").size_t_();
 	member.offset = json.at("offset").size_t_();
-	if (json.at("size").size_t_() != member.arrayLength * 8) {
-		throw std::runtime_error("a member whose size is not 8 bytes for each element");
+	const size_t size = json.at("size").size_t_();
+	if (member.arrayLength == 0 || size % member.arrayLength != 0) {
+		throw std::runtime_error("a member whose size does not match its array length");
 	}
-	member.internalIndex = json.at("descriptor").at("binding").size_t_();
+	member.byteSize = size / member.arrayLength;
 
 	const auto& kind = json.at("kind").str();
-	const auto& descriptorType = json.at("descriptor_type").str();
+	if (kind == "Data") {
+		member.kind = Indium::ArgumentBufferMemberKind::Data;
+		return member;
+	}
+	if (const auto* descriptor = json.find("descriptor")) {
+		member.internalIndex = descriptor->at("binding").size_t_();
+	}
 	if (kind == "Texture") {
 		member.kind = Indium::ArgumentBufferMemberKind::Texture;
 		member.textureAccessType = textureAccess(json.at("texture_access").str());
 		// descriptor_type decides what is bound, not texture_access: a read-only texture or texture_buffer is a sampled
 		// image or a uniform texel buffer, which indium binds for the access Sample (read by sampling) or Fetch (read by
 		// coordinate)
-		if (descriptorType == "SampledImage" || descriptorType == "UniformTexelBuffer") {
+		const auto* descriptor = json.find("descriptor_type");
+		const std::string descriptorType = descriptor ? descriptor->str() : std::string();
+		if (descriptorType.empty()) {
+			// Nested encoder metadata has no Vulkan descriptor of its own.
+		} else if (descriptorType == "SampledImage" || descriptorType == "UniformTexelBuffer") {
 			if (member.textureAccessType != Indium::TextureAccessType::Sample) {
 				member.textureAccessType = Indium::TextureAccessType::Fetch;
 			}
@@ -222,12 +235,27 @@ inline Indium::ArgumentBufferMember readMember(const Json& json) {
 		member.kind = Indium::ArgumentBufferMemberKind::Sampler;
 	} else if (kind == "Pointer") {
 		member.kind = Indium::ArgumentBufferMemberKind::Pointer;
-		member.addressBlockMember = json.at("member").size_t_();
+		if (const auto* blockMember = json.find("member")) {
+			member.addressBlockMember = blockMember->size_t_();
+		}
 		member.writable = json.at("access").str() == "ReadWrite";
+		if (const auto* nested = json.find("nested")) {
+			member.nestedArgumentBuffer = std::make_shared<Indium::ArgumentBufferInfo>(readArgumentBuffer(*nested));
+		}
 	} else {
 		throw std::runtime_error("unknown argument buffer member kind '" + kind + "'");
 	}
 	return member;
+}
+
+inline Indium::ArgumentBufferInfo readArgumentBuffer(const Json& json) {
+	Indium::ArgumentBufferInfo info;
+	info.encodedLength = json.at("encoded_length").size_t_();
+	info.alignment = json.at("alignment").size_t_();
+	for (const auto& member: json.at("members").array) {
+		info.members.push_back(readMember(member));
+	}
+	return info;
 }
 
 inline Indium::FunctionType functionType(const std::string& stage) {
@@ -252,13 +280,14 @@ inline Indium::LibraryReflection read(const std::string& document) {
 		for (const auto& binding: entry.at("bindings").array) {
 			const auto& kind = binding.at("kind").str();
 			if (kind == "ArgumentBuffer") {
-				Indium::ArgumentBufferInfo info;
+				Indium::ArgumentBufferInfo info = readArgumentBuffer(binding);
 				info.index = binding.at("metal_index").size_t_();
 				info.name = binding.at("name").str();
-				info.encodedLength = binding.at("encoded_length").size_t_();
-				info.alignment = binding.at("alignment").size_t_();
-				for (const auto& member: binding.at("members").array) {
-					info.members.push_back(readMember(member));
+				if (const auto* requirements = binding.find("requires")) {
+					for (const auto& requirement: requirements->array) {
+						info.readsMemory = info.readsMemory || requirement.str() == "buffer_memory";
+						function.usesResourceHeap = function.usesResourceHeap || requirement.str() == "resource_heap";
+					}
 				}
 				function.argumentBuffers.push_back(std::move(info));
 			} else if (kind == "Buffer") {
@@ -268,6 +297,8 @@ inline Indium::LibraryReflection read(const std::string& document) {
 				descriptor.internalIndex = binding.at("descriptor").at("binding").size_t_();
 				descriptor.addressBlockMember = binding.at("member").size_t_();
 				function.bindings.push_back(descriptor);
+			} else if (kind == "StageInput" || kind == "StageOutput") {
+				// These do not affect argument-buffer reflection.
 			} else {
 				throw std::runtime_error("binding kind '" + kind + "' is not read by this helper");
 			}

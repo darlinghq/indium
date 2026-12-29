@@ -277,6 +277,9 @@ namespace Indium {
 		                                                      int fd, uint64_t offset, uint64_t bytesPerRow);
 		virtual std::shared_ptr<SamplerState> newSamplerState(const SamplerDescriptor& descriptor) override;
 		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(const std::vector<ArgumentEncoderMember>& members) override;
+		/** The capability decision, split out so tests can supply either resource-heap result. */
+		static bool argumentBuffersTier2ForResourceHeap(bool resourceHeapAvailable) { return resourceHeapAvailable; }
+		virtual bool supportsArgumentBuffersTier2() override;
 		virtual std::shared_ptr<DepthStencilState> newDepthStencilState(const DepthStencilDescriptor& descriptor) override;
 		virtual std::shared_ptr<Event> newEvent() override;
 		virtual std::shared_ptr<SharedEvent> newSharedEvent() override;

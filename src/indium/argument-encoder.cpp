@@ -133,7 +133,20 @@ namespace {
 		auto& all = resources();
 		std::lock_guard lock(all.mutex);
 		auto it = (all.*byID).find(id);
-		return it == (all.*byID).end() ? nullptr : it->second.lock();
+		if (it == (all.*byID).end()) {
+			return nullptr;
+		}
+		if (auto object = it->second.lock()) {
+			return object;
+		}
+		for (auto entry = all.ids.begin(); entry != all.ids.end(); ++entry) {
+			if (entry->second.id == id) {
+				all.forget(entry->second);
+				all.ids.erase(entry);
+				break;
+			}
+		}
+		return nullptr;
 	}
 
 	Indium::ArgumentTable::BufferEntry bufferAt(uint64_t address) {
@@ -188,6 +201,9 @@ std::shared_ptr<Indium::ArgumentTable> Indium::syncedArgumentTable(PrivateBuffer
 		return table;
 	}
 	for (const auto& member: info.members) {
+		if (member.kind == ArgumentBufferMemberKind::Data) {
+			continue;
+		}
 		for (size_t element = 0; element < member.arrayLength; ++element) {
 			uint64_t value = 0;
 			std::memcpy(&value, memory + offset + member.offset + element * idSize, idSize);
@@ -246,6 +262,8 @@ void Indium::ArgumentTable::sync(size_t id, ArgumentBufferMemberKind kind, uint6
 			setBuffer(id, entry.buffer, entry.offset, value);
 			break;
 		}
+		case ArgumentBufferMemberKind::Data:
+			break;
 	}
 };
 
@@ -373,6 +391,29 @@ void Indium::PrivateArgumentEncoder::setArgumentBuffer(std::shared_ptr<Buffer> b
 	_table = privateBuffer->argumentTable(offset);
 	_buffer = std::move(privateBuffer);
 	_offset = offset;
+};
+
+void* Indium::PrivateArgumentEncoder::constantData(size_t index) {
+	const auto& member = memberAt(index, ArgumentBufferMemberKind::Data);
+	table();
+	auto memory = static_cast<char*>(_buffer->contents());
+	if (!memory) {
+		throw std::invalid_argument("constant data of argument buffer '" + _info.name + "' needs a mapped buffer");
+	}
+	return memory + _offset + member.offset + (index - member.id) * member.byteSize;
+};
+
+std::shared_ptr<Indium::ArgumentEncoder> Indium::PrivateArgumentEncoder::newArgumentEncoder(size_t index) {
+	const ArgumentBufferMember* member = nullptr;
+	try {
+		member = &memberAt(index, ArgumentBufferMemberKind::Pointer);
+	} catch (const std::invalid_argument&) {
+		return nullptr;
+	}
+	if (!member->nestedArgumentBuffer) {
+		return nullptr;
+	}
+	return std::make_shared<PrivateArgumentEncoder>(_privateDevice, *member->nestedArgumentBuffer);
 };
 
 void Indium::PrivateArgumentEncoder::writeSlot(const ArgumentBufferMember& member, size_t index, uint64_t value) {

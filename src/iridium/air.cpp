@@ -12,6 +12,7 @@
 #include <llvm/Config/llvm-config.h>
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <cmath>
 #include <numeric>
 
@@ -7637,6 +7638,196 @@ static std::vector<Iridium::StructMemberInfo> airStructMembers(LLVMValueRef node
 	return members;
 }
 
+namespace {
+
+size_t metadataInteger(LLVMValueRef value) {
+	return value && DynamicLLVM::LLVMIsAConstantInt(value)
+		? static_cast<size_t>(DynamicLLVM::LLVMConstIntGetZExtValue(value)) : 0;
+}
+
+std::string metadataString(LLVMValueRef value) {
+	return value && DynamicLLVM::LLVMIsAMDString(value)
+		? std::string(llvmMDStringToStringView(value)) : std::string();
+}
+
+LLVMValueRef metadataValue(const std::vector<LLVMValueRef>& fields, std::string_view key) {
+	for (size_t i = 0; i + 1 < fields.size(); ++i) {
+		if (fields[i] && DynamicLLVM::LLVMIsAMDString(fields[i])
+			&& llvmMDStringToStringView(fields[i]) == key) {
+			return fields[i + 1];
+		}
+	}
+	return nullptr;
+}
+
+std::vector<LLVMValueRef> metadataFields(LLVMValueRef node) {
+	std::vector<LLVMValueRef> fields(DynamicLLVM::LLVMGetMDNodeNumOperands(node));
+	DynamicLLVM::LLVMGetMDNodeOperands(node, fields.data());
+	return fields;
+}
+
+std::shared_ptr<Iridium::ArgumentBufferInfo> airArgumentBufferLayout(LLVMValueRef descriptor,
+	unsigned depth, std::set<LLVMValueRef>& active);
+
+std::vector<Iridium::ArgumentBufferMemberInfo> airArgumentBufferMembers(LLVMValueRef node,
+	unsigned depth, std::set<LLVMValueRef>& active, const std::string& prefix = {}, size_t baseOffset = 0) {
+	if (depth > 16) {
+		throw ImpossibleResultID("argument-buffer metadata is more than 16 levels deep");
+	}
+	if (!active.insert(node).second) {
+		throw ImpossibleResultID("argument-buffer metadata contains a cycle");
+	}
+	struct RemoveActive {
+		std::set<LLVMValueRef>& active;
+		LLVMValueRef node;
+		~RemoveActive() { active.erase(node); }
+	} remove { active, node };
+
+	auto fields = metadataFields(node);
+	std::vector<Iridium::ArgumentBufferMemberInfo> members;
+	LLVMValueRef nestedByValue = nullptr;
+	for (size_t i = 0; i < fields.size();) {
+		if (fields[i] && DynamicLLVM::LLVMIsAMDString(fields[i])) {
+			if (llvmMDStringToStringView(fields[i]) == "air.struct_type_info"
+				&& i + 1 < fields.size() && fields[i + 1] && DynamicLLVM::LLVMIsAMDNode(fields[i + 1])) {
+				nestedByValue = fields[i + 1];
+			}
+			i += 2;
+			continue;
+		}
+		if (i + 4 >= fields.size() || !DynamicLLVM::LLVMIsAConstantInt(fields[i])
+			|| !DynamicLLVM::LLVMIsAConstantInt(fields[i + 1])
+			|| !DynamicLLVM::LLVMIsAMDString(fields[i + 3]) || !DynamicLLVM::LLVMIsAMDString(fields[i + 4])) {
+			throw ImpossibleResultID("malformed air.struct_type_info argument-buffer member");
+		}
+		const size_t offset = metadataInteger(fields[i]);
+		const size_t size = metadataInteger(fields[i + 1]);
+		const std::string typeName = metadataString(fields[i + 3]);
+		const std::string name = metadataString(fields[i + 4]);
+		i += 5;
+		LLVMValueRef indirect = nullptr;
+		if (i < fields.size() && fields[i] && DynamicLLVM::LLVMIsAMDString(fields[i])
+			&& llvmMDStringToStringView(fields[i]) == "air.indirect_argument") {
+			++i;
+			if (i < fields.size()) {
+				if (fields[i] && DynamicLLVM::LLVMIsAMDNode(fields[i])) {
+					indirect = fields[i];
+				}
+				++i;
+			}
+		}
+
+		if (nestedByValue) {
+			auto nested = airArgumentBufferMembers(nestedByValue, depth + 1, active,
+				prefix + name + ".", baseOffset + offset);
+			members.insert(members.end(), std::make_move_iterator(nested.begin()),
+				std::make_move_iterator(nested.end()));
+			nestedByValue = nullptr;
+			continue;
+		}
+		if (!indirect) {
+			throw ImpossibleResultID("air.indirect_argument has no descriptor");
+		}
+
+		auto description = metadataFields(indirect);
+		if (description.size() < 2 || !DynamicLLVM::LLVMIsAMDString(description[1])) {
+			throw ImpossibleResultID("malformed air.indirect_argument descriptor");
+		}
+		const std::string kind = metadataString(description[1]);
+		Iridium::ArgumentBufferMemberInfo member;
+		member.name = prefix + name;
+		member.offset = baseOffset + offset;
+		member.byteSize = size;
+		member.id = metadataInteger(metadataValue(description, "air.location_index"));
+		for (size_t field = 2; field + 2 < description.size(); ++field) {
+			if (description[field] && DynamicLLVM::LLVMIsAMDString(description[field])
+				&& llvmMDStringToStringView(description[field]) == "air.location_index"
+				&& DynamicLLVM::LLVMIsAConstantInt(description[field + 2])) {
+				member.arrayLength = metadataInteger(description[field + 2]);
+				break;
+			}
+		}
+		if (member.arrayLength == 0 || size % member.arrayLength != 0) {
+			throw ImpossibleResultID("argument-buffer member size does not match its array length");
+		}
+		member.byteSize /= member.arrayLength;
+
+		if (kind == "air.texture") {
+			member.kind = Iridium::ArgumentBufferMemberKind::Texture;
+			if (std::find_if(description.begin(), description.end(), [](LLVMValueRef value) {
+				return value && DynamicLLVM::LLVMIsAMDString(value)
+					&& llvmMDStringToStringView(value) == "air.write";
+			}) != description.end()) {
+				member.textureAccessType = Iridium::TextureAccessType::Write;
+			} else if (std::find_if(description.begin(), description.end(), [](LLVMValueRef value) {
+				return value && DynamicLLVM::LLVMIsAMDString(value)
+					&& llvmMDStringToStringView(value) == "air.read_write";
+			}) != description.end()) {
+				member.textureAccessType = Iridium::TextureAccessType::ReadWrite;
+			} else if (std::find_if(description.begin(), description.end(), [](LLVMValueRef value) {
+				return value && DynamicLLVM::LLVMIsAMDString(value)
+					&& llvmMDStringToStringView(value) == "air.read";
+			}) != description.end()) {
+				// A read-only texture uses the sampled-image heap and is fetched by coordinates.
+				member.textureAccessType = Iridium::TextureAccessType::Fetch;
+			}
+		} else if (kind == "air.sampler") {
+			member.kind = Iridium::ArgumentBufferMemberKind::Sampler;
+		} else if (kind == "air.buffer" || kind == "air.indirect_buffer") {
+			member.kind = Iridium::ArgumentBufferMemberKind::Pointer;
+			member.writable = std::any_of(description.begin(), description.end(), [](LLVMValueRef value) {
+				return value && DynamicLLVM::LLVMIsAMDString(value)
+					&& llvmMDStringToStringView(value) == "air.read_write";
+			});
+			if (kind == "air.indirect_buffer") {
+				member.nestedArgumentBuffer = airArgumentBufferLayout(indirect, depth + 1, active);
+			}
+		} else if (kind == "air.indirect_constant") {
+			member.kind = Iridium::ArgumentBufferMemberKind::Data;
+		} else {
+			throw ImpossibleResultID("unsupported argument-buffer member kind " + kind + " (" + typeName + ")");
+		}
+		members.push_back(std::move(member));
+	}
+	return members;
+}
+
+std::shared_ptr<Iridium::ArgumentBufferInfo> airArgumentBufferLayout(LLVMValueRef descriptor,
+	unsigned depth, std::set<LLVMValueRef>& active) {
+	auto fields = metadataFields(descriptor);
+	auto structInfo = metadataValue(fields, "air.struct_type_info");
+	if (!structInfo || !DynamicLLVM::LLVMIsAMDNode(structInfo)) {
+		throw ImpossibleResultID("air.indirect_buffer has no air.struct_type_info");
+	}
+	auto result = std::make_shared<Iridium::ArgumentBufferInfo>();
+	result->index = metadataInteger(metadataValue(fields, "air.location_index"));
+	result->name = metadataString(metadataValue(fields, "air.arg_name"));
+	result->encodedLength = metadataInteger(metadataValue(fields, "air.arg_type_size"));
+	result->alignment = metadataInteger(metadataValue(fields, "air.arg_type_align_size"));
+	if (result->alignment == 0) {
+		result->alignment = 8;
+	}
+	result->members = airArgumentBufferMembers(structInfo, depth, active);
+	return result;
+}
+
+std::optional<Iridium::ArgumentBufferInfo> airArgumentBufferInfo(LLVMValueRef descriptor) {
+	auto fields = metadataFields(descriptor);
+	if (fields.size() < 2 || metadataString(fields[1]) != "air.indirect_buffer") {
+		return std::nullopt;
+	}
+	// The layout only serves argument encoders made from the function, which can run without it: a member this does not
+	// know (a function table, a command buffer) must not keep the function from being translated.
+	try {
+		std::set<LLVMValueRef> active;
+		return *airArgumentBufferLayout(descriptor, 0, active);
+	} catch (const ImpossibleResultID&) {
+		return std::nullopt;
+	}
+}
+
+}
+
 // The packed state of a constant sampler, from the initializer of its global variable. The state is one 64-bit
 // integer, or the first of the integers of an array (the compiler also emits a second word, which holds no
 // sampler state this translation uses).
@@ -8461,6 +8652,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		if (auto argument = airArgumentInfo(parameterOperands[i])) {
 			funcInfo.arguments.push_back(std::move(*argument));
 		}
+		if (auto argumentBuffer = airArgumentBufferInfo(parameterOperands[i])) {
+			funcInfo.argumentBuffers.push_back(std::move(*argumentBuffer));
+		}
 	}
 
 	// threadgroup memory arguments: arrays whose length is a specialization constant (see lowerThreadgroupArguments)
@@ -8652,7 +8846,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 							std::string(typeName) + " (" + std::to_string(3 * scalar->size) + "-byte elements)");
 					}
 				}
-				bufferMembers.push_back(SPIRV::Type::Member { physicalPointerType(builder), 8 * bufferIndex, {} });
+				// The decoration keeps this block type distinct from an AIR structure with the same pointer members.
+				bufferMembers.push_back(SPIRV::Type::Member { physicalPointerType(builder), 8 * bufferIndex,
+					{ SPIRV::Decoration { SPIRV::DecorationType::NonWritable, {} } } });
 				++bufferIndex;
 			}
 		}

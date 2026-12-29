@@ -99,9 +99,15 @@ namespace Indium {
 				// the members of the argument buffers, each a binding of its own
 				const auto stageFlags = functionTypeToVkShaderStageFlags(function->functionInfo().functionType);
 				for (const auto& argumentBuffer: function->functionInfo().argumentBuffers) {
+					if (function->functionInfo().usesResourceHeap || !argumentBuffer.membersHaveBindings) {
+						continue;
+					}
 					for (const auto& member: argumentBuffer.members) {
 						if (member.kind == ArgumentBufferMemberKind::Pointer) {
 							needUBO = true;
+							continue;
+						}
+						if (member.kind == ArgumentBufferMemberKind::Data) {
 							continue;
 						}
 						auto& binding = bindings.emplace_back();

@@ -105,6 +105,8 @@ namespace Indium {
 		virtual size_t encodedLength() const override;
 		virtual size_t alignment() const override;
 		virtual void setArgumentBuffer(std::shared_ptr<Buffer> buffer, size_t offset) override;
+		virtual void* constantData(size_t index) override;
+		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(size_t index) override;
 		virtual void setBuffer(std::shared_ptr<Buffer> buffer, size_t offset, size_t index) override;
 		virtual void setBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) override;
 		virtual void setTexture(std::shared_ptr<Texture> texture, size_t index) override;

@@ -174,8 +174,11 @@ namespace Indium {
 			}
 		}
 		for (const auto& argumentBuffer: info.argumentBuffers) {
+			if (info.usesResourceHeap || !argumentBuffer.membersHaveBindings) {
+				continue;
+			}
 			for (const auto& member: argumentBuffer.members) {
-				if (member.kind != ArgumentBufferMemberKind::Pointer) {
+				if (member.kind == ArgumentBufferMemberKind::Texture || member.kind == ArgumentBufferMemberKind::Sampler) {
 					add(bindingOfMember(member), member.arrayLength);
 				}
 			}
@@ -191,8 +194,11 @@ namespace Indium {
 			}
 		}
 		for (const auto& argumentBuffer: info.argumentBuffers) {
+			if (info.usesResourceHeap || !argumentBuffer.membersHaveBindings) {
+				continue;
+			}
 			for (const auto& member: argumentBuffer.members) {
-				if (member.kind != ArgumentBufferMemberKind::Pointer && member.arrayLength > 1) {
+				if ((member.kind == ArgumentBufferMemberKind::Texture || member.kind == ArgumentBufferMemberKind::Sampler) && member.arrayLength > 1) {
 					return true;
 				}
 			}

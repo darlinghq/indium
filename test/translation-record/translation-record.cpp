@@ -88,6 +88,27 @@ Indium::TranslationCache::Entry handMade() {
 	argument.members.push_back(StructMemberInfo { 32, "float4", "color" });
 	argument.members.push_back(StructMemberInfo { 48, "int", "count" });
 	vertex.arguments.push_back(argument);
+	ArgumentBufferInfo argumentBuffer;
+	argumentBuffer.index = 6;
+	argumentBuffer.name = "resources";
+	argumentBuffer.encodedLength = 24;
+	argumentBuffer.alignment = 8;
+	ArgumentBufferMemberInfo texture;
+	texture.name = "texture";
+	texture.kind = ArgumentBufferMemberKind::Texture;
+	texture.id = 2;
+	texture.arrayLength = 2;
+	texture.offset = 8;
+	texture.textureAccessType = TextureAccessType::Read;
+	ArgumentBufferMemberInfo pointer;
+	pointer.name = "nested";
+	pointer.kind = ArgumentBufferMemberKind::Pointer;
+	pointer.writable = true;
+	pointer.nestedArgumentBuffer = std::make_shared<ArgumentBufferInfo>();
+	pointer.nestedArgumentBuffer->encodedLength = 16;
+	pointer.nestedArgumentBuffer->alignment = 16;
+	argumentBuffer.members = { texture, pointer };
+	vertex.argumentBuffers.push_back(argumentBuffer);
 	vertex.stageInterface.push_back(Iridium::FunctionInfo::StageInterfaceField { "position", "Dv4_f", 0 });
 	vertex.stageInterface.push_back(Iridium::FunctionInfo::StageInterfaceField { "uv", "Dv2_f", 3 });
 	vertex.maxTotalThreadsPerThreadgroup = 1024;
@@ -134,6 +155,12 @@ void testHandMade() {
 	report(vertex.arguments.size() == 1 && vertex.arguments[0].name == "uniforms" && vertex.arguments[0].typeName == "Uniforms" && vertex.arguments[0].size == 64 &&
 		vertex.arguments[0].alignment == 16 && vertex.arguments[0].members.size() == 2 && vertex.arguments[0].members[1].name == "count" &&
 		vertex.arguments[0].members[1].offset == 48, "arguments and their members");
+	report(vertex.argumentBuffers.size() == 1 && vertex.argumentBuffers[0].name == "resources"
+		&& vertex.argumentBuffers[0].encodedLength == 24 && vertex.argumentBuffers[0].members.size() == 2
+		&& vertex.argumentBuffers[0].members[0].textureAccessType == Iridium::TextureAccessType::Read
+		&& vertex.argumentBuffers[0].members[1].nestedArgumentBuffer
+		&& vertex.argumentBuffers[0].members[1].nestedArgumentBuffer->alignment == 16,
+		"argument buffers and their nested layouts");
 	report(vertex.stageInterface.size() == 2 && vertex.stageInterface[1].name == "uv" && vertex.stageInterface[1].type == "Dv2_f" && vertex.stageInterface[1].location == 3 && vertex.stageInterface[0].name == "position", "stage interface");
 	const auto& threadgroupArguments = decoded.outputInfo.functionInfos.at("a_kernel").threadgroupArguments;
 	report(threadgroupArguments.size() == 2 && threadgroupArguments[0].index == 3 && threadgroupArguments[0].specializationID == 21 &&
