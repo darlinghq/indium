@@ -119,8 +119,10 @@ int main()
 			declaration->endEncoding();
 			require(dropping->copyReferencedTextureRoots().value().size() == 1, "the declaration is captured without a direct binding");
 			temporary.reset();
-			require(weak.expired() && !dropping->copyReferencedTextureRoots(), "an expired declared texture makes the snapshot incomplete");
-			puts("PASS a declaration keeps existing lifetime behavior and a dead root makes the snapshot incomplete");
+			// The GPU may still read what was declared, so the command buffer keeps it.
+			const auto declared = dropping->copyReferencedTextureRoots();
+			require(!weak.expired() && declared && declared->size() == 1, "a declared texture lives as long as its command buffer");
+			puts("PASS a declared texture stays alive and in the snapshot after its owner let go of it");
 		}
 
 		first.reset();

@@ -100,11 +100,14 @@ namespace Indium {
 	class PrivateArgumentEncoder: public ArgumentEncoder {
 	public:
 		PrivateArgumentEncoder(std::shared_ptr<PrivateDevice> device, ArgumentBufferInfo info);
+		PrivateArgumentEncoder(std::shared_ptr<PrivateDevice> device, const ArgumentMemberInfo& type);
 
 		virtual std::shared_ptr<Device> device() override;
 		virtual size_t encodedLength() const override;
 		virtual size_t alignment() const override;
 		virtual void setArgumentBuffer(std::shared_ptr<Buffer> buffer, size_t offset) override;
+		virtual void* constantData(size_t index) override;
+		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(size_t index) override;
 		virtual void setBuffer(std::shared_ptr<Buffer> buffer, size_t offset, size_t index) override;
 		virtual void setBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) override;
 		virtual void setTexture(std::shared_ptr<Texture> texture, size_t index) override;
@@ -123,6 +126,8 @@ namespace Indium {
 		ArgumentBufferInfo _info;
 		// the first id of each member, to the member's index in _info.members
 		std::map<size_t, size_t> _memberByFirstId;
+		std::map<size_t, ArgumentMemberInfo> _nestedBuffers;
+		bool _requiresMappedMemory = false;
 
 		std::shared_ptr<PrivateBuffer> _buffer;
 		size_t _offset = 0;

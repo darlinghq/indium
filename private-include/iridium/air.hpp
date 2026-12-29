@@ -35,11 +35,20 @@ namespace Iridium {
 		/** The visible functions an entry function's calls can reach. */
 		struct LinkContext {
 			LinkableFunctions linkable;
+			// Functions declared by this library and supplied by a dynamic library at pipeline creation.
+			std::set<std::string> imports;
 			// the functions a call through an address can call, or nullptr for every visible function in `linkable`
 			const std::set<std::string>* candidates = nullptr;
 		};
 
+		enum class StageInRegionBinding {
+			SpecializationConstants,
+			BufferAddress,
+		};
+
 		class Function {
+			friend class Library;
+
 		public:
 			enum class Type: uint8_t {
 				Vertex = 0,
@@ -49,6 +58,8 @@ namespace Iridium {
 				Visible = 4,
 				Extern = 5,
 				Intersection = 6,
+				Mesh = 7,
+				Object = 8,
 			};
 
 		private:
@@ -80,11 +91,21 @@ namespace Iridium {
 				size_t elementSize;
 			};
 			std::vector<ThreadgroupArgument> _threadgroupArguments;
+			// An explicit imageblock becomes one dispatch-sized workgroup array.
+			struct Imageblock {
+				LLVMValueRef global = nullptr;
+				size_t elementSize = 0;
+			};
+			Imageblock _imageblock;
+			bool _implicitImageblock = false;
+			LLVMValueRef _implicitImageblockDescription = nullptr;
 			// see FunctionInfo::externalFunctions and callsThroughAddresses
 			std::vector<std::string> _externalFunctions;
 			bool _callsThroughAddresses = false;
 
+			bool usesRasterOrderGroups() const;
 			void bindProgramScopeResources();
+			void lowerImageblock();
 			void lowerThreadgroupArguments();
 
 		public:
@@ -94,7 +115,8 @@ namespace Iridium {
 			 */
 			Function(Type type, const std::string& name, const void* bitcode, size_t bitcodeSize, const LinkContext* link = nullptr);
 
-			void analyze(SPIRV::Builder& builder, OutputInfo& outputInfo);
+			void analyze(SPIRV::Builder& builder, OutputInfo& outputInfo,
+				StageInRegionBinding regionBinding = StageInRegionBinding::SpecializationConstants);
 		};
 
 		class Library {
@@ -107,7 +129,7 @@ namespace Iridium {
 			OutputInfo _outputInfo;
 
 		public:
-			Library(const void* data, size_t size);
+			Library(const void* data, size_t size, const std::string* entry = nullptr);
 
 			/**
 			 * The library with only its entry function `entry`, which calls the visible functions `linked` (of this
@@ -117,7 +139,8 @@ namespace Iridium {
 
 			const Function* getFunction(const std::string& name) const;
 
-			void buildModule(SPIRV::Builder& builder, OutputInfo& outputInfo);
+			void buildModule(SPIRV::Builder& builder, OutputInfo& outputInfo,
+				StageInRegionBinding regionBinding = StageInRegionBinding::SpecializationConstants);
 		};
 	};
 };

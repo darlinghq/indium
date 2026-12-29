@@ -7,6 +7,8 @@
 #include <indium/buffer.private.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <algorithm>
+#include <stdexcept>
+#include <limits>
 
 namespace {
 	// copies, fills and blits are transfer operations
@@ -435,8 +437,16 @@ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Texture>& sou
 };
 
 void Indium::PrivateBlitCommandEncoder::fillBuffer(const std::shared_ptr<Buffer>& buffer, Range<size_t> range, uint8_t value) {
-	auto cmdbuf = _privateCommandBuffer.lock();
 	auto privateBuffer = std::dynamic_pointer_cast<PrivateBuffer>(buffer);
+	if (!privateBuffer || privateBuffer->device() != _privateDevice) return;
+	if (range.length > std::numeric_limits<size_t>::max() - range.start) {
+		throw std::invalid_argument("the fill range overflows");
+	}
+	// The range in the Metal encoder is clipped before it reaches Vulkan.
+	if (range.start >= privateBuffer->length()) return;
+	range.length = std::min(range.length, privateBuffer->length() - range.start);
+	if (!range.length) return;
+	auto cmdbuf = _privateCommandBuffer.lock();
 	cmdbuf->retainResource(privateBuffer);
 	uint32_t value32 =
 		((uint32_t)value << 24) |
@@ -668,6 +678,7 @@ void Indium::PrivateBlitCommandEncoder::waitForFence(const std::shared_ptr<Fence
 
 void Indium::PrivateBlitCommandEncoder::endEncoding() {
 	if (auto commandBuffer = _privateCommandBuffer.lock()) {
+		commandBuffer->endEncoderDebugGroups();
 		for (const auto& [index, attachment]: _descriptor.sampleBufferAttachments) {
 			PrivateCounterSampleBuffer::record(attachment.sampleBuffer, commandBuffer->commandBuffer(), attachment.endOfEncoderSampleIndex, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
 		}
@@ -678,6 +689,18 @@ void Indium::PrivateBlitCommandEncoder::endEncoding() {
 		commandBuffer->endEncoderSegment(_readOnlyTextures, _readWriteTextures);
 	}
 };
+
+void Indium::PrivateBlitCommandEncoder::insertDebugSignpost(const std::string& string) {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) commandBuffer->encoderInsertDebugSignpost(string);
+}
+
+void Indium::PrivateBlitCommandEncoder::pushDebugGroup(const std::string& string) {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) commandBuffer->encoderPushDebugGroup(string);
+}
+
+void Indium::PrivateBlitCommandEncoder::popDebugGroup() {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) commandBuffer->encoderPopDebugGroup();
+}
 
 void Indium::PrivateBlitCommandEncoder::sampleCounters(const std::shared_ptr<CounterSampleBuffer>& sampleBuffer, size_t sampleIndex, bool barrier) {
 	if (auto commandBuffer = _privateCommandBuffer.lock()) {

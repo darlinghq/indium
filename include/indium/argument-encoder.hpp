@@ -69,6 +69,12 @@ namespace Indium {
 		 */
 		virtual void setArgumentBuffer(std::shared_ptr<Buffer> buffer, size_t offset) = 0;
 
+		/** Returns mapped storage for a plain-data member. */
+		virtual void* constantData(size_t index) = 0;
+
+		/** Makes an encoder for the argument buffer reached by a pointer member. */
+		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(size_t index) = 0;
+
 		/**
 		 * Sets the member at `index`, an `[[id]]` of a pointer member (an element of an array of them has the id of
 		 * the element), to `buffer` at `offset`, or to nothing for a null `buffer`. The address of the buffer is also

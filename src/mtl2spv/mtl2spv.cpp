@@ -84,9 +84,19 @@ int main(int argc, char** argv) {
 				funcTypeCode = 'k';
 			} else if (it->second.type == Iridium::FunctionType::Visible) {
 				funcTypeCode = 'x';
+			} else if (it->second.type == Iridium::FunctionType::PostTessellationVertex) {
+				funcTypeCode = 't';
+			} else if (it->second.type == Iridium::FunctionType::Mesh) {
+				funcTypeCode = 'm';
+			} else if (it->second.type == Iridium::FunctionType::Object) {
+				funcTypeCode = 'o';
 			}
 
 			outFileJSON << "\t\t\"" << funcTypeCode << '@' << it->first << "\": {" << std::endl;
+			if (it->second.type == Iridium::FunctionType::PostTessellationVertex) {
+				outFileJSON << "\t\t\t\"patch-type\": \"" << (it->second.patchTopology == Iridium::PatchTopology::Triangle ? "triangle" : "quad") << "\"," << std::endl;
+				outFileJSON << "\t\t\t\"patch-control-point-count\": " << it->second.patchControlPointCount << "," << std::endl;
+			}
 
 			outFileJSON << "\t\t\t\"bindings\": [" << std::endl;
 			for (size_t i = 0; i < it->second.bindings.size(); ++i) {

@@ -3,6 +3,6 @@
 #include "fill-values.glsl"
 layout(location=0) out vec4 color;
 void main() {
-	float v = fillValues[int(gl_FragCoord.x)];
+	float v = uintBitsToFloat(fillValueBits[int(gl_FragCoord.x)]);
 	color = vec4(v, v, v, v);
 }

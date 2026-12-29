@@ -1,0 +1,20 @@
+// Copyright (C) 2026 Lubos Dolezel
+#version 460
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 1) in;
+
+struct PayloadData {
+	vec4 offsets[4];
+	uint count;
+};
+
+taskPayloadSharedEXT PayloadData payload;
+
+void main() {
+	for (uint i = 0; i < 4; ++i) {
+		payload.offsets[i] = vec4(-0.9 + 0.7 * float(i & 1u), -0.9 + 0.7 * float(i >> 1u), 0.0, 0.0);
+	}
+	payload.count = 4;
+	EmitMeshTasksEXT(4, 1, 1);
+}

@@ -10,7 +10,11 @@
 
 namespace Indium::TranslationRecord {
 	/** A file of another layout version is not read; a change to what the record holds bumps it. */
-	constexpr uint32_t layoutVersion = 11;  // 2: FunctionInfo::stageInterface, 3: FunctionInfo::gridSizeSpecializationIDs, 4: BindingInfo::arraySize, 5: FunctionInfo::externalFunctions and callsThroughAddresses, 6: FunctionConstantInfo::componentSpecializationIDs, 7: FunctionInfo::usesResourceHeap, 8: BindingInfo::pixelSampled, 9: FunctionInfo::textureFlags, 10: BindingInfo::arrayLength, 11: FunctionInfo::threadgroupArguments
+	// Layout 18 combines patch, imageblock and mesh metadata with recursive argument
+	// reflection, required function constants and dispatch-time stage-in regions.
+	// Sampler and atomic-image binding metadata is derived from the module at load time.
+	// Layout 19 invalidates raster order translations made with the GLSL450 memory model.
+	constexpr uint32_t layoutVersion = 19;
 
 	/**
 	 * What a cache file holds: a header (magic, layout version, the key the record is for, the size and

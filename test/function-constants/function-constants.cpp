@@ -123,6 +123,7 @@ int main(int argc, char** argv) {
 				continue;
 			}
 			ok = found->name == expected[i].name && found->type == expected[i].type
+				&& found->required == (expected[i].index != 3)
 				&& found->specializationID == 3 + expected[i].index && found->definedSpecializationID == 3 + 65536 + expected[i].index
 				&& specIds.count(found->specializationID) && specIds.count(found->definedSpecializationID);
 		}

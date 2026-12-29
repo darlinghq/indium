@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <iridium/spirv.hpp>
+#include <iridium/translation-budget.hpp>
 #include <optional>
 #include <functional>
 #include <stdexcept>
@@ -104,6 +105,7 @@ Iridium::SPIRV::Builder::InstructionState Iridium::SPIRV::Builder::beginInstruct
 
 void Iridium::SPIRV::Builder::endInstruction(InstructionState&& state) {
 	auto curr = state.writer->offset();
+	TranslationBudget::currentInstruction("SPIR-V emission", curr - state.position);
 	state.writer->seek(state.position);
 	encodeInstructionHeader(*state.writer, (curr - state.position) / sizeof(uint32_t), state.opcode);
 	state.writer->seek(curr);
@@ -115,6 +117,7 @@ Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::declareType(const Type& type) 
 	if (it != _typeIDs.end()) {
 		return it->second;
 	}
+	TranslationBudget::currentType("SPIR-V type declaration");
 
 	Type typeCopy = type;
 
@@ -215,6 +218,35 @@ void Iridium::SPIRV::Builder::setAddressingModel(AddressingModel addressingModel
 
 void Iridium::SPIRV::Builder::setMemoryModel(MemoryModel memoryModel) {
 	_memoryModel = memoryModel;
+	if (memoryModel == MemoryModel::Vulkan) requireCapability(Capability::VulkanMemoryModel);
+};
+
+Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::memoryScope(uint32_t scope) {
+	if (_memoryModel == MemoryModel::Vulkan && scope == 1) {
+		requireCapability(Capability::VulkanMemoryModelDeviceScope);
+	}
+	return declareConstantScalar<uint32_t>(scope);
+};
+
+uint32_t Iridium::SPIRV::Builder::memorySemantics(uint32_t semantics) const {
+	if (_memoryModel == MemoryModel::Vulkan) {
+		if (semantics & (0x4 | 0x8)) semantics |= 0x2000; // MakeAvailable
+		if (semantics & (0x2 | 0x8)) semantics |= 0x4000; // MakeVisible
+	}
+	return semantics;
+};
+
+std::vector<uint32_t> Iridium::SPIRV::Builder::imageOperands(
+	Opcode opcode, size_t mask, std::vector<uint32_t> operands) {
+	if (_memoryModel == MemoryModel::Vulkan) {
+		if (operands.size() == mask) operands.push_back(0);
+		operands[mask] |= 0x400; // NonPrivateTexel
+		if (opcode == Opcode::ImageRead || opcode == Opcode::ImageWrite) {
+			operands[mask] |= opcode == Opcode::ImageRead ? 0x200 : 0x100;
+			operands.push_back(memoryScope(5)); // QueueFamily, for MakeTexelVisible or MakeTexelAvailable
+		}
+	}
+	return operands;
 };
 
 void Iridium::SPIRV::Builder::setVersion(uint8_t major, uint8_t minor) {
@@ -298,6 +330,7 @@ void Iridium::SPIRV::Builder::addExecutionMode(ResultID functionID, const Execut
 Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::addGlobalVariable(ResultID typeID, StorageClass storageClass, ResultID initializer) {
 	auto resultID = reserveResultID();
 	_globalVariables[resultID] = GlobalVariable { storageClass, typeID, initializer };
+	setResultType(resultID, typeID);
 	return resultID;
 };
 
@@ -322,6 +355,7 @@ Iridium::SPIRV::FunctionInfo Iridium::SPIRV::Builder::declareFunction(ResultID f
 	std::vector<ResultID> paramIDs;
 	for (size_t i = 0; i < funcType.functionParameterTypes.size(); ++i) {
 		paramIDs.push_back(reserveResultID());
+		setResultType(paramIDs.back(), funcType.functionParameterTypes[i]);
 	}
 	auto funcInfo = PrivateFunctionInfo {
 		FunctionInfo {
@@ -373,6 +407,14 @@ void Iridium::SPIRV::Builder::endFunction() {
 	_currentFunctionWriter->seek(end);
 	_currentFunctionWriter = nullptr;
 };
+
+Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeFunctionCall(ResultID resultTypeID,
+	ResultID function, const std::vector<ResultID>& arguments) {
+	_currentFunctionInfo->calledFunctions.push_back(function);
+	std::vector<uint32_t> operands { function };
+	operands.insert(operands.end(), arguments.begin(), arguments.end());
+	return encodeOp(Opcode::FunctionCall, resultTypeID, operands);
+}
 
 Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::declareConstantScalarCommon(uintmax_t value, ResultID typeID, bool usesTwoWords, SpecializationID specializationID) {
 	auto key = std::make_pair(value, typeID);
@@ -567,7 +609,25 @@ Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeAccessChain(ResultID res
 		_currentFunctionWriter->writeIntegerLE<uint32_t>(index);
 	}
 	endInstruction(std::move(tmp));
+	setResultType(result, resultTypeID);
 	return result;
+};
+
+void Iridium::SPIRV::Builder::encodeMemoryAccess(ResultID pointer, uint8_t alignment) {
+	uint32_t access = alignment ? 0x02 : 0; // Aligned
+	if (_memoryModel == MemoryModel::Vulkan) {
+		const auto type = reverseLookupType(lookupResultType(pointer));
+		if (!type) {
+			// the access would stay private and lose its ordering
+			throw std::runtime_error("an access through a pointer of unknown type under the Vulkan memory model");
+		}
+		if (type->pointerStorageClass == StorageClass::PhysicalStorageBuffer
+			|| type->pointerStorageClass == StorageClass::Workgroup) {
+			access |= 0x20; // NonPrivatePointer makes the access participate in the barriers.
+		}
+	}
+	if (access) _currentFunctionWriter->writeIntegerLE<uint32_t>(access);
+	if (alignment) _currentFunctionWriter->writeIntegerLE<uint32_t>(alignment);
 };
 
 Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeLoad(ResultID resultTypeID, ResultID pointer, uint8_t alignment) {
@@ -576,11 +636,9 @@ Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeLoad(ResultID resultType
 	_currentFunctionWriter->writeIntegerLE<uint32_t>(resultTypeID);
 	_currentFunctionWriter->writeIntegerLE<uint32_t>(result);
 	_currentFunctionWriter->writeIntegerLE<uint32_t>(pointer);
-	if (alignment > 0) {
-		_currentFunctionWriter->writeIntegerLE<uint32_t>(0x02 /* aligned */);
-		_currentFunctionWriter->writeIntegerLE<uint32_t>(alignment);
-	}
+	encodeMemoryAccess(pointer, alignment);
 	endInstruction(std::move(tmp));
+	setResultType(result, resultTypeID);
 	return result;
 };
 
@@ -588,10 +646,7 @@ void Iridium::SPIRV::Builder::encodeStore(ResultID pointer, ResultID object, uin
 	auto tmp = beginInstruction(Opcode::Store, *_currentFunctionWriter);
 	_currentFunctionWriter->writeIntegerLE<uint32_t>(pointer);
 	_currentFunctionWriter->writeIntegerLE<uint32_t>(object);
-	if (alignment > 0) {
-		_currentFunctionWriter->writeIntegerLE<uint32_t>(0x02 /* aligned */);
-		_currentFunctionWriter->writeIntegerLE<uint32_t>(alignment);
-	}
+	encodeMemoryAccess(pointer, alignment);
 	endInstruction(std::move(tmp));
 };
 
@@ -664,6 +719,7 @@ Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeCompositeExtract(ResultI
 		_currentFunctionWriter->writeIntegerLE<uint32_t>(index);
 	}
 	endInstruction(std::move(tmp));
+	setResultType(result, resultTypeID);
 	return result;
 };
 
@@ -692,6 +748,7 @@ Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeConvertUToPtr(ResultID r
 	_currentFunctionWriter->writeIntegerLE<uint32_t>(result);
 	_currentFunctionWriter->writeIntegerLE<uint32_t>(target);
 	endInstruction(std::move(tmp));
+	setResultType(result, resultTypeID);
 	return result;
 };
 
@@ -702,6 +759,7 @@ Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeBitcast(ResultID resultT
 	_currentFunctionWriter->writeIntegerLE<uint32_t>(result);
 	_currentFunctionWriter->writeIntegerLE<uint32_t>(operand);
 	endInstruction(std::move(tmp));
+	setResultType(result, resultTypeID);
 	return result;
 };
 
@@ -851,6 +909,7 @@ Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodePhi(ResultID resultTypeI
 		_currentFunctionWriter->writeIntegerLE<uint32_t>(block);
 	}
 	endInstruction(std::move(tmp));
+	setResultType(result, resultTypeID);
 	return result;
 };
 
@@ -934,10 +993,20 @@ void* Iridium::SPIRV::Builder::finalize(size_t& outputSize) {
 	InstructionState tmp;
 
 	for (auto& entryPoint: _entryPoints) {
-		auto info = _functionInfos[entryPoint.functionID];
-		// TODO: when we add support for function calls, we'll need to keep track of which functions the entry points call (even indirectly),
-		//       so that we can obtain the full list of referenced global variables.
-		entryPoint.referencedGlobalVariables.insert(entryPoint.referencedGlobalVariables.end(), info.referencedGlobalVariables.begin(), info.referencedGlobalVariables.end());
+		std::vector<ResultID> pending { entryPoint.functionID };
+		std::unordered_set<ResultID> visited;
+		while (!pending.empty()) {
+			auto function = pending.back();
+			pending.pop_back();
+			if (!visited.insert(function).second) continue;
+			const auto& info = _functionInfos.at(function);
+			entryPoint.referencedGlobalVariables.insert(entryPoint.referencedGlobalVariables.end(),
+				info.referencedGlobalVariables.begin(), info.referencedGlobalVariables.end());
+			pending.insert(pending.end(), info.calledFunctions.begin(), info.calledFunctions.end());
+		}
+		std::sort(entryPoint.referencedGlobalVariables.begin(), entryPoint.referencedGlobalVariables.end());
+		entryPoint.referencedGlobalVariables.erase(std::unique(entryPoint.referencedGlobalVariables.begin(),
+			entryPoint.referencedGlobalVariables.end()), entryPoint.referencedGlobalVariables.end());
 	}
 
 	// emit SPIR-V magic number
@@ -1341,6 +1410,7 @@ void* Iridium::SPIRV::Builder::finalize(size_t& outputSize) {
 
 	// return final output size and extracted buffer
 	outputSize = _writer.size();
+	TranslationBudget::currentOutput(outputSize, "SPIR-V output");
 	return _writer.extractBuffer();
 };
 
@@ -1353,6 +1423,7 @@ Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeOp(Opcode opcode, Result
 		_currentFunctionWriter->writeIntegerLE<uint32_t>(operand);
 	}
 	endInstruction(std::move(tmp));
+	setResultType(result, resultTypeID);
 	return result;
 };
 

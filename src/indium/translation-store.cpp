@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Lubos Dolezel
 
 #include <indium/translation-store.private.hpp>
+#include <iridium/stage-in-region.private.hpp>
 #include <indium/cache-files.private.hpp>
 #include <indium/pipeline-cache.private.hpp>
 #include <record-id.hpp>
@@ -250,7 +251,8 @@ std::shared_ptr<const Indium::TranslationCache::Entry> Indium::TranslationStore:
 	size_t translatedSize = 0;
 	auto fresh = std::make_shared<TranslationCache::Entry>();
 	std::string reason;
-	void* translatedData = Iridium::translate(data, length, translatedSize, fresh->outputInfo, &reason);
+	void* translatedData = Iridium::translateWithStageInRegionBuffer(data, length, translatedSize, fresh->outputInfo,
+		&reason);
 
 	// translate() returns nullptr on failure, and a failed translation reports a zero output size, so
 	// there is no module to hand PrivateLibrary: it would call vkCreateShaderModule with a null pointer

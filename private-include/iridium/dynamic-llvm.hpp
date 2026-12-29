@@ -105,6 +105,10 @@ namespace Iridium {
 			_macro(LLVMBuildStore) \
 			_macro(LLVMBuildAdd) \
 			_macro(LLVMBuildMul) \
+			_macro(LLVMBuildUDiv) \
+			_macro(LLVMBuildURem) \
+			_macro(LLVMBuildBr) \
+			_macro(LLVMBuildCondBr) \
 			_macro(LLVMAddGlobalInAddressSpace) \
 			_macro(LLVMSetInitializer) \
 			_macro(LLVMSetGlobalConstant) \
@@ -202,6 +206,9 @@ namespace Iridium {
 			_macro(LLVMParseBitcodeInContext2) \
 			_macro(LLVMContextCreate) \
 			_macro(LLVMContextDispose) \
+			_macro(LLVMContextSetDiagnosticHandler) \
+			_macro(LLVMGetDiagInfoDescription) \
+			_macro(LLVMGetDiagInfoSeverity) \
 			_macro(LLVMPrintModuleToString) \
 			_macro(LLVMRunPasses) \
 			_macro(LLVMSetTarget) \

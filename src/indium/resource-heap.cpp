@@ -79,6 +79,7 @@ bool Indium::ResourceHeap::create() {
 
 	// the device enables every feature it has (see PrivateDevice::createLogicalDevice)
 	const struct { bool has; const char* name; } required[] = {
+		{ _device.nullDescriptorEnabled(), "nullDescriptor" },
 		{ features12.descriptorBindingPartiallyBound != VK_FALSE, "descriptorBindingPartiallyBound" },
 		{ features12.descriptorBindingSampledImageUpdateAfterBind != VK_FALSE, "descriptorBindingSampledImageUpdateAfterBind" },
 		{ features12.descriptorBindingStorageImageUpdateAfterBind != VK_FALSE, "descriptorBindingStorageImageUpdateAfterBind" },
@@ -270,10 +271,39 @@ uint32_t Indium::ResourceHeap::addSampler(PrivateSamplerState& sampler) {
 
 void Indium::ResourceHeap::removeTexture(uint32_t element) {
 	std::lock_guard lock(_mutex);
+	using Binding = Iridium::ResourceHeapBinding;
+	std::array<VkDescriptorImageInfo, 3> infos {};
+	std::array<VkWriteDescriptorSet, 3> writes {};
+	const std::array<Binding, 3> bindings { Binding::SampledImages, Binding::StorageImages, Binding::FetchImages };
+	for (size_t i = 0; i < writes.size(); ++i) {
+		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[i].dstSet = _set;
+		writes[i].dstBinding = static_cast<uint32_t>(bindings[i]);
+		writes[i].dstArrayElement = element;
+		writes[i].descriptorCount = 1;
+		writes[i].descriptorType = bindings[i] == Binding::StorageImages
+			? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+		writes[i].pImageInfo = &infos[i];
+	}
+	DynamicVK::vkUpdateDescriptorSets(_device.device(), writes.size(), writes.data(), 0, nullptr);
 	_textures.give(element);
 };
 
 void Indium::ResourceHeap::removeSampler(uint32_t element) {
 	std::lock_guard lock(_mutex);
+	using Binding = Iridium::ResourceHeapBinding;
+	std::array<VkDescriptorImageInfo, 2> infos {};
+	std::array<VkWriteDescriptorSet, 2> writes {};
+	const std::array<Binding, 2> bindings { Binding::Samplers, Binding::ComparisonSamplers };
+	for (size_t i = 0; i < writes.size(); ++i) {
+		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[i].dstSet = _set;
+		writes[i].dstBinding = static_cast<uint32_t>(bindings[i]);
+		writes[i].dstArrayElement = element;
+		writes[i].descriptorCount = 1;
+		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+		writes[i].pImageInfo = &infos[i];
+	}
+	DynamicVK::vkUpdateDescriptorSets(_device.device(), writes.size(), writes.data(), 0, nullptr);
 	_samplers.give(element);
 };

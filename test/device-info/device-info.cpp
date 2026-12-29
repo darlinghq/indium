@@ -73,6 +73,16 @@ int main() {
 		}
 		report(sampleCountsMatch, "texture sample counts");
 
+		VkFormatProperties3 r32Features { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3 };
+		VkFormatProperties2 r32Properties { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &r32Features };
+		Indium::DynamicVK::vkGetPhysicalDeviceFormatProperties2(physicalDevice, VK_FORMAT_R32_SFLOAT, &r32Properties);
+		constexpr auto r32ReadWrite = VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT
+			| VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT | VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+		const auto reported = device->pixelFormatCapabilities(Indium::PixelFormat::R32Float);
+		report(!!(reported & Indium::PixelFormatCapability::ReadWrite) ==
+			((r32Features.optimalTilingFeatures & r32ReadWrite) == r32ReadWrite),
+			"R32Float read-write support matches Vulkan format features");
+
 		// The conversions the device's answer goes through, with the expected values written out (not computed the
 		// way the code does), so that they are checked where the device reports no sparse properties too.
 		{

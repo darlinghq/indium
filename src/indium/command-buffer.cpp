@@ -35,6 +35,13 @@ static void invokeHandlers(const std::vector<Indium::CommandBuffer::Handler>& ha
 
 Indium::CommandBuffer::~CommandBuffer() {};
 
+static VkDebugUtilsLabelEXT debugLabel(const std::string& string) {
+	VkDebugUtilsLabelEXT label {};
+	label.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT;
+	label.pLabelName = string.c_str();
+	return label;
+}
+
 std::shared_ptr<Indium::CommandQueue> Indium::PrivateCommandBuffer::commandQueue() {
 	return _privateCommandQueue;
 };
@@ -49,6 +56,12 @@ Indium::PrivateCommandBuffer::PrivateCommandBuffer(std::shared_ptr<PrivateComman
 
 	_commandPool = _privateCommandQueue->acquireCommandPool();
 	_commandBuffer = newSegment();
+	if (auto* pool = _privateDevice->commandTimestampPool()) {
+		_timestamps = pool->acquire();
+		if (_timestamps) {
+			_timestamps->recordStart(_commandBuffer);
+		}
+	}
 };
 
 VkCommandBuffer Indium::PrivateCommandBuffer::newSegment() {
@@ -73,8 +86,24 @@ VkCommandBuffer Indium::PrivateCommandBuffer::newSegment() {
 		// TODO: same
 		abort();
 	}
+	if (!_debugGroups.empty() && debugLabelsEnabled() && DynamicVK::vkCmdBeginDebugUtilsLabelEXT) {
+		for (const auto& group: _debugGroups) {
+			auto label = debugLabel(group);
+			DynamicVK::vkCmdBeginDebugUtilsLabelEXT(segment, &label);
+		}
+	}
 	return segment;
 };
+
+VkResult Indium::PrivateCommandBuffer::endSegment(VkCommandBuffer segment) {
+	// A logical group can span encoders and event submissions. Balance the labels in each segment.
+	if (!_debugGroups.empty() && debugLabelsEnabled() && DynamicVK::vkCmdEndDebugUtilsLabelEXT) {
+		for (size_t i = 0; i < _debugGroups.size(); ++i) {
+			DynamicVK::vkCmdEndDebugUtilsLabelEXT(segment);
+		}
+	}
+	return DynamicVK::vkEndCommandBuffer(segment);
+}
 
 void Indium::PrivateCommandBuffer::endUntrackedEncoder() {
 	_hazards.fullBarrier(_commandBuffer);
@@ -93,7 +122,7 @@ void Indium::PrivateCommandBuffer::beginEncoderSegment(bool wantsPrologue) {
 		_hazards.fullBarrier(_commandBuffer);
 	}
 	// what was recorded so far ends here, so that copies for the encoder can go in front of its commands
-	if (DynamicVK::vkEndCommandBuffer(_commandBuffer) != VK_SUCCESS) {
+	if (endSegment(_commandBuffer) != VK_SUCCESS) {
 		// an unrecoverable failure, like the other command buffer calls that abort
 		abort();
 	}
@@ -182,7 +211,7 @@ void Indium::PrivateCommandBuffer::endEncoderSegment(const std::vector<std::shar
 		}
 	}
 
-	if (DynamicVK::vkEndCommandBuffer(_commandBuffer) != VK_SUCCESS) {
+	if (endSegment(_commandBuffer) != VK_SUCCESS) {
 		// an unrecoverable failure, like the other command buffer calls that abort
 		abort();
 	}
@@ -194,7 +223,7 @@ void Indium::PrivateCommandBuffer::endEncoderSegment(const std::vector<std::shar
 		for (const auto& texture: toRead) {
 			texture->recordBufferToImage(prologue);
 		}
-		DynamicVK::vkEndCommandBuffer(prologue);
+		endSegment(prologue);
 		_finishedSegments.push_back(prologue);
 	}
 	_finishedSegments.push_back(encoderSegment);
@@ -203,7 +232,7 @@ void Indium::PrivateCommandBuffer::endEncoderSegment(const std::vector<std::shar
 		for (const auto& texture: toWrite) {
 			texture->recordImageToBuffer(epilogue);
 		}
-		DynamicVK::vkEndCommandBuffer(epilogue);
+		endSegment(epilogue);
 		_finishedSegments.push_back(epilogue);
 	}
 
@@ -265,7 +294,23 @@ static std::vector<Indium::PrivateRenderCommandEncoder::LinearAttachmentCopy> li
 	return copies;
 }
 
+static void checkSamplePositions(const Indium::RenderPassDescriptor& descriptor) {
+	if (descriptor.samplePositions.empty()) return;
+	// A pass with a raster area is drawn at the standard positions.
+	// An attachmentless request without a raster area cannot use custom positions.
+	// Test: programmable-sample-positions.
+	if ((descriptor.renderTargetWidth && descriptor.renderTargetHeight)
+		|| (descriptor.depthAttachment && descriptor.depthAttachment->texture)
+		|| (descriptor.stencilAttachment && descriptor.stencilAttachment->texture)
+		|| std::any_of(descriptor.colorAttachments.begin(), descriptor.colorAttachments.end(),
+			[](const auto& attachment) { return !!attachment.texture; })) {
+		return;
+	}
+	throw std::runtime_error("programmable sample positions require VK_EXT_sample_locations, which this device does not support");
+}
+
 std::shared_ptr<Indium::RenderCommandEncoder> Indium::PrivateCommandBuffer::renderCommandEncoder(const RenderPassDescriptor& inDescriptor) {
+	checkSamplePositions(inDescriptor);
 	RenderPassDescriptor descriptor = inDescriptor;
 	auto copies = linearAttachmentCopies(privateDevice(), descriptor);
 	std::shared_ptr<BlitCommandEncoder> load;
@@ -296,7 +341,13 @@ std::shared_ptr<Indium::RenderCommandEncoder> Indium::PrivateCommandBuffer::rend
 
 	// the barriers for what the pass reads cannot be recorded once it has begun: they go in front of it
 	beginEncoderSegment(true);
-	auto encoder = std::make_shared<Indium::PrivateRenderCommandEncoder>(shared_from_this(), descriptor);
+	std::shared_ptr<PrivateRenderCommandEncoder> encoder;
+	try {
+		encoder = std::make_shared<PrivateRenderCommandEncoder>(shared_from_this(), descriptor);
+	} catch (...) {
+		_encoderSegmentOpen = false;
+		throw;
+	}
 	if (!copies.empty()) {
 		encoder->setLinearAttachmentCopies(std::move(copies));
 	}
@@ -309,9 +360,11 @@ std::shared_ptr<Indium::RenderCommandEncoder> Indium::PrivateCommandBuffer::rend
 };
 
 std::shared_ptr<Indium::ParallelRenderCommandEncoder> Indium::PrivateCommandBuffer::parallelRenderCommandEncoder(const RenderPassDescriptor& descriptor) {
-	// nothing is recorded until the pass ends, but it is an encoder in the meantime for what asks whether one is active
+	checkSamplePositions(descriptor);
+	auto encoder = std::make_shared<PrivateParallelRenderCommandEncoder>(shared_from_this(), descriptor);
+	// The pass is recorded at the end, but the encoder is active immediately.
 	_encoderActive = true;
-	return std::make_shared<Indium::PrivateParallelRenderCommandEncoder>(shared_from_this(), descriptor);
+	return encoder;
 };
 
 std::shared_ptr<Indium::BlitCommandEncoder> Indium::PrivateCommandBuffer::blitCommandEncoder() {
@@ -363,6 +416,52 @@ void Indium::PrivateCommandBuffer::encodeWaitForEvent(const std::shared_ptr<Even
 	addEventOperation(event, value, false);
 };
 
+void Indium::PrivateCommandBuffer::insertDebugSignpost(const std::string& string) {
+	encoderInsertDebugSignpost(string);
+}
+
+void Indium::PrivateCommandBuffer::pushDebugGroup(const std::string& string) {
+	if (!debugLabelsEnabled() || !_commandBuffer || !DynamicVK::vkCmdBeginDebugUtilsLabelEXT || !DynamicVK::vkCmdEndDebugUtilsLabelEXT) return;
+	_debugGroups.push_back(string);
+	auto label = debugLabel(_debugGroups.back());
+	DynamicVK::vkCmdBeginDebugUtilsLabelEXT(_commandBuffer, &label);
+}
+
+void Indium::PrivateCommandBuffer::popDebugGroup() {
+	if (_debugGroups.empty() || !debugLabelsEnabled() || !_commandBuffer) return;
+	DynamicVK::vkCmdEndDebugUtilsLabelEXT(_commandBuffer);
+	_debugGroups.pop_back();
+}
+
+void Indium::PrivateCommandBuffer::encoderInsertDebugSignpost(const std::string& string) {
+	if (debugLabelsEnabled() && _commandBuffer != VK_NULL_HANDLE && DynamicVK::vkCmdInsertDebugUtilsLabelEXT) {
+		auto label = debugLabel(string);
+		DynamicVK::vkCmdInsertDebugUtilsLabelEXT(_commandBuffer, &label);
+	}
+}
+
+void Indium::PrivateCommandBuffer::encoderPushDebugGroup(const std::string& string) {
+	if (debugLabelsEnabled() && _commandBuffer != VK_NULL_HANDLE
+		&& DynamicVK::vkCmdBeginDebugUtilsLabelEXT && DynamicVK::vkCmdEndDebugUtilsLabelEXT) {
+		auto label = debugLabel(string);
+		DynamicVK::vkCmdBeginDebugUtilsLabelEXT(_commandBuffer, &label);
+		++_encoderDebugGroupDepth;
+	}
+}
+
+void Indium::PrivateCommandBuffer::encoderPopDebugGroup() {
+	if (_encoderDebugGroupDepth != 0 && debugLabelsEnabled() && _commandBuffer != VK_NULL_HANDLE
+		&& DynamicVK::vkCmdEndDebugUtilsLabelEXT) {
+		DynamicVK::vkCmdEndDebugUtilsLabelEXT(_commandBuffer);
+		--_encoderDebugGroupDepth;
+	}
+}
+
+void Indium::PrivateCommandBuffer::endEncoderDebugGroups() {
+	if (!_commandBuffer || !debugLabelsEnabled()) return;
+	while (_encoderDebugGroupDepth != 0) encoderPopDebugGroup();
+}
+
 void Indium::PrivateCommandBuffer::addEventOperation(const std::shared_ptr<Event>& event, uint64_t value, bool signal) {
 	auto eventBase = std::dynamic_pointer_cast<PrivateEventBase>(event);
 	if (!eventBase || eventBase->core()->device() != _privateDevice) {
@@ -379,7 +478,7 @@ void Indium::PrivateCommandBuffer::addEventOperation(const std::shared_ptr<Event
 
 	// the operation takes effect between the commands recorded so far and the ones recorded next, so they end up
 	// in command buffers of their own
-	if (DynamicVK::vkEndCommandBuffer(_commandBuffer) != VK_SUCCESS) {
+	if (endSegment(_commandBuffer) != VK_SUCCESS) {
 		// an unrecoverable failure, like the other command buffer calls that abort
 		abort();
 	}
@@ -581,7 +680,11 @@ VkResult Indium::PrivateCommandBuffer::finishRecording() {
 		_hazards.fullBarrier(_commandBuffer);
 	}
 
-	return DynamicVK::vkEndCommandBuffer(_commandBuffer);
+	endEncoderDebugGroups();
+	if (_timestamps) {
+		_timestamps->recordEnd(_commandBuffer);
+	}
+	return endSegment(_commandBuffer);
 }
 
 void Indium::PrivateCommandBuffer::enqueue() {
@@ -991,7 +1094,7 @@ void Indium::PrivateCommandBuffer::appendExternalTransfers(Submission& submissio
 		dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
 		dependency.pImageMemoryBarriers = barriers.data();
 		DynamicVK::vkCmdPipelineBarrier2(segment, &dependency);
-		if (DynamicVK::vkEndCommandBuffer(segment) != VK_SUCCESS) {
+		if (endSegment(segment) != VK_SUCCESS) {
 			abort();
 		}
 		return VkCommandBufferSubmitInfo { VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, segment, 0 };
@@ -1030,13 +1133,18 @@ void Indium::PrivateCommandBuffer::recordDeviceLoss() {
 
 void Indium::PrivateCommandBuffer::markCompleted() {
 	std::vector<std::shared_ptr<PrivateBuffer>> invalidated;
+	std::shared_ptr<CommandTimestamps> timestamps;
 	bool submittedWork;
 	{
 		std::unique_lock lock(_mutex);
 		submittedWork = _submittedWork;
 		invalidated.swap(_hostInvalidatedBuffers);
+		timestamps = _timestamps;
 	}
 	if (submittedWork) {
+		if (timestamps) {
+			timestamps->resolve();
+		}
 		// the caller's memory gets what the GPU wrote before anything learns that the command buffer is done
 		_privateDevice->syncShadowBuffers(false);
 		for (const auto& buffer: invalidated) {
@@ -1213,3 +1321,14 @@ void Indium::PrivateCommandBuffer::waitUntilScheduled() {
 		_scheduledCondvar.wait(lock);
 	}
 };
+
+bool Indium::PrivateCommandBuffer::gpuTimeRange(uint64_t* startNanoseconds, uint64_t* endNanoseconds) const
+{
+	return _timestamps && _timestamps->timeRange(startNanoseconds, endNanoseconds);
+}
+
+bool Indium::CommandBuffer::gpuTimeRange(uint64_t* startNanoseconds, uint64_t* endNanoseconds) const
+{
+	auto buffer = dynamic_cast<const PrivateCommandBuffer*>(this);
+	return buffer && buffer->gpuTimeRange(startNanoseconds, endNanoseconds);
+}

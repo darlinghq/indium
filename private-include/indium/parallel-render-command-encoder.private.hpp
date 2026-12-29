@@ -27,6 +27,9 @@ namespace Indium {
 		void replay(RenderCommandEncoder& encoder);
 
 		virtual void endEncoding() override;
+		virtual void insertDebugSignpost(const std::string& string) override;
+		virtual void pushDebugGroup(const std::string& string) override;
+		virtual void popDebugGroup() override;
 
 		virtual void sampleCounters(const std::shared_ptr<CounterSampleBuffer>& sampleBuffer, size_t sampleIndex, bool barrier) override;
 		virtual void setRenderPipelineState(const std::shared_ptr<RenderPipelineState>& renderPipelineState) override;
@@ -53,6 +56,12 @@ namespace Indium {
 		virtual void setStencilStoreAction(StoreAction storeAction) override;
 		virtual void setStencilStoreActionOptions(StoreActionOptions options) override;
 		virtual void setVisibilityResultMode(VisibilityResultMode mode, size_t offset) override;
+		virtual void setTessellationFactorBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t instanceStride) override;
+		virtual void setTessellationFactorScale(float scale) override;
+		virtual void drawPatches(size_t controlPointCount, size_t patchStart, size_t patchCount, const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset, size_t instanceCount, size_t baseInstance) override;
+		virtual void drawIndexedPatches(size_t controlPointCount, size_t patchStart, size_t patchCount, const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset, const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset, size_t instanceCount, size_t baseInstance) override;
+		virtual void drawPatches(size_t controlPointCount, const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset, const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) override;
+		virtual void drawIndexedPatches(size_t controlPointCount, const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset, const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset, const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) override;
 		virtual void drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount, size_t baseInstance) override;
 		virtual void drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount) override;
 		virtual void drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount) override;
@@ -82,6 +91,30 @@ namespace Indium {
 		virtual void setFragmentSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) override;
 		virtual void setFragmentTexture(const std::shared_ptr<Texture>& texture, size_t index) override;
 		virtual void setFragmentTextures(std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) override;
+		virtual void setObjectBytes(const void* bytes, size_t length, size_t index) override;
+		virtual void setObjectBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) override;
+		virtual void setObjectBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) override;
+		virtual void setObjectBufferOffset(size_t offset, size_t index) override;
+		virtual void setObjectSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) override;
+		virtual void setObjectSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) override;
+		virtual void setObjectSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) override;
+		virtual void setObjectSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) override;
+		virtual void setObjectTexture(const std::shared_ptr<Texture>& texture, size_t index) override;
+		virtual void setObjectTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) override;
+		virtual void setObjectThreadgroupMemoryLength(size_t length, size_t index) override;
+		virtual void setMeshBytes(const void* bytes, size_t length, size_t index) override;
+		virtual void setMeshBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) override;
+		virtual void setMeshBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) override;
+		virtual void setMeshBufferOffset(size_t offset, size_t index) override;
+		virtual void setMeshSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) override;
+		virtual void setMeshSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) override;
+		virtual void setMeshSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) override;
+		virtual void setMeshSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) override;
+		virtual void setMeshTexture(const std::shared_ptr<Texture>& texture, size_t index) override;
+		virtual void setMeshTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) override;
+		virtual void drawMeshThreadgroups(Size threadgroupsPerGrid, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) override;
+		virtual void drawMeshThreads(Size threadsPerGrid, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) override;
+		virtual void drawMeshThreadgroups(const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) override;
 		virtual void useResource(std::shared_ptr<Resource> resource, ResourceUsage usage, RenderStages stages) override;
 		virtual void useResources(const std::vector<std::shared_ptr<Resource>>& resources, ResourceUsage usage, RenderStages stages) override;
 		virtual void useResource(std::shared_ptr<Resource> resource, ResourceUsage usage) override;
@@ -91,6 +124,7 @@ namespace Indium {
 		virtual void useHeaps(const std::vector<std::shared_ptr<Heap>>& heaps) override;
 		virtual void useHeaps(const std::vector<std::shared_ptr<Heap>>& heaps, RenderStages stages) override;
 		virtual void memoryBarrier(BarrierScope scope, RenderStages after, RenderStages before) override;
+		virtual void memoryBarrier(const std::vector<std::shared_ptr<Resource>>& resources, RenderStages after, RenderStages before) override;
 		virtual void updateFence(const std::shared_ptr<Fence>& fence, RenderStages after) override;
 		virtual void waitForFence(const std::shared_ptr<Fence>& fence, RenderStages before) override;
 
@@ -98,6 +132,7 @@ namespace Indium {
 		void record(std::function<void(RenderCommandEncoder&)> call);
 
 		std::vector<std::function<void(RenderCommandEncoder&)>> _calls;
+		size_t _debugGroupDepth = 0;
 	};
 
 	class PrivateParallelRenderCommandEncoder: public ParallelRenderCommandEncoder {
@@ -113,13 +148,17 @@ namespace Indium {
 		virtual void setStencilStoreAction(StoreAction storeAction) override;
 		virtual void setStencilStoreActionOptions(StoreActionOptions options) override;
 		virtual void endEncoding() override;
+		virtual void insertDebugSignpost(const std::string& string) override;
+		virtual void pushDebugGroup(const std::string& string) override;
+		virtual void popDebugGroup() override;
 
 	private:
 		std::weak_ptr<PrivateCommandBuffer> _commandBuffer;
 		std::mutex _mutex;
 		// the pass as it is when it ends: the store actions can change until then
 		RenderPassDescriptor _descriptor;
-		std::vector<std::shared_ptr<RecordingRenderCommandEncoder>> _encoders;
+		std::vector<std::function<void(PrivateRenderCommandEncoder&)>> _calls;
+		bool _hasChild = false;
 		bool _ended = false;
 	};
 };

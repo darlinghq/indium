@@ -1,4 +1,6 @@
 #include <indium/render-command-encoder.private.hpp>
+#include <indium/tile-render-pipeline.private.hpp>
+#include <indium/tile-attachment-copy.private.hpp>
 #include <indium/command-buffer.private.hpp>
 #include <indium/render-pass.hpp>
 #include <indium/command-queue.private.hpp>
@@ -7,6 +9,7 @@
 #include <indium/texture.private.hpp>
 #include <indium/render-pipeline.private.hpp>
 #include <indium/types.private.hpp>
+#include <indium/tessellation.private.hpp>
 #include <indium/buffer.private.hpp>
 #include <indium/library.private.hpp>
 #include <indium/sampler.private.hpp>
@@ -369,7 +372,13 @@ void Indium::PrivateRenderCommandEncoder::beginRenderPass(bool withInputAttachme
 		vertex.srcSubpass = 0;
 		vertex.dstSubpass = 0;
 		vertex.srcStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
-		vertex.dstStageMask = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		if (_privateDevice->tessellationShaderEnabled()) {
+			vertex.srcStageMask |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+		}
+		if (_privateDevice->meshShaderEnabled()) {
+			vertex.srcStageMask |= VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT;
+		}
+		vertex.dstStageMask = vertex.srcStageMask | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 		vertex.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 		vertex.dstAccessMask = vertex.srcAccessMask;
 	}
@@ -498,6 +507,8 @@ void Indium::PrivateRenderCommandEncoder::applyDefaultState() {
 
 void Indium::PrivateRenderCommandEncoder::resetState() {
 	_privatePSO.reset();
+	_tilePSO.reset();
+	_objectThreadgroupMemoryLengths.clear();
 	// endEncoding() syncs the textures any earlier command of the pass used, so those survive the reset.
 	for (auto& resources: _functionResources) {
 		auto used = std::move(resources.usedTextures);
@@ -506,6 +517,10 @@ void Indium::PrivateRenderCommandEncoder::resetState() {
 	}
 	_triangleFillMode = TriangleFillMode::Fill;
 	_depthClipMode = DepthClipMode::Clip;
+	_tessellationFactorBuffer.reset();
+	_tessellationFactorBufferOffset = 0;
+	_tessellationFactorInstanceStride = 0;
+	_tessellationFactorScale = 1.0f;
 	applyDefaultState();
 	setStencilReferenceValue(0);
 	setVisibilityResultMode(VisibilityResultMode::Disabled, 0);
@@ -585,6 +600,10 @@ bool Indium::PrivateRenderCommandEncoder::readsInputAttachments() const {
 void Indium::PrivateRenderCommandEncoder::setRenderPipelineState(const std::shared_ptr<RenderPipelineState>& renderPipelineState) {
 	if (!_renderPass) return;
 	auto buf = _privateCommandBuffer.lock();
+	if (auto tile = std::dynamic_pointer_cast<PrivateTileRenderPipelineState>(renderPipelineState)) {
+		_tilePSO = tile;
+		return;
+	}
 	auto pipeline = std::dynamic_pointer_cast<PrivateRenderPipelineState>(renderPipelineState);
 	if (pipeline) {
 		// before the pipeline is made: it is made for the render pass it is first used in
@@ -738,15 +757,41 @@ bool Indium::PrivateRenderCommandEncoder::updateBindings() {
 		}
 	}
 
-	std::array<VkDescriptorSet, 2> descriptorSets = createDescriptorSets(_privatePSO->descriptorSetLayouts().layouts, _descriptorPools, _privateDevice, { _functionResources[0], _functionResources[1] }, { _privatePSO->vertexFunctionInfo(), _privatePSO->fragmentFunctionInfo() }, _keepAliveBuffers, _scratch, &colorTextures);
-
-	DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, _privatePSO->pipelineLayout(), 0, descriptorSets.size(), descriptorSets.data(), 0, nullptr);
+	if (_privatePSO->meshPipeline()) {
+		auto descriptorSets = createDescriptorSets(_privatePSO->descriptorSetLayouts().layouts, _descriptorPools, _privateDevice,
+			{ _functionResources[2], _functionResources[3], _functionResources[1] },
+			{ _privatePSO->objectFunctionInfo(), _privatePSO->meshFunctionInfo(), _privatePSO->fragmentFunctionInfo() },
+			_keepAliveBuffers, _scratch, &colorTextures);
+		DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_GRAPHICS,
+			_privatePSO->pipelineLayout(), 0, descriptorSets.size(), descriptorSets.data(), 0, nullptr);
+		pushTextureFlags(buf->commandBuffer(), _privatePSO->pipelineLayout(), VK_SHADER_STAGE_TASK_BIT_EXT,
+			_privatePSO->objectFunctionInfo(), _functionResources[2]);
+		pushTextureFlags(buf->commandBuffer(), _privatePSO->pipelineLayout(), VK_SHADER_STAGE_MESH_BIT_EXT,
+			_privatePSO->meshFunctionInfo(), _functionResources[3]);
+		pushTextureFlags(buf->commandBuffer(), _privatePSO->pipelineLayout(), VK_SHADER_STAGE_FRAGMENT_BIT,
+			_privatePSO->fragmentFunctionInfo(), _functionResources[1]);
+	} else {
+		std::array<VkDescriptorSetLayout, 2> layouts {
+			_privatePSO->descriptorSetLayouts().layouts[0], _privatePSO->descriptorSetLayouts().layouts[1],
+		};
+		auto descriptorSets = createDescriptorSets(layouts, _descriptorPools, _privateDevice,
+			{ _functionResources[0], _functionResources[1] },
+			{ _privatePSO->vertexFunctionInfo(), _privatePSO->fragmentFunctionInfo() },
+			_keepAliveBuffers, _scratch, &colorTextures);
+		DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_GRAPHICS,
+			_privatePSO->pipelineLayout(), 0, descriptorSets.size(), descriptorSets.data(), 0, nullptr);
+		pushTextureFlags(buf->commandBuffer(), _privatePSO->pipelineLayout(), _privatePSO->tessellation()
+			? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT,
+			_privatePSO->vertexFunctionInfo(), _functionResources[0]);
+		pushTextureFlags(buf->commandBuffer(), _privatePSO->pipelineLayout(), VK_SHADER_STAGE_FRAGMENT_BIT,
+			_privatePSO->fragmentFunctionInfo(), _functionResources[1]);
+	}
 	if (_privatePSO->usesResourceHeap()) {
 		auto heap = _privateDevice->resourceHeap().set();
-		DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, _privatePSO->pipelineLayout(), Iridium::resourceHeapSet, 1, &heap, 0, nullptr);
+		uint32_t set = _privatePSO->meshPipeline() ? 3 : Iridium::resourceHeapSet;
+		DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_GRAPHICS,
+			_privatePSO->pipelineLayout(), set, 1, &heap, 0, nullptr);
 	}
-	pushTextureFlags(buf->commandBuffer(), _privatePSO->pipelineLayout(), VK_SHADER_STAGE_VERTEX_BIT, _privatePSO->vertexFunctionInfo(), _functionResources[0]);
-	pushTextureFlags(buf->commandBuffer(), _privatePSO->pipelineLayout(), VK_SHADER_STAGE_FRAGMENT_BIT, _privatePSO->fragmentFunctionInfo(), _functionResources[1]);
 
 	const auto& vertexInputBindings = _privatePSO->vertexInputBindings();
 	const auto& fallbackSafe = _privatePSO->vertexInputFallbackSafe();
@@ -816,8 +861,78 @@ bool Indium::PrivateRenderCommandEncoder::updateBindings() {
 	return true;
 };
 
+bool Indium::PrivateRenderCommandEncoder::pushTessellationMetadata(size_t patchStart, size_t baseInstance,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset) {
+	if (!_privatePSO || !_privatePSO->tessellation() || !_tessellationFactorBuffer
+		|| _tessellationFactorBufferOffset >= _tessellationFactorBuffer->length()
+		|| _tessellationFactorInstanceStride > UINT32_MAX) return false;
+	const auto& descriptor = _privatePSO->vertexDescriptor();
+	TessellationDrawMetadata metadata;
+	if (descriptor) for (const auto& [location, attribute]: descriptor->attributes) {
+		if (attribute.format == VertexFormat::Invalid) continue;
+		if (attribute.bufferIndex >= metadata.vertexBuffers.size()) return false;
+		if (attribute.bufferIndex >= _functionResources[0].buffers.size()) return false;
+		auto buffer = std::dynamic_pointer_cast<PrivateBuffer>(_functionResources[0].buffers[attribute.bufferIndex].first);
+		if (!buffer) return false;
+		auto layout = descriptor->layouts.find(attribute.bufferIndex);
+		if (layout == descriptor->layouts.end()) return false;
+		size_t stride = layout->second.stride;
+		if (stride == vertexStrideDynamic) {
+			stride = attribute.bufferIndex < _vertexStrides.size() ? _vertexStrides[attribute.bufferIndex] : vertexStrideDynamic;
+			if (stride == vertexStrideDynamic) return false;
+		}
+		const size_t offset = _functionResources[0].buffers[attribute.bufferIndex].second;
+		if (offset > buffer->length() || stride > UINT32_MAX || buffer->length() - offset > UINT32_MAX) return false;
+		metadata.vertexBuffers[attribute.bufferIndex] = { buffer->gpuAddress() + offset,
+			static_cast<uint32_t>(stride), static_cast<uint32_t>(buffer->length() - offset) };
+		noteBuffer(buffer, offset, SIZE_MAX,
+			VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT,
+			VK_ACCESS_2_SHADER_READ_BIT);
+	}
+	auto factor = std::dynamic_pointer_cast<PrivateBuffer>(_tessellationFactorBuffer);
+	_keepAliveBuffers.push_back(_tessellationFactorBuffer);
+	metadata.factorAddress = factor->gpuAddress() + _tessellationFactorBufferOffset;
+	metadata.factorInstanceStride = static_cast<uint32_t>(_tessellationFactorInstanceStride);
+	metadata.factorScale = _tessellationFactorScale;
+	metadata.patchStart = static_cast<uint32_t>(patchStart);
+	metadata.baseInstance = static_cast<uint32_t>(baseInstance);
+	noteBuffer(factor, _tessellationFactorBufferOffset, SIZE_MAX,
+		VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+	auto address = [&](const std::shared_ptr<Buffer>& buffer, size_t offset, uint64_t& destination,
+		uint64_t& destinationLength,
+		VkPipelineStageFlags2 stages) {
+		if (!buffer) return true;
+		auto privateBuffer = std::dynamic_pointer_cast<PrivateBuffer>(buffer);
+		if (!privateBuffer || offset >= privateBuffer->length()) return false;
+		destination = privateBuffer->gpuAddress() + offset;
+		destinationLength = privateBuffer->length() - offset;
+		noteBuffer(privateBuffer, offset, SIZE_MAX, stages, VK_ACCESS_2_SHADER_READ_BIT);
+		_keepAliveBuffers.push_back(buffer);
+		return true;
+	};
+	if (!address(patchIndexBuffer, patchIndexBufferOffset, metadata.patchIndexAddress,
+			metadata.patchIndexLength, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT)
+		|| !address(controlPointIndexBuffer, controlPointIndexBufferOffset, metadata.controlPointIndexAddress,
+			metadata.controlPointIndexLength,
+			VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT)) return false;
+	auto allocation = _scratch.allocateAddressTable(_privateDevice, &metadata, sizeof(metadata), _keepAliveBuffers);
+	auto table = std::dynamic_pointer_cast<PrivateBuffer>(allocation.first);
+	const uint64_t tableAddress = table->gpuAddress() + allocation.second;
+	auto commandBuffer = _privateCommandBuffer.lock()->commandBuffer();
+	DynamicVK::vkCmdPushConstants(commandBuffer, _privatePSO->pipelineLayout(),
+		VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+		tessellationDrawAddressOffset, sizeof(tableAddress), &tableAddress);
+	return true;
+}
+
 void Indium::PrivateRenderCommandEncoder::saveFunctionResources() {
-	_savedFunctionResources[0].save(_functionResources[0]);
+	if (_privatePSO->meshPipeline()) {
+		_savedFunctionResources[2].save(_functionResources[2]);
+		_savedFunctionResources[3].save(_functionResources[3]);
+	} else {
+		_savedFunctionResources[0].save(_functionResources[0]);
+	}
 	_savedFunctionResources[1].save(_functionResources[1]);
 };
 
@@ -826,9 +941,19 @@ void Indium::PrivateRenderCommandEncoder::noteBindings() {
 		return;
 	}
 
-	forEachBoundResource(_functionResources[0], _privatePSO->vertexFunctionInfo(), [&](const HazardRange& range, VkAccessFlags2 access) {
-		_accesses.add(range, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, access);
-	});
+	if (_privatePSO->meshPipeline()) {
+		forEachBoundResource(_functionResources[2], _privatePSO->objectFunctionInfo(), [&](const HazardRange& range, VkAccessFlags2 access) {
+			_accesses.add(range, VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT, access);
+		});
+		forEachBoundResource(_functionResources[3], _privatePSO->meshFunctionInfo(), [&](const HazardRange& range, VkAccessFlags2 access) {
+			_accesses.add(range, VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT, access);
+		});
+	} else {
+		forEachBoundResource(_functionResources[0], _privatePSO->vertexFunctionInfo(), [&](const HazardRange& range, VkAccessFlags2 access) {
+			_accesses.add(range, _privatePSO->tessellation()
+				? VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, access);
+		});
+	}
 	forEachBoundResource(_functionResources[1], _privatePSO->fragmentFunctionInfo(), [&](const HazardRange& range, VkAccessFlags2 access) {
 		_accesses.add(range, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, access);
 	});
@@ -915,7 +1040,8 @@ void Indium::PrivateRenderCommandEncoder::bindPipeline(VkCommandBuffer commandBu
 	VkPipeline pipeline = _privatePSO->pipelineFor(topologyClass, _triangleFillMode == TriangleFillMode::Lines, _depthClipMode == DepthClipMode::Clamp, _inputAttachmentPass, _renderPass);
 	DynamicVK::vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 
-	DynamicVK::vkCmdSetPrimitiveTopology(commandBuffer, primitiveTypeToVkPrimitiveTopology(primitiveType));
+	DynamicVK::vkCmdSetPrimitiveTopology(commandBuffer, _privatePSO->tessellation()
+		? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : primitiveTypeToVkPrimitiveTopology(primitiveType));
 	// Metal always restarts line and triangle strips at the all-ones index of an indexed draw; Vulkan only
 	// when it is enabled. Lists never restart in Metal, and list restart is an optional Vulkan feature.
 	bool strip = primitiveType == PrimitiveType::LineStrip || primitiveType == PrimitiveType::TriangleStrip;
@@ -978,6 +1104,103 @@ void Indium::PrivateRenderCommandEncoder::drawPrimitives(PrimitiveType primitive
 void Indium::PrivateRenderCommandEncoder::drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount) {
 	drawPrimitives(primitiveType, vertexStart, vertexCount, 1);
 };
+
+void Indium::PrivateRenderCommandEncoder::setTessellationFactorBuffer(const std::shared_ptr<Buffer>& buffer,
+	size_t offset, size_t instanceStride) {
+	_tessellationFactorBuffer = buffer;
+	_tessellationFactorBufferOffset = offset;
+	_tessellationFactorInstanceStride = instanceStride;
+}
+
+void Indium::PrivateRenderCommandEncoder::setTessellationFactorScale(float scale) {
+	_tessellationFactorScale = scale;
+}
+
+void Indium::PrivateRenderCommandEncoder::drawPatches(size_t controlPointCount, size_t patchStart,
+	size_t patchCount, const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	size_t instanceCount, size_t baseInstance) {
+	if (!_renderPass || !_privatePSO || !_privatePSO->tessellation()
+		|| (_privatePSO->tessellationControlPointCount() != 0
+			&& controlPointCount != _privatePSO->tessellationControlPointCount())
+		|| controlPointCount == 0 || patchStart > UINT32_MAX || baseInstance > UINT32_MAX
+		|| patchCount > UINT32_MAX || instanceCount > UINT32_MAX) return;
+	auto commandBuffer = _privateCommandBuffer.lock()->commandBuffer();
+	bindPipeline(commandBuffer, PrimitiveType::Triangle);
+	if (updateBindings() && pushTessellationMetadata(patchStart, baseInstance, patchIndexBuffer,
+		patchIndexBufferOffset, nullptr, 0)) {
+		DynamicVK::vkCmdDraw(commandBuffer, static_cast<uint32_t>(patchCount),
+			static_cast<uint32_t>(instanceCount), static_cast<uint32_t>(patchStart),
+			static_cast<uint32_t>(baseInstance));
+	}
+	saveFunctionResources();
+}
+
+void Indium::PrivateRenderCommandEncoder::drawIndexedPatches(size_t controlPointCount, size_t patchStart,
+	size_t patchCount, const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset,
+	size_t instanceCount, size_t baseInstance) {
+	if (!controlPointIndexBuffer) return;
+	if (!_renderPass || !_privatePSO || !_privatePSO->tessellation()
+		|| (_privatePSO->tessellationControlPointCount() != 0
+			&& controlPointCount != _privatePSO->tessellationControlPointCount())
+		|| controlPointCount == 0 || patchStart > UINT32_MAX || baseInstance > UINT32_MAX
+		|| patchCount > UINT32_MAX || instanceCount > UINT32_MAX) return;
+	auto commandBuffer = _privateCommandBuffer.lock()->commandBuffer();
+	bindPipeline(commandBuffer, PrimitiveType::Triangle);
+	if (updateBindings() && pushTessellationMetadata(patchStart, baseInstance, patchIndexBuffer,
+		patchIndexBufferOffset, controlPointIndexBuffer, controlPointIndexBufferOffset)) {
+		DynamicVK::vkCmdDraw(commandBuffer, static_cast<uint32_t>(patchCount),
+			static_cast<uint32_t>(instanceCount), static_cast<uint32_t>(patchStart),
+			static_cast<uint32_t>(baseInstance));
+	}
+	saveFunctionResources();
+}
+
+void Indium::PrivateRenderCommandEncoder::drawPatches(size_t controlPointCount,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) {
+	if (!_renderPass || !_privatePSO || !_privatePSO->tessellation()
+		|| (_privatePSO->tessellationControlPointCount() != 0
+			&& controlPointCount != _privatePSO->tessellationControlPointCount())
+		|| controlPointCount == 0 || !indirectArgumentsFit(indirectBuffer, indirectBufferOffset,
+			sizeof(VkDrawIndirectCommand))) return;
+	auto commandBuffer = _privateCommandBuffer.lock()->commandBuffer();
+	bindPipeline(commandBuffer, PrimitiveType::Triangle);
+	if (updateBindings() && pushTessellationMetadata(0, 0, patchIndexBuffer, patchIndexBufferOffset,
+		nullptr, 0)) {
+		auto privateIndirect = std::dynamic_pointer_cast<PrivateBuffer>(indirectBuffer);
+		noteBuffer(indirectBuffer, indirectBufferOffset, sizeof(VkDrawIndirectCommand),
+			VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+		_keepAliveBuffers.push_back(indirectBuffer);
+		DynamicVK::vkCmdDrawIndirect(commandBuffer, privateIndirect->buffer(),
+			privateIndirect->bufferOffset() + indirectBufferOffset, 1, sizeof(VkDrawIndirectCommand));
+	}
+	saveFunctionResources();
+}
+
+void Indium::PrivateRenderCommandEncoder::drawIndexedPatches(size_t controlPointCount,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset,
+	const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) {
+	if (!controlPointIndexBuffer) return;
+	if (!_renderPass || !_privatePSO || !_privatePSO->tessellation()
+		|| (_privatePSO->tessellationControlPointCount() != 0
+			&& controlPointCount != _privatePSO->tessellationControlPointCount())
+		|| controlPointCount == 0 || !indirectArgumentsFit(indirectBuffer, indirectBufferOffset,
+			sizeof(VkDrawIndirectCommand))) return;
+	auto commandBuffer = _privateCommandBuffer.lock()->commandBuffer();
+	bindPipeline(commandBuffer, PrimitiveType::Triangle);
+	if (updateBindings() && pushTessellationMetadata(0, 0, patchIndexBuffer, patchIndexBufferOffset,
+		controlPointIndexBuffer, controlPointIndexBufferOffset)) {
+		auto privateIndirect = std::dynamic_pointer_cast<PrivateBuffer>(indirectBuffer);
+		noteBuffer(indirectBuffer, indirectBufferOffset, sizeof(VkDrawIndirectCommand),
+			VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+		_keepAliveBuffers.push_back(indirectBuffer);
+		DynamicVK::vkCmdDrawIndirect(commandBuffer, privateIndirect->buffer(),
+			privateIndirect->bufferOffset() + indirectBufferOffset, 1, sizeof(VkDrawIndirectCommand));
+	}
+	saveFunctionResources();
+}
 
 void Indium::PrivateRenderCommandEncoder::setVertexBytes(const void* bytes, size_t length, size_t index) {
 	auto cmdBuf = _privateCommandBuffer.lock();
@@ -1150,6 +1373,7 @@ void Indium::PrivateRenderCommandEncoder::resolveLateColorAttachments(VkCommandB
 
 void Indium::PrivateRenderCommandEncoder::endEncoding() {
 	auto buf = _privateCommandBuffer.lock();
+	buf->endEncoderDebugGroups();
 	if (!_renderPass) {
 		if (!_tracked) {
 			buf->endUntrackedEncoder();
@@ -1183,13 +1407,28 @@ void Indium::PrivateRenderCommandEncoder::endEncoding() {
 	}
 
 	auto used = _functionResources[0].usedTextures;
-	used.insert(used.end(), _functionResources[1].usedTextures.begin(), _functionResources[1].usedTextures.end());
+	for (size_t i = 1; i < _functionResources.size(); ++i) {
+		used.insert(used.end(), _functionResources[i].usedTextures.begin(), _functionResources[i].usedTextures.end());
+	}
+	used.insert(used.end(), _tileFunctionResources.usedTextures.begin(), _tileFunctionResources.usedTextures.end());
 	used.insert(used.end(), _readOnlyTextures.begin(), _readOnlyTextures.end());
 	used.insert(used.end(), _scratch.arguments.textures().begin(), _scratch.arguments.textures().end());
 	buf->endEncoderSegment(used, _readWriteTextures, barriers);
 
 	writeBackLinearAttachments(buf);
 };
+
+void Indium::PrivateRenderCommandEncoder::insertDebugSignpost(const std::string& string) {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) commandBuffer->encoderInsertDebugSignpost(string);
+}
+
+void Indium::PrivateRenderCommandEncoder::pushDebugGroup(const std::string& string) {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) commandBuffer->encoderPushDebugGroup(string);
+}
+
+void Indium::PrivateRenderCommandEncoder::popDebugGroup() {
+	if (auto commandBuffer = _privateCommandBuffer.lock()) commandBuffer->encoderPopDebugGroup();
+}
 
 void Indium::PrivateRenderCommandEncoder::writeBackLinearAttachments(const std::shared_ptr<PrivateCommandBuffer>& buf) {
 	std::shared_ptr<BlitCommandEncoder> blit;
@@ -1314,6 +1553,348 @@ void Indium::PrivateRenderCommandEncoder::setFragmentTextures(std::vector<std::s
 	for (size_t i = 0; i < range.length; ++i) {
 		setFragmentTexture(textures[i], range.start + i);
 	}
+};
+
+void Indium::PrivateRenderCommandEncoder::setTileBytes(const void* bytes, size_t length, size_t index) {
+	_tileFunctionResources.setBytes(_privateDevice, _scratch, _keepAliveBuffers, bytes, length, index);
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) {
+	_tileFunctionResources.setBuffer(buffer, offset, index);
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) {
+		setTileBuffer(buffers[i], offsets[i], range.start + i);
+	}
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileBufferOffset(size_t offset, size_t index) {
+	_tileFunctionResources.setBufferOffset(offset, index);
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileTexture(const std::shared_ptr<Texture>& texture, size_t index) {
+	_tileFunctionResources.setTexture(texture, index);
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) {
+		setTileTexture(textures[i], range.start + i);
+	}
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) {
+	_tileFunctionResources.setSamplerState(state, std::nullopt, index);
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) {
+	_tileFunctionResources.setSamplerState(state, std::make_pair(lodMinClamp, lodMaxClamp), index);
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) {
+		setTileSamplerState(states[i], range.start + i);
+	}
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) {
+		setTileSamplerState(states[i], lodMinClamps[i], lodMaxClamps[i], range.start + i);
+	}
+}
+
+void Indium::PrivateRenderCommandEncoder::setTileThreadgroupMemoryLength(size_t length, size_t offset, size_t index) {
+	if (offset > SIZE_MAX - length) {
+		throw std::invalid_argument("Tile threadgroup memory range overflows size_t");
+	}
+	_tileThreadgroupMemoryLengths[index] = offset + length;
+}
+
+size_t Indium::PrivateRenderCommandEncoder::tileWidth() const {
+	return _descriptor.tileWidth ? _descriptor.tileWidth : std::min<size_t>(32, _defaultWidth);
+}
+
+size_t Indium::PrivateRenderCommandEncoder::tileHeight() const {
+	return _descriptor.tileHeight ? _descriptor.tileHeight : std::min<size_t>(32, _defaultHeight);
+}
+
+void Indium::PrivateRenderCommandEncoder::dispatchThreadsPerTile(Size threadsPerTile) {
+	if (!_renderPass || !_tilePSO) {
+		throw std::invalid_argument("A tile pipeline must be set before dispatchThreadsPerTile");
+	}
+	if (!threadsPerTile.width || !threadsPerTile.height || threadsPerTile.depth != 1) {
+		throw std::invalid_argument("Tile threadgroup dimensions must be nonzero and two-dimensional");
+	}
+	if (_descriptor.renderTargetArrayLength > 1) {
+		throw std::invalid_argument("Layered tile render passes are not covered by the Metal tile-function documentation");
+	}
+	const size_t width = tileWidth();
+	const size_t height = tileHeight();
+	if (_tilePSO->threadgroupSizeMatchesTileSize() &&
+		(threadsPerTile.width != width || threadsPerTile.height != height)) {
+		throw std::invalid_argument("The tile pipeline requires its threadgroup size to match the render-pass tile size");
+	}
+	// The lowered shader uses the workgroup size to locate each tile in the attachments.
+	if ((threadsPerTile.width != width && _defaultWidth > width) ||
+		(threadsPerTile.height != height && _defaultHeight > height)) {
+		throw std::invalid_argument("Implicit imageblocks require matching dispatch and tile dimensions along axes with multiple tiles");
+	}
+
+	auto compute = _tilePSO->computePipeline();
+	const auto& function = compute->functionInfo();
+	std::vector<std::pair<std::shared_ptr<PrivateTexture>, std::shared_ptr<PrivateTexture>>> copies;
+	for (const auto& attachment: function.tileAttachments) {
+		if (attachment.attachment >= _descriptor.colorAttachments.size() || !_descriptor.colorAttachments[attachment.attachment].texture) {
+			throw std::invalid_argument("The render pass does not have tile attachment " + std::to_string(attachment.attachment));
+		}
+		auto texture = std::dynamic_pointer_cast<PrivateTexture>(_descriptor.colorAttachments[attachment.attachment].texture);
+		if (texture->textureType() != TextureType::e2D || texture->sampleCount() != 1) {
+			throw std::invalid_argument("Tile attachments require a single-sample 2D image view");
+		}
+		if (texture->pixelFormat() != _tilePSO->colorAttachments()[attachment.attachment]) {
+			throw std::invalid_argument("The render pass and tile pipeline must use the same attachment format");
+		}
+		const auto required = _tilePSO->storageRequirements();
+		if (!(texture->imageUsage() & VK_IMAGE_USAGE_STORAGE_BIT) || (required & ~texture->storageImageFormatFeatures())) {
+			auto& scratch = _tileAttachmentScratch[attachment.attachment];
+			if (!scratch) scratch = newTileAttachmentScratch(*_privateDevice, *texture, required);
+			copies.emplace_back(texture, scratch);
+			texture = scratch;
+		}
+		_tileFunctionResources.setTexture(texture, attachment.textureIndex);
+	}
+	auto variant = compute->createPipeline(threadsPerTile, _tileThreadgroupMemoryLengths);
+	std::array<VkDescriptorSet, 1> sets = createDescriptorSets(compute->descriptorSetLayouts().layouts, _descriptorPools, _privateDevice,
+		{ _tileFunctionResources }, { function }, _keepAliveBuffers, _scratch, nullptr, compute->imageblockStorageFormatRequirements());
+	_savedTilePipelines.push_back(variant);
+
+	auto buf = _privateCommandBuffer.lock();
+	auto commandBuffer = buf->commandBuffer();
+	if (_visibilityResults) {
+		_visibilityResults->end(commandBuffer);
+	}
+	if (_timer) {
+		_timer->end(commandBuffer);
+		_timer.reset();
+	}
+	DynamicVK::vkCmdEndRenderPass(commandBuffer);
+
+	VkMemoryBarrier before {};
+	before.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	before.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+	before.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	VkPipelineStageFlags destinationStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	if (!copies.empty()) {
+		before.dstAccessMask |= VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		destinationStages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+	}
+	DynamicVK::vkCmdPipelineBarrier(commandBuffer,
+		VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+		destinationStages, 0, 1, &before, 0, nullptr, 0, nullptr);
+	for (const auto& [attachment, scratch]: copies) {
+		copyTileAttachment(commandBuffer, *attachment, *scratch);
+	}
+	if (!copies.empty()) {
+		tileAttachmentCopyBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+	}
+
+	DynamicVK::vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, variant->pipeline);
+	DynamicVK::vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, compute->layout(), 0, sets.size(), sets.data(), 0, nullptr);
+	if (compute->usesResourceHeap()) {
+		auto heap = _privateDevice->resourceHeap().set();
+		DynamicVK::vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, compute->layout(), Iridium::resourceHeapSet, 1, &heap, 0, nullptr);
+	}
+	pushTextureFlags(commandBuffer, compute->layout(), VK_SHADER_STAGE_COMPUTE_BIT, compute->functionInfo(), _tileFunctionResources);
+
+	auto roundedUp = [](size_t value, size_t divisor) { return value / divisor + (value % divisor != 0); };
+	DynamicVK::vkCmdDispatch(commandBuffer, roundedUp(_defaultWidth, width), roundedUp(_defaultHeight, height), 1);
+	_savedTileFunctionResources.save(_tileFunctionResources);
+	if (_tracked) {
+		forEachBoundResource(_tileFunctionResources, function, [&](const HazardRange& range, VkAccessFlags2 access) {
+			_accesses.add(range, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, access);
+		});
+		for (const auto& copy: copies) {
+			_accesses.add(copy.first->hazardRange(), VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+		}
+	}
+	if (!copies.empty()) {
+		// Unwritten texels still hold the data from the incoming copy.
+		tileAttachmentCopyBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+			VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+		for (const auto& [attachment, scratch]: copies) {
+			copyTileAttachment(commandBuffer, *scratch, *attachment);
+		}
+	}
+
+	VkMemoryBarrier after {};
+	after.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	after.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	after.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+		VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+	VkPipelineStageFlags sourceStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	if (!copies.empty()) {
+		after.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+		sourceStages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+	}
+	DynamicVK::vkCmdPipelineBarrier(commandBuffer, sourceStages,
+		VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &after, 0, nullptr, 0, nullptr);
+
+	beginRenderPass(_inputAttachmentPass, true);
+	if (_visibilityResults && _visibilityMode != VisibilityResultMode::Disabled) {
+		_visibilityResults->setMode(commandBuffer, _visibilityMode, _visibilityOffset);
+	}
+}
+
+void Indium::PrivateRenderCommandEncoder::setObjectBytes(const void* bytes, size_t length, size_t index) {
+	auto commandBuffer = _privateCommandBuffer.lock();
+	_functionResources[2].setBytes(commandBuffer->device(), _scratch, _keepAliveBuffers, bytes, length, index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setObjectBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) {
+	_functionResources[2].setBuffer(buffer, offset, index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setObjectBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers,
+	const std::vector<size_t>& offsets, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) setObjectBuffer(buffers[i], offsets[i], range.start + i);
+};
+
+void Indium::PrivateRenderCommandEncoder::setObjectBufferOffset(size_t offset, size_t index) {
+	_functionResources[2].setBufferOffset(offset, index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setObjectSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) {
+	_functionResources[2].setSamplerState(state, std::nullopt, index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setObjectSamplerState(const std::shared_ptr<SamplerState>& state,
+	float lodMinClamp, float lodMaxClamp, size_t index) {
+	_functionResources[2].setSamplerState(state, std::make_pair(lodMinClamp, lodMaxClamp), index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setObjectSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) setObjectSamplerState(states[i], range.start + i);
+};
+
+void Indium::PrivateRenderCommandEncoder::setObjectSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states,
+	const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) setObjectSamplerState(states[i], lodMinClamps[i], lodMaxClamps[i], range.start + i);
+};
+
+void Indium::PrivateRenderCommandEncoder::setObjectTexture(const std::shared_ptr<Texture>& texture, size_t index) {
+	_functionResources[2].setTexture(texture, index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setObjectTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) setObjectTexture(textures[i], range.start + i);
+};
+
+void Indium::PrivateRenderCommandEncoder::setObjectThreadgroupMemoryLength(size_t length, size_t index) {
+	_objectThreadgroupMemoryLengths[index] = length;
+};
+
+void Indium::PrivateRenderCommandEncoder::setMeshBytes(const void* bytes, size_t length, size_t index) {
+	auto commandBuffer = _privateCommandBuffer.lock();
+	_functionResources[3].setBytes(commandBuffer->device(), _scratch, _keepAliveBuffers, bytes, length, index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setMeshBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) {
+	_functionResources[3].setBuffer(buffer, offset, index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setMeshBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers,
+	const std::vector<size_t>& offsets, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) setMeshBuffer(buffers[i], offsets[i], range.start + i);
+};
+
+void Indium::PrivateRenderCommandEncoder::setMeshBufferOffset(size_t offset, size_t index) {
+	_functionResources[3].setBufferOffset(offset, index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setMeshSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) {
+	_functionResources[3].setSamplerState(state, std::nullopt, index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setMeshSamplerState(const std::shared_ptr<SamplerState>& state,
+	float lodMinClamp, float lodMaxClamp, size_t index) {
+	_functionResources[3].setSamplerState(state, std::make_pair(lodMinClamp, lodMaxClamp), index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setMeshSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) setMeshSamplerState(states[i], range.start + i);
+};
+
+void Indium::PrivateRenderCommandEncoder::setMeshSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states,
+	const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) setMeshSamplerState(states[i], lodMinClamps[i], lodMaxClamps[i], range.start + i);
+};
+
+void Indium::PrivateRenderCommandEncoder::setMeshTexture(const std::shared_ptr<Texture>& texture, size_t index) {
+	_functionResources[3].setTexture(texture, index);
+};
+
+void Indium::PrivateRenderCommandEncoder::setMeshTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) {
+	for (size_t i = 0; i < range.length; ++i) setMeshTexture(textures[i], range.start + i);
+};
+
+void Indium::PrivateRenderCommandEncoder::drawMeshThreadgroups(Size threadgroupsPerGrid,
+	Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) {
+	if (!_renderPass || !_privatePSO || !_privatePSO->meshPipeline()) return;
+	const auto& properties = _privateDevice->meshShaderProperties();
+	const uint32_t* limits = _privatePSO->hasObjectFunction()
+		? properties.maxTaskWorkGroupCount : properties.maxMeshWorkGroupCount;
+	uint64_t total = uint64_t { threadgroupsPerGrid.width } * threadgroupsPerGrid.height * threadgroupsPerGrid.depth;
+	uint32_t totalLimit = _privatePSO->hasObjectFunction()
+		? properties.maxTaskWorkGroupTotalCount : properties.maxMeshWorkGroupTotalCount;
+	if (threadgroupsPerGrid.width > limits[0] || threadgroupsPerGrid.height > limits[1] ||
+		threadgroupsPerGrid.depth > limits[2] || total > totalLimit) {
+		throw std::invalid_argument("The mesh draw exceeds maxTaskWorkGroupCount/maxTaskWorkGroupTotalCount or maxMeshWorkGroupCount/maxMeshWorkGroupTotalCount");
+	}
+	auto commandBuffer = _privateCommandBuffer.lock();
+	auto pipeline = _privatePSO->meshPipelineFor(threadsPerObjectThreadgroup, threadsPerMeshThreadgroup,
+		_objectThreadgroupMemoryLengths, _triangleFillMode == TriangleFillMode::Lines,
+		_depthClipMode == DepthClipMode::Clamp, _inputAttachmentPass, _renderPass);
+	DynamicVK::vkCmdBindPipeline(commandBuffer->commandBuffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+	if (updateBindings()) {
+		DynamicVK::vkCmdDrawMeshTasksEXT(commandBuffer->commandBuffer(), threadgroupsPerGrid.width,
+			threadgroupsPerGrid.height, threadgroupsPerGrid.depth);
+	}
+	saveFunctionResources();
+};
+
+void Indium::PrivateRenderCommandEncoder::drawMeshThreads(Size threadsPerGrid,
+	Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) {
+	Size divisor = _privatePSO && _privatePSO->hasObjectFunction()
+		? threadsPerObjectThreadgroup : threadsPerMeshThreadgroup;
+	if (!divisor.width || !divisor.height || !divisor.depth || threadsPerGrid.width % divisor.width ||
+		threadsPerGrid.height % divisor.height || threadsPerGrid.depth % divisor.depth) {
+		throw std::invalid_argument("Partial mesh threadgroups are not supported");
+	}
+	drawMeshThreadgroups({ threadsPerGrid.width / divisor.width, threadsPerGrid.height / divisor.height,
+		threadsPerGrid.depth / divisor.depth }, threadsPerObjectThreadgroup, threadsPerMeshThreadgroup);
+};
+
+void Indium::PrivateRenderCommandEncoder::drawMeshThreadgroups(const std::shared_ptr<Buffer>& indirectBuffer,
+	size_t indirectBufferOffset, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) {
+	if (!_renderPass || !_privatePSO || !_privatePSO->meshPipeline() ||
+		!indirectArgumentsFit(indirectBuffer, indirectBufferOffset, sizeof(VkDrawMeshTasksIndirectCommandEXT))) return;
+	auto commandBuffer = _privateCommandBuffer.lock();
+	auto pipeline = _privatePSO->meshPipelineFor(threadsPerObjectThreadgroup, threadsPerMeshThreadgroup,
+		_objectThreadgroupMemoryLengths, _triangleFillMode == TriangleFillMode::Lines,
+		_depthClipMode == DepthClipMode::Clamp, _inputAttachmentPass, _renderPass);
+	DynamicVK::vkCmdBindPipeline(commandBuffer->commandBuffer(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+	_keepAliveBuffers.push_back(indirectBuffer);
+	if (updateBindings()) {
+		noteBuffer(indirectBuffer, indirectBufferOffset, sizeof(VkDrawMeshTasksIndirectCommandEXT),
+			VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+		auto privateBuffer = std::dynamic_pointer_cast<PrivateBuffer>(indirectBuffer);
+		DynamicVK::vkCmdDrawMeshTasksIndirectEXT(commandBuffer->commandBuffer(), privateBuffer->buffer(),
+			privateBuffer->bufferOffset() + indirectBufferOffset, 1, sizeof(VkDrawMeshTasksIndirectCommandEXT));
+	}
+	saveFunctionResources();
 };
 
 void Indium::PrivateRenderCommandEncoder::drawIndexedPrimitives(PrimitiveType primitiveType, size_t indexCount, IndexType indexType, const std::shared_ptr<Buffer>& indexBuffer, size_t indexBufferOffset, size_t instanceCount, int64_t baseVertex, size_t baseInstance) {
@@ -1464,16 +2045,24 @@ void Indium::PrivateRenderCommandEncoder::useResource(std::shared_ptr<Resource> 
 	useResources({ resource }, usage, stages);
 };
 
-static VkPipelineStageFlags2 renderStagesToVk(Indium::RenderStages stages) {
+static VkPipelineStageFlags2 renderStagesToVk(Indium::RenderStages stages, const Indium::PrivateDevice& device) {
 	VkPipelineStageFlags2 result = 0;
 	if (!!(stages & Indium::RenderStages::Vertex)) {
 		result |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+		if (device.tessellationShaderEnabled()) {
+			result |= VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT;
+		}
 	}
 	if (!!(stages & Indium::RenderStages::Fragment)) {
 		result |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 	}
-	if (!!(stages & (Indium::RenderStages::Tile | Indium::RenderStages::Object | Indium::RenderStages::Mesh))) {
-		// stages indium has no shaders for: they are whatever graphics work there is
+	if (device.meshShaderEnabled() && !!(stages & Indium::RenderStages::Object)) {
+		result |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
+	}
+	if (device.meshShaderEnabled() && !!(stages & Indium::RenderStages::Mesh)) {
+		result |= VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+	}
+	if (!!(stages & Indium::RenderStages::Tile)) {
 		result |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
 	}
 	return result;
@@ -1483,6 +2072,7 @@ void Indium::PrivateRenderCommandEncoder::useResources(const std::vector<std::sh
 	if (auto commandBuffer = _privateCommandBuffer.lock()) {
 		for (const auto& resource: resources) {
 			commandBuffer->noteTextureReference(std::dynamic_pointer_cast<Texture>(resource));
+			commandBuffer->retainResource(resource);
 		}
 	}
 	// The resources are reached through memory the draws' bindings do not show, and the pass cannot take a
@@ -1490,7 +2080,7 @@ void Indium::PrivateRenderCommandEncoder::useResources(const std::vector<std::sh
 	if (!_tracked) {
 		return;
 	}
-	auto vkStages = renderStagesToVk(stages);
+	auto vkStages = renderStagesToVk(stages, *_privateDevice);
 	for (const auto& resource: resources) {
 		addDeclaredResource(_accesses, resource, usage, vkStages);
 	}
@@ -1521,12 +2111,17 @@ void Indium::PrivateRenderCommandEncoder::waitForFence(const std::shared_ptr<Fen
 void Indium::PrivateRenderCommandEncoder::memoryBarrier(BarrierScope scope, RenderStages after, RenderStages before) {
 	if (!_renderPass) return;
 	constexpr size_t knownScope = static_cast<size_t>(BarrierScope::Buffers | BarrierScope::Textures | BarrierScope::RenderTargets);
-	constexpr size_t supportedStages = static_cast<size_t>(RenderStages::Vertex | RenderStages::Fragment);
+	constexpr size_t supportedStages = static_cast<size_t>(RenderStages::Vertex | RenderStages::Fragment |
+		RenderStages::Object | RenderStages::Mesh);
 	if (!scope || (static_cast<size_t>(scope) & ~knownScope)) {
 		throw std::invalid_argument("Invalid memory barrier scope");
 	}
 	if (!after || !before || (static_cast<size_t>(after) & ~supportedStages) || (static_cast<size_t>(before) & ~supportedStages)) {
 		throw std::invalid_argument("Unsupported memory barrier stages");
+	}
+	const bool meshSupported = _privateDevice->meshShaderEnabled();
+	if (!meshSupported && !!((after | before) & (RenderStages::Object | RenderStages::Mesh))) {
+		throw std::invalid_argument("Object and mesh barriers need VK_EXT_mesh_shader with taskShader and meshShader");
 	}
 
 	VkMemoryBarrier barrier {};
@@ -1540,10 +2135,10 @@ void Indium::PrivateRenderCommandEncoder::memoryBarrier(BarrierScope scope, Rend
 		barrier.dstAccessMask |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 	}
 
-	if (after == RenderStages::Vertex) {
-		srcStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
-		dstStages = (!!(before & RenderStages::Vertex) ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0) |
-			(!!(before & RenderStages::Fragment) ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0);
+	constexpr auto preFragment = RenderStages::Vertex | RenderStages::Object | RenderStages::Mesh;
+	if (!!(after & preFragment) && !(after & RenderStages::Fragment)) {
+		srcStages = static_cast<VkPipelineStageFlags>(renderStagesToVk(after, *_privateDevice));
+		dstStages = static_cast<VkPipelineStageFlags>(renderStagesToVk(before, *_privateDevice));
 		// vertex work does not write render targets
 		if (!barrier.srcAccessMask) {
 			return;
@@ -1572,13 +2167,120 @@ void Indium::PrivateRenderCommandEncoder::memoryBarrier(BarrierScope scope, Rend
 	DynamicVK::vkCmdPipelineBarrier(buf->commandBuffer(), srcStages, dstStages, flags, 1, &barrier, 0, nullptr, 0, nullptr);
 };
 
+void Indium::PrivateRenderCommandEncoder::memoryBarrier(const std::vector<std::shared_ptr<Resource>>& resources, RenderStages after, RenderStages before) {
+	if (!_renderPass) return;
+	constexpr auto preFragment = RenderStages::Vertex | RenderStages::Object | RenderStages::Mesh;
+	constexpr auto supportedStages = static_cast<size_t>(preFragment | RenderStages::Fragment);
+	if (!after || !before || (static_cast<size_t>(after) & ~supportedStages) || (static_cast<size_t>(before) & ~supportedStages)) {
+		return;
+	}
+	if (!_privateDevice->meshShaderEnabled() && !!((after | before) & (RenderStages::Object | RenderStages::Mesh))) {
+		return;
+	}
+
+	// A resource that is not known here gets the wide barrier over all of them.
+	// Test: render-target-depth-barrier.
+	if (resources.empty() || std::any_of(resources.begin(), resources.end(), [&](const auto& resource) {
+		return !resource || resource->device() != _privateDevice
+			|| (!std::dynamic_pointer_cast<PrivateBuffer>(resource) && !std::dynamic_pointer_cast<PrivateTexture>(resource));
+	})) {
+		if (!(after & RenderStages::Fragment) || before == RenderStages::Fragment) {
+			memoryBarrier(BarrierScope::Buffers | BarrierScope::Textures | BarrierScope::RenderTargets, after, before);
+		}
+		return;
+	}
+
+	const auto srcStages = renderStagesToVk(after, *_privateDevice);
+	const auto dstStages = renderStagesToVk(before, *_privateDevice);
+	std::vector<VkBufferMemoryBarrier2> buffers;
+	std::vector<VkImageMemoryBarrier2> images;
+	auto addBuffer = [&](PrivateBuffer& buffer, size_t offset, size_t length) {
+		if (!length) return;
+		auto& barrier = buffers.emplace_back();
+		barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+		barrier.srcStageMask = srcStages;
+		barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+		barrier.dstStageMask = dstStages;
+		barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+		if (!!(before & RenderStages::Vertex)) {
+			barrier.dstStageMask |= VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
+			barrier.dstAccessMask |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT;
+		}
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.buffer = buffer.buffer();
+		barrier.offset = buffer.bufferOffset() + offset;
+		barrier.size = length;
+	};
+	for (const auto& resource: resources) {
+		if (auto buffer = std::dynamic_pointer_cast<PrivateBuffer>(resource)) {
+			addBuffer(*buffer, 0, buffer->length());
+			continue;
+		}
+		auto texture = std::dynamic_pointer_cast<PrivateTexture>(resource);
+		if (auto backing = std::dynamic_pointer_cast<PrivateBuffer>(texture->buffer())) {
+			addBuffer(*backing, texture->bufferOffset(), backing->length() - texture->bufferOffset());
+		}
+		if (!texture->image()) continue;
+
+		auto& barrier = images.emplace_back();
+		barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+		barrier.srcStageMask = srcStages;
+		barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+		barrier.dstStageMask = dstStages;
+		barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+		const auto aspect = pixelFormatToVkImageAspectFlags(texture->pixelFormat());
+		const auto attachmentStages = aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+			: VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+		const auto attachmentWrite = aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+			: VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		if (!!(texture->usage() & TextureUsage::RenderTarget)) {
+			if (!!(after & RenderStages::Fragment)) {
+				barrier.srcStageMask |= attachmentStages;
+				barrier.srcAccessMask |= attachmentWrite;
+			}
+			if (!!(before & RenderStages::Fragment)) {
+				barrier.dstStageMask |= attachmentStages;
+				barrier.dstAccessMask |= attachmentWrite | (aspect & VK_IMAGE_ASPECT_COLOR_BIT
+					? VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+			}
+		}
+		barrier.oldLayout = barrier.newLayout = texture->imageLayout();
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.image = texture->image();
+		barrier.subresourceRange = { aspect, static_cast<uint32_t>(texture->imageBaseLevel()),
+			static_cast<uint32_t>(texture->mipmapLevelCount()), static_cast<uint32_t>(texture->imageBaseLayer()),
+			static_cast<uint32_t>(texture->vulkanArrayLength()) };
+	}
+	if (buffers.empty() && images.empty()) return;
+
+	auto commands = _privateCommandBuffer.lock();
+	for (const auto& resource: resources) commands->retainResource(resource);
+	auto vkCommandBuffer = commands->commandBuffer();
+	if (_visibilityResults) _visibilityResults->end(vkCommandBuffer);
+	// Vulkan allows resource-specific barriers only outside a traditional render pass.
+	DynamicVK::vkCmdEndRenderPass(vkCommandBuffer);
+	VkDependencyInfo dependency {};
+	dependency.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+	dependency.bufferMemoryBarrierCount = buffers.size();
+	dependency.pBufferMemoryBarriers = buffers.data();
+	dependency.imageMemoryBarrierCount = images.size();
+	dependency.pImageMemoryBarriers = images.data();
+	DynamicVK::vkCmdPipelineBarrier2(vkCommandBuffer, &dependency);
+	beginRenderPass(_inputAttachmentPass, true);
+	if (_visibilityResults && _visibilityMode != VisibilityResultMode::Disabled) {
+		_visibilityResults->setMode(vkCommandBuffer, _visibilityMode, _visibilityOffset);
+	}
+};
+
 void Indium::PrivateRenderCommandEncoder::useHeap(const std::shared_ptr<Heap>& heap) {
 	useHeap(heap, RenderStages::Vertex | RenderStages::Fragment | RenderStages::Tile | RenderStages::Object | RenderStages::Mesh);
 };
 
 void Indium::PrivateRenderCommandEncoder::useHeap(const std::shared_ptr<Heap>& heap, RenderStages stages) {
 	if (_tracked) {
-		addDeclaredHeap(_accesses, heap, renderStagesToVk(stages));
+		addDeclaredHeap(_accesses, heap, renderStagesToVk(stages, *_privateDevice));
 	}
 };
 

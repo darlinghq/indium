@@ -93,6 +93,7 @@ namespace Indium {
 			_macro(vkBindBufferMemory) \
 			_macro(vkBindImageMemory) \
 			_macro(vkCmdBeginQuery) \
+			_macro(vkCmdBeginDebugUtilsLabelEXT) \
 			_macro(vkCmdBeginRenderPass) \
 			_macro(vkCmdBindDescriptorSets) \
 			_macro(vkCmdBindIndexBuffer) \
@@ -113,10 +114,14 @@ namespace Indium {
 			_macro(vkCmdDrawIndexed) \
 			_macro(vkCmdDrawIndexedIndirect) \
 			_macro(vkCmdDrawIndirect) \
+			_macro(vkCmdDrawMeshTasksEXT) \
+			_macro(vkCmdDrawMeshTasksIndirectEXT) \
 			_macro(vkCmdEndQuery) \
+			_macro(vkCmdEndDebugUtilsLabelEXT) \
 			_macro(vkCmdEndRenderPass) \
 			_macro(vkCmdWriteTimestamp) \
 			_macro(vkCmdFillBuffer) \
+			_macro(vkCmdInsertDebugUtilsLabelEXT) \
 			_macro(vkCmdPipelineBarrier) \
 			_macro(vkCmdClearColorImage) \
 			_macro(vkCmdPipelineBarrier2) \
@@ -203,6 +208,7 @@ namespace Indium {
 			_macro(vkGetMemoryFdKHR) \
 			_macro(vkGetMemoryHostPointerPropertiesEXT) \
 			_macro(vkGetPipelineCacheData) \
+			_macro(vkGetPhysicalDeviceCalibrateableTimeDomainsEXT) \
 			_macro(vkGetPhysicalDeviceFeatures2) \
 			_macro(vkGetPhysicalDeviceFormatProperties) \
 			_macro(vkGetPhysicalDeviceFormatProperties2) \

@@ -109,5 +109,10 @@ int main() {
 			failures += !ok;
 		}
 	}
+	const char* unknown = "air.function_that_does_not_exist";
+	auto message = translate(unknown, 0);
+	bool named = message.find(unknown) != std::string::npos;
+	std::printf("%s unknown intrinsic: %s\n", named ? "PASS" : "FAIL", message.c_str());
+	failures += !named;
 	return failures ? 1 : 0;
 }

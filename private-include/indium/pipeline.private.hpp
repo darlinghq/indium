@@ -15,17 +15,21 @@ namespace Indium {
 	 * resource heap's set (Iridium::resourceHeapSet) when a function `usesHeap`; an empty layout fills each set in
 	 * between. Throws when the device cannot have the heap.
 	 */
-	inline std::vector<VkDescriptorSetLayout> pipelineSetLayouts(PrivateDevice& device, const VkDescriptorSetLayout* own, size_t count, bool usesHeap) {
+	inline std::vector<VkDescriptorSetLayout> pipelineSetLayouts(PrivateDevice& device, const VkDescriptorSetLayout* own, size_t count, bool usesHeap,
+		uint32_t heapSet = Iridium::resourceHeapSet) {
 		std::vector<VkDescriptorSetLayout> layouts(own, own + count);
 		if (!usesHeap) {
 			return layouts;
+		}
+		if (heapSet >= device.properties().limits.maxBoundDescriptorSets) {
+			throw std::invalid_argument("The argument-buffer resource heap exceeds maxBoundDescriptorSets");
 		}
 		auto& heap = device.resourceHeap();
 		auto heapLayout = heap.layout();
 		if (heapLayout == VK_NULL_HANDLE) {
 			throw std::invalid_argument("The function reads textures or samplers from an argument buffer, which needs the resource heap, and " + heap.unavailableReason());
 		}
-		while (layouts.size() < Iridium::resourceHeapSet) {
+		while (layouts.size() < heapSet) {
 			layouts.push_back(heap.emptyLayout());
 		}
 		layouts.push_back(heapLayout);
@@ -99,9 +103,15 @@ namespace Indium {
 				// the members of the argument buffers, each a binding of its own
 				const auto stageFlags = functionTypeToVkShaderStageFlags(function->functionInfo().functionType);
 				for (const auto& argumentBuffer: function->functionInfo().argumentBuffers) {
+					if (function->functionInfo().usesResourceHeap || !argumentBuffer.membersHaveBindings) {
+						continue;
+					}
 					for (const auto& member: argumentBuffer.members) {
 						if (member.kind == ArgumentBufferMemberKind::Pointer) {
 							needUBO = true;
+							continue;
+						}
+						if (member.kind == ArgumentBufferMemberKind::Data) {
 							continue;
 						}
 						auto& binding = bindings.emplace_back();

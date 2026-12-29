@@ -17,3 +17,4 @@ compile_commands.*.json
 !test/mslc-argument-reflection/shaders.spv
 !test/argument-encoder/args.spv
 !test/argument-encoder/bindless.spv
+!test/tile-functions/tile-mslc.spv

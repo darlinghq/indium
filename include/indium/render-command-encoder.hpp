@@ -7,6 +7,7 @@
 #include <indium/render-pipeline.hpp>
 
 #include <memory>
+#include <stdexcept>
 
 namespace Indium {
 	class RenderPassDescriptor;
@@ -75,6 +76,21 @@ namespace Indium {
 		virtual void setStencilStoreAction(StoreAction storeAction) = 0;
 		virtual void setStencilStoreActionOptions(StoreActionOptions options) = 0;
 		virtual void setVisibilityResultMode(VisibilityResultMode mode, size_t offset) = 0;
+		virtual void setTessellationFactorBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t instanceStride) = 0;
+		virtual void setTessellationFactorScale(float scale) = 0;
+		virtual void drawPatches(size_t controlPointCount, size_t patchStart, size_t patchCount,
+			const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+			size_t instanceCount, size_t baseInstance) = 0;
+		virtual void drawIndexedPatches(size_t controlPointCount, size_t patchStart, size_t patchCount,
+			const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+			const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset,
+			size_t instanceCount, size_t baseInstance) = 0;
+		virtual void drawPatches(size_t controlPointCount, const std::shared_ptr<Buffer>& patchIndexBuffer,
+			size_t patchIndexBufferOffset, const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) = 0;
+		virtual void drawIndexedPatches(size_t controlPointCount, const std::shared_ptr<Buffer>& patchIndexBuffer,
+			size_t patchIndexBufferOffset, const std::shared_ptr<Buffer>& controlPointIndexBuffer,
+			size_t controlPointIndexBufferOffset, const std::shared_ptr<Buffer>& indirectBuffer,
+			size_t indirectBufferOffset) = 0;
 
 		virtual void drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount, size_t baseInstance) = 0;
 		virtual void drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount) = 0;
@@ -128,6 +144,49 @@ namespace Indium {
 		virtual void setFragmentTexture(const std::shared_ptr<Texture>& texture, size_t index) = 0;
 		virtual void setFragmentTextures(std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) = 0;
 
+		virtual void setTileBytes(const void*, size_t, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileBuffer(const std::shared_ptr<Buffer>&, size_t, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileBuffers(const std::vector<std::shared_ptr<Buffer>>&, const std::vector<size_t>&, Range<size_t>) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileBufferOffset(size_t, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileTexture(const std::shared_ptr<Texture>&, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileTextures(const std::vector<std::shared_ptr<Texture>>&, Range<size_t>) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileSamplerState(const std::shared_ptr<SamplerState>&, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileSamplerState(const std::shared_ptr<SamplerState>&, float, float, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileSamplerStates(const std::vector<std::shared_ptr<SamplerState>>&, Range<size_t>) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileSamplerStates(const std::vector<std::shared_ptr<SamplerState>>&, const std::vector<float>&, const std::vector<float>&, Range<size_t>) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void setTileThreadgroupMemoryLength(size_t, size_t, size_t) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual void dispatchThreadsPerTile(Size) { throw std::invalid_argument("Tile functions are not supported in parallel render encoders"); }
+		virtual size_t tileWidth() const { return 0; }
+		virtual size_t tileHeight() const { return 0; }
+
+		virtual void setObjectBytes(const void* bytes, size_t length, size_t index) = 0;
+		virtual void setObjectBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) = 0;
+		virtual void setObjectBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) = 0;
+		virtual void setObjectBufferOffset(size_t offset, size_t index) = 0;
+		virtual void setObjectSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) = 0;
+		virtual void setObjectSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) = 0;
+		virtual void setObjectSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) = 0;
+		virtual void setObjectSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) = 0;
+		virtual void setObjectTexture(const std::shared_ptr<Texture>& texture, size_t index) = 0;
+		virtual void setObjectTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) = 0;
+		virtual void setObjectThreadgroupMemoryLength(size_t length, size_t index) = 0;
+
+		virtual void setMeshBytes(const void* bytes, size_t length, size_t index) = 0;
+		virtual void setMeshBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) = 0;
+		virtual void setMeshBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) = 0;
+		virtual void setMeshBufferOffset(size_t offset, size_t index) = 0;
+		virtual void setMeshSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) = 0;
+		virtual void setMeshSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) = 0;
+		virtual void setMeshSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) = 0;
+		virtual void setMeshSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) = 0;
+		virtual void setMeshTexture(const std::shared_ptr<Texture>& texture, size_t index) = 0;
+		virtual void setMeshTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) = 0;
+
+		virtual void drawMeshThreadgroups(Size threadgroupsPerGrid, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) = 0;
+		virtual void drawMeshThreads(Size threadsPerGrid, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) = 0;
+		virtual void drawMeshThreadgroups(const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset,
+			Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) = 0;
+
 		virtual void useResource(std::shared_ptr<Resource> resource, ResourceUsage usage, RenderStages stages) = 0;
 		virtual void useResources(const std::vector<std::shared_ptr<Resource>>& resources, ResourceUsage usage, RenderStages stages) = 0;
 		virtual void useResource(std::shared_ptr<Resource> resource, ResourceUsage usage) = 0;
@@ -147,6 +206,7 @@ namespace Indium {
 		 * Vertex alone; other unsupported combinations throw `std::invalid_argument`.
 		 */
 		virtual void memoryBarrier(BarrierScope scope, RenderStages after, RenderStages before) = 0;
+		virtual void memoryBarrier(const std::vector<std::shared_ptr<Resource>>& resources, RenderStages after, RenderStages before) = 0;
 
 		/**
 		 * Updates `fence` once the work of the stages `after` of the commands encoded so far has finished. A fence

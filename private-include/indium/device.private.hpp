@@ -32,6 +32,7 @@
 namespace Indium {
 	class PrivateDevice;
 	class PrivateBuffer;
+	class CommandTimestampPool;
 
 	extern std::vector<std::shared_ptr<PrivateDevice>> globalDeviceList;
 
@@ -128,12 +129,17 @@ namespace Indium {
 		bool _multiViewport = false;
 		bool _shaderClipDistance = false;
 		bool _geometryShader = false;
+		bool _tessellationShader = false;
+		std::atomic<bool> _tessellationShaderDisabledForTest { false };
 		bool _shaderDrawParameters = false;
 		bool _shaderOutputLayer = false;
 		bool _shaderOutputViewportIndex = false;
+		bool _meshShader = false;
+		VkPhysicalDeviceMeshShaderPropertiesEXT _meshShaderProperties {};
 		bool _depthBounds = false;
 		bool _occlusionQueryPrecise = false;
 		bool _hostQueryReset = false;
+		bool _pullInterpolationUsesCenterW = false;
 		bool _rendersLinearAttachmentsThroughCopies = false;
 		uint32_t _timestampValidBits = 0;
 		bool _calibratedTimestamps = false;
@@ -183,6 +189,10 @@ namespace Indium {
 			DynamicUniformTexelBufferArrays       = 1 << 20, // shaderUniformTexelBufferArrayDynamicIndexing
 			DynamicStorageTexelBufferArrays       = 1 << 21, // shaderStorageTexelBufferArrayDynamicIndexing
 			PostDepthCoverage                     = 1 << 22,
+			FragmentShaderBarycentric             = 1 << 23,
+			FragmentShaderPixelInterlock          = 1 << 24,
+			FragmentShaderSampleInterlock         = 1 << 25,
+			MeshShader                           = 1 << 26,
 		};
 
 		friend inline Feature operator|(Feature lhs, Feature rhs) {
@@ -229,6 +239,8 @@ namespace Indium {
 		// for the tests, which check both ways on any device
 		void setRendersLinearAttachmentsThroughCopies(bool copies) { _rendersLinearAttachmentsThroughCopies = copies; }
 		uint32_t timestampValidBits() const { return _timestampValidBits; }
+		CommandTimestampPool* commandTimestampPool();
+		bool sampleCalibratedTimestamps(uint64_t& hostNanoseconds, uint64_t& deviceTicks);
 
 		/** Heaps are counted here (see DeviceStatistics); called by PrivateHeap. */
 		void noteHeapCreated(uint64_t size);
@@ -236,12 +248,17 @@ namespace Indium {
 		virtual std::array<uint8_t, 16> deviceUUID() const override;
 		virtual std::optional<uint32_t> memoryTypeIndex(uint32_t memoryTypeBits, StorageMode storageMode) const override;
 		virtual bool supportsDepth24Stencil8PixelFormat() const override;
+		virtual bool supportsShaderBarycentricCoordinates() const override;
+		virtual bool supportsRasterOrderGroups() const override;
 		virtual bool supportsPixelFormatSampling(PixelFormat format, bool filtered) const override;
+		bool supportsPixelFormatReadWrite(PixelFormat format) const;
 		virtual PixelFormatCapability pixelFormatCapabilities(PixelFormat format) const override;
 		virtual size_t minimumLinearTextureAlignment(PixelFormat format) const override;
 		virtual bool supportsTextureSampleCount(uint32_t sampleCount) const override;
 		virtual std::shared_ptr<CommandQueue> newCommandQueue() override;
 		virtual std::shared_ptr<RenderPipelineState> newRenderPipelineState(const RenderPipelineDescriptor& descriptor) override;
+		virtual std::shared_ptr<RenderPipelineState> newTileRenderPipelineState(const TileRenderPipelineDescriptor& descriptor) override;
+		virtual std::shared_ptr<RenderPipelineState> newRenderPipelineState(const MeshRenderPipelineDescriptor& descriptor) override;
 		virtual std::shared_ptr<ComputePipelineState> newComputePipelineState(const ComputePipelineDescriptor& descriptor, PipelineOption options, std::shared_ptr<ComputePipelineReflection> reflection) override;
 		virtual std::shared_ptr<ComputePipelineState> newComputePipelineState(std::shared_ptr<Function> computeFunction, PipelineOption options = PipelineOption::None, std::shared_ptr<ComputePipelineReflection> reflection = nullptr) override;
 		virtual std::shared_ptr<Buffer> newBuffer(size_t length, ResourceOptions options) override;
@@ -257,6 +274,8 @@ namespace Indium {
 		void removeShadowBuffer(PrivateBuffer* buffer);
 		/** For tests: when set, newBufferNoCopy() acts as if the device could not import host memory. */
 		void setBufferNoCopyImportDisabled(bool disabled) { _bufferNoCopyImportDisabled = disabled; }
+		/** For tests: make the tessellation feature query and pipeline check report unavailable. */
+		void setTessellationShaderDisabledForTest(bool disabled) { _tessellationShaderDisabledForTest = disabled; }
 		virtual std::shared_ptr<Library> newLibrary(const void* data, size_t length, std::string* errorMessage = nullptr) override;
 		virtual std::shared_ptr<Library> newLibrary(const void* spirv, size_t length, const LibraryReflection& reflection, std::string* errorMessage = nullptr) override;
 		virtual std::shared_ptr<Texture> newTexture(const TextureDescriptor& descriptor) override;
@@ -277,6 +296,9 @@ namespace Indium {
 		                                                      int fd, uint64_t offset, uint64_t bytesPerRow);
 		virtual std::shared_ptr<SamplerState> newSamplerState(const SamplerDescriptor& descriptor) override;
 		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(const std::vector<ArgumentEncoderMember>& members) override;
+		/** The capability decision, split out so tests can supply either resource-heap result. */
+		static bool argumentBuffersTier2ForResourceHeap(bool resourceHeapAvailable) { return resourceHeapAvailable; }
+		virtual bool supportsArgumentBuffersTier2() override;
 		virtual std::shared_ptr<DepthStencilState> newDepthStencilState(const DepthStencilDescriptor& descriptor) override;
 		virtual std::shared_ptr<Event> newEvent() override;
 		virtual std::shared_ptr<SharedEvent> newSharedEvent() override;
@@ -290,6 +312,7 @@ namespace Indium {
 		virtual void pollEvents(uint64_t timeoutNanoseconds) override;
 		virtual void wakeupEventLoop() override;
 		virtual bool supportsPixelFormatMSAA(PixelFormat format, uint32_t sampleCount) const override;
+		virtual bool supportsTessellation() const override;
 		virtual uint32_t maxPerStageDescriptorSamplers() const override;
 		virtual Size sparseTileSize(TextureType textureType, PixelFormat pixelFormat, uint32_t sampleCount, size_t tileSizeInBytes) const override;
 
@@ -400,9 +423,12 @@ namespace Indium {
 		bool multiViewportEnabled() const { return _multiViewport; }
 		bool shaderClipDistanceEnabled() const { return _shaderClipDistance; }
 		bool geometryShaderEnabled() const { return _geometryShader; }
+		bool tessellationShaderEnabled() const { return _tessellationShader && !_tessellationShaderDisabledForTest; }
 		bool shaderDrawParametersEnabled() const { return _shaderDrawParameters; }
 		bool shaderOutputLayerEnabled() const { return _shaderOutputLayer; }
 		bool shaderOutputViewportIndexEnabled() const { return _shaderOutputViewportIndex; }
+		bool meshShaderEnabled() const { return _meshShader; }
+		const VkPhysicalDeviceMeshShaderPropertiesEXT& meshShaderProperties() const { return _meshShaderProperties; }
 
 		/** Whether the depth bounds test is available (Vulkan's depthBounds, enabled when the device has it). */
 		bool depthBoundsEnabled() const { return _depthBounds; }
@@ -561,6 +587,7 @@ namespace Indium {
 
 		SharedComputePipelines& sharedComputePipelines() { return _sharedComputePipelines; }
 
+		bool pullInterpolationUsesCenterW() const { return _pullInterpolationUsesCenterW; }
 		const ShaderCapabilityFeatures& shaderCapabilityFeatures() const { return _shaderCapabilityFeatures; }
 
 	private:
@@ -575,5 +602,7 @@ namespace Indium {
 		ShaderCapabilityFeatures _shaderCapabilityFeatures {};
 		std::once_flag _timestampConvertKernelOnce;
 		std::unique_ptr<TimestampConvertKernel> _timestampConvertKernel;
+		std::mutex _commandTimestampPoolMutex;
+		std::unique_ptr<CommandTimestampPool> _commandTimestampPool;
 	};
 };

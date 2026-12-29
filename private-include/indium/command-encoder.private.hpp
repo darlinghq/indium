@@ -274,12 +274,15 @@ namespace Indium {
 
 		// the resources recorded for the argument buffers are reached like the ones bound by index
 		for (const auto& argumentBuffer: info.argumentBuffers) {
+			if (info.usesResourceHeap || !argumentBuffer.membersHaveBindings) {
+				continue;
+			}
 			auto table = argumentTableOf(resources, argumentBuffer);
 			if (!table) {
 				continue;
 			}
 			for (const auto& member: argumentBuffer.members) {
-				if (member.kind == ArgumentBufferMemberKind::Sampler) {
+				if (member.kind == ArgumentBufferMemberKind::Sampler || member.kind == ArgumentBufferMemberKind::Data) {
 					continue;
 				}
 				for (size_t element = 0; element < member.arrayLength; ++element) {
@@ -472,8 +475,11 @@ namespace Indium {
 				}
 			}
 			for (const auto& argumentBuffer: info.argumentBuffers) {
+				if (info.usesResourceHeap || !argumentBuffer.membersHaveBindings) {
+					continue;
+				}
 				for (const auto& member: argumentBuffer.members) {
-					if (member.kind == ArgumentBufferMemberKind::Pointer) {
+					if (member.kind == ArgumentBufferMemberKind::Pointer || member.kind == ArgumentBufferMemberKind::Data) {
 						continue;
 					}
 					auto type = member.kind == ArgumentBufferMemberKind::Sampler ? VK_DESCRIPTOR_TYPE_SAMPLER : textureDescriptorType(bindingOfMember(member));
@@ -524,7 +530,7 @@ namespace Indium {
 	}
 
 	template<size_t setCount>
-	std::array<VkDescriptorSet, setCount> createDescriptorSets(std::array<VkDescriptorSetLayout, setCount>& setLayouts, DescriptorPoolChain& pools, std::shared_ptr<PrivateDevice> privateDevice, const std::array<std::reference_wrapper<const FunctionResources>, setCount>& funcResources, const std::array<std::reference_wrapper<const FunctionInfo>, setCount>& functionInfos, std::vector<std::shared_ptr<Buffer>>& keepAliveBuffers, ScratchArena& scratch, const std::vector<std::shared_ptr<Texture>>* inputAttachments = nullptr) {
+	std::array<VkDescriptorSet, setCount> createDescriptorSets(std::array<VkDescriptorSetLayout, setCount>& setLayouts, DescriptorPoolChain& pools, std::shared_ptr<PrivateDevice> privateDevice, const std::array<std::reference_wrapper<const FunctionResources>, setCount>& funcResources, const std::array<std::reference_wrapper<const FunctionInfo>, setCount>& functionInfos, std::vector<std::shared_ptr<Buffer>>& keepAliveBuffers, ScratchArena& scratch, const std::vector<std::shared_ptr<Texture>>* inputAttachments = nullptr, VkFormatFeatureFlags2 imageblockStorageRequirements = 0) {
 		std::array<VkDescriptorSet, setCount> descriptorSets {};
 
 		pools.allocate(setLayouts.data(), descriptorSets.size(), descriptorSets.data(), descriptorCounts(functionInfos));
@@ -651,6 +657,16 @@ namespace Indium {
 					// through). A texture of the other kind has no such view, which is left unwritten like an unbound one.
 					bool sampled = bindingInfo.textureAccessType == TextureAccessType::Sample
 						|| bindingInfo.textureAccessType == TextureAccessType::Fetch;
+					if (imageblockStorageRequirements && privateTexture && !sampled && !bindingInfo.texelBuffer) {
+						auto access = bindingInfo.textureAccessType;
+						auto reads = access == TextureAccessType::Read || access == TextureAccessType::ReadWrite;
+						auto writes = access == TextureAccessType::Write || access == TextureAccessType::ReadWrite;
+						VkFormatFeatureFlags2 required = 0;
+						if (reads) required |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+						if (writes) required |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+						required &= imageblockStorageRequirements;
+						if (required) privateTexture->requireFormatlessStorageAccess(required);
+					}
 					VkImageView imageView = VK_NULL_HANDLE;
 					VkBufferView bufferView = VK_NULL_HANDLE;
 					if (bindingInfo.arraySize > 1 && (privateTexture || bindingInfo.arrayLength > 1)) {
@@ -675,6 +691,9 @@ namespace Indium {
 					if (privateTexture) {
 						if (bindingInfo.texelBuffer) {
 							bufferView = privateTexture->bufferView();
+						} else if (funcInfo.atomic64ImageBindings.count(bindingInfo.internalIndex)) {
+							imageView = privateTexture->atomic64ImageView();
+							if (!imageView) throw std::runtime_error("A ulong texture atomic binding requires an RG32Uint texture with ShaderAtomic usage and an R64_UINT view");
 						} else {
 							imageView = bindingInfo.textureAccessType == TextureAccessType::Fetch ? privateTexture->fetchImageView()
 								: bindingInfo.pixelSampled ? privateTexture->pixelSampledImageView()
@@ -713,7 +732,8 @@ namespace Indium {
 					auto& info = imageInfos.emplace_front();
 					bool comparison = funcInfo.comparisonSamplerBindings.count(internalIndex) != 0
 						|| (funcInfo.comparisonSamplersUntraced && privateSampler->hasCompareFunction());
-					info.sampler = comparison ? privateSampler->comparisonSampler() : privateSampler->sampler();
+					info.sampler = funcInfo.lodQuerySamplerBindings.count(internalIndex) ? privateSampler->lodQuerySampler()
+						: comparison ? privateSampler->comparisonSampler() : privateSampler->sampler();
 
 					auto& descSet = writeDescSet.emplace_back();
 					descSet.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -780,9 +800,12 @@ namespace Indium {
 				if (table) {
 					scratch.arguments.retain(table);
 				}
+				if (funcInfo.usesResourceHeap || !argumentBuffer.membersHaveBindings) {
+					continue;
+				}
 
 				for (const auto& member: argumentBuffer.members) {
-					if (member.kind == ArgumentBufferMemberKind::Pointer) {
+					if (member.kind == ArgumentBufferMemberKind::Pointer || member.kind == ArgumentBufferMemberKind::Data) {
 						continue;
 					}
 					const auto binding = bindingOfMember(member);

@@ -20,6 +20,8 @@ namespace Indium {
 	class ConcreteTexture;
 	class DMABufImage;
 
+	VkFormat unormSiblingOfSrgb(VkFormat format);
+
 	/**
 	 * An abstract base class for Indium textures.
 	 *
@@ -116,9 +118,13 @@ namespace Indium {
 		 * `storesSrgb()`) and this is its view in that format; any other texture is written through `imageView()`.
 		 */
 		virtual VkImageView storageImageView() { return imageView(); }
+		virtual VkImageView atomic64ImageView() { return VK_NULL_HANDLE; }
 
 		/** The Vulkan format `storageImageView()` has. */
 		virtual VkFormat storageImageFormat();
+		VkFormatFeatureFlags2 storageImageFormatFeatures();
+
+		void requireFormatlessStorageAccess(VkFormatFeatureFlags2 required);
 
 		/**
 		 * Whether the texture has an sRGB pixel format and a shader writes it through `storageImageView()`, which
@@ -410,6 +416,7 @@ namespace Indium {
 		INDIUM_PREVENT_COPY(ConcreteTexture);
 
 	private:
+		void releaseImage();
 		TextureDescriptor _descriptor;
 		VkImage _image = VK_NULL_HANDLE;
 		VkImageView _imageView = VK_NULL_HANDLE;
@@ -418,6 +425,7 @@ namespace Indium {
 		// an sRGB texture that shaders write: the image has the UNORM format of the same layout, which Vulkan can
 		// use as a storage image, and the sRGB views are restricted to the other usages
 		VkImageView _storageImageView = VK_NULL_HANDLE;
+		VkImageView _atomic64ImageView = VK_NULL_HANDLE;
 		VkFormat _storageImageFormat = VK_FORMAT_UNDEFINED;
 		VkImageUsageFlags _imageUsage = 0;
 		VkDeviceMemory _memory = VK_NULL_HANDLE;
@@ -436,8 +444,7 @@ namespace Indium {
 		bool _shadow = false;
 		// The memory of the image is an imported DMA-BUF, which other users of the buffer read and write directly.
 		bool _imported = false;
-		// The image is laid out linearly: its memory is shared with a buffer or a DMA-BUF.
-		bool _linearImage = false;
+		VkImageTiling _imageTiling = VK_IMAGE_TILING_OPTIMAL;
 		std::unique_ptr<PeerTextureAdmission> _peerAdmission;
 		std::unique_ptr<DMABufImage> _peerExport;
 		HazardTrackingMode _hazardTrackingMode = HazardTrackingMode::HazardTrackingModeTracked;
@@ -456,7 +463,8 @@ namespace Indium {
 		};
 
 		bool isVulkanPeerImage() const { return !!_peerAdmission; }
-		bool hasLinearImage() const { return _linearImage; }
+		bool hasLinearImage() const { return _imageTiling != VK_IMAGE_TILING_OPTIMAL; }
+		VkImageTiling imageTiling() const { return _imageTiling; }
 		PeerTextureAdmission& peerAdmission() const { return *_peerAdmission; }
 		// The backing and its borrowed fd live as long as this root texture. A
 		// transport must obtain its own descriptor before releasing the texture.
@@ -515,6 +523,7 @@ namespace Indium {
 
 		virtual VkImageView imageView() override;
 		virtual VkImageView storageImageView() override { return _storageImageView ? _storageImageView : _imageView; }
+		virtual VkImageView atomic64ImageView() override { return _atomic64ImageView; }
 		virtual VkFormat storageImageFormat() override { return _storageImageFormat != VK_FORMAT_UNDEFINED ? _storageImageFormat : PrivateTexture::storageImageFormat(); }
 		virtual bool storesSrgb() override { return _storageImageView != VK_NULL_HANDLE; }
 		virtual VkImageUsageFlags imageUsage() override { return _imageUsage; }

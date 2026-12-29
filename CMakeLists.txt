@@ -53,6 +53,7 @@ set(indium_sources
 	src/indium/buffer.cpp
 	src/indium/cache-files.cpp
 	src/indium/command-buffer.cpp
+	src/indium/command-timestamps.cpp
 	src/indium/command-encoder.cpp
 	src/indium/command-queue.cpp
 	src/indium/compute-command-encoder.cpp
@@ -75,12 +76,15 @@ set(indium_sources
 	src/indium/pipeline-timing.cpp
 	src/indium/render-command-encoder.cpp
 	src/indium/render-pipeline.cpp
+	src/indium/tile-render-pipeline.cpp
 	src/indium/spirv-stencil-export.cpp
 	src/indium/spirv-float-controls.cpp
 	src/indium/resource.cpp
 	src/indium/resource-heap.cpp
 	src/indium/sampler.cpp
 	src/indium/spirv-scan.cpp
+	src/indium/spirv-texture-lod.cpp
+	src/indium/spirv-pull-interpolation.cpp
 	src/indium/extended-range-kernel.cpp
 	src/indium/multisample-readback-kernel.cpp
 	src/indium/timestamp-convert-kernel.cpp
@@ -88,6 +92,7 @@ set(indium_sources
 	src/indium/texture.cpp
 	src/indium/visibility-results.cpp
 	src/indium/texture-upload.cpp
+	src/indium/tessellation.cpp
 	src/indium/translation-cache.cpp
 	src/indium/translation-record.cpp
 	src/indium/translation-store.cpp

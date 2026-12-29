@@ -1,9 +1,11 @@
+#include <indium/init.hpp>
 #include <indium/instance.private.hpp>
 #include <indium/device.private.hpp>
 #include <indium/dynamic-vk.hpp>
 
 #include <iridium/iridium.hpp>
 
+#include <atomic>
 #include <unordered_set>
 #include <mutex>
 #include <vector>
@@ -40,6 +42,13 @@ std::shared_ptr<Indium::VulkanInstanceLifetime> Indium::retainVulkanInstance() {
 	auto& owner = instanceOwner();
 	std::lock_guard lock(owner.mutex);
 	return owner.lifetime;
+}
+
+// Dispatch entry points can be present without permission to use the extension.
+static std::atomic<bool> debugUtilsEnabled { false };
+
+bool Indium::debugLabelsEnabled() {
+	return debugUtilsEnabled.load(std::memory_order_relaxed);
 }
 
 static volatile int noOptOut;
@@ -177,7 +186,8 @@ void Indium::init(const char** additionalExtensions, size_t additionalExtensionC
 		return;
 	}
 
-	if (enableValidation && DynamicVK::vkCreateDebugUtilsMessengerEXT) {
+	debugUtilsEnabled.store(extensionSet.count(VK_EXT_DEBUG_UTILS_EXTENSION_NAME) != 0, std::memory_order_relaxed);
+	if (enableValidation && debugLabelsEnabled() && DynamicVK::vkCreateDebugUtilsMessengerEXT) {
 		VkDebugUtilsMessengerCreateInfoEXT debugCreateInfo {};
 		debugCreateInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
 		debugCreateInfo.messageSeverity = /* VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT | */ VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
@@ -212,9 +222,11 @@ void Indium::finit() {
 };
 
 Indium::VulkanInstanceLifetime::~VulkanInstanceLifetime() {
-	if (debugMessenger && DynamicVK::vkDestroyDebugUtilsMessengerEXT) {
+	if (debugMessenger && debugLabelsEnabled() && DynamicVK::vkDestroyDebugUtilsMessengerEXT) {
 		DynamicVK::vkDestroyDebugUtilsMessengerEXT(globalInstance, debugMessenger, nullptr);
 	}
+
+	debugUtilsEnabled.store(false, std::memory_order_relaxed);
 
 	// finit() is reached from a destructor at process exit whether or not init()
 	// ever ran, so globalInstance is still VK_NULL_HANDLE when init() bailed.

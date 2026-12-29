@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 #include <vector>
 #include <optional>
@@ -13,6 +14,22 @@ namespace Iridium {
 	bool init();
 	void finit();
 
+	/**
+	 * Limits that stop the translation of a broken or hostile library. The counts apply to each function on its own
+	 * (parsing and lowering each get them afresh); the input size, the function table and the size of the module
+	 * made apply to the whole library. `totalBytes` is a running total of the sizes of the buffers and instructions
+	 * made, not the memory in use.
+	 */
+	struct TranslationLimits {
+		uint64_t steps = UINT64_C(1000000000);
+		uint64_t nestingDepth = UINT64_C(65536);
+		uint64_t types = UINT64_C(4000000);
+		uint64_t instructions = UINT64_C(16000000);
+		uint64_t totalBytes = UINT64_C(2147483648);
+		uint64_t outputBytes = UINT64_C(536870912);
+		const uint32_t* cancelFlag = nullptr;
+	};
+
 	enum class FunctionType {
 		Vertex = 1,
 		Fragment = 2,
@@ -20,6 +37,15 @@ namespace Iridium {
 		// a [[visible]] function: not an entry point, but what a function table entry or a direct call of an entry
 		// function can name. Its FunctionInfo has nothing but the type.
 		Visible = 4,
+		PostTessellationVertex = 5,
+		Mesh = 6,
+		Object = 7,
+	};
+
+	enum class PatchTopology {
+		None,
+		Triangle,
+		Quad,
 	};
 
 	enum class BindingType {
@@ -116,6 +142,32 @@ namespace Iridium {
 		size_t offset = 0;
 		std::string typeName;
 		std::string name;
+
+		enum class Kind: uint8_t {
+			Value,
+			Struct,
+			Array,
+			Pointer,
+			Texture,
+			Sampler,
+		};
+		enum class Access: uint8_t {
+			ReadOnly,
+			ReadWrite,
+			WriteOnly,
+		};
+
+		Kind kind = Kind::Value;
+		size_t size = 0;
+		size_t alignment = 0;
+		size_t arrayLength = 1;
+		size_t stride = 0;
+		size_t argumentIndex = 0;
+		size_t argumentIndexStride = 0;
+		Access access = Access::ReadOnly;
+		bool argumentBuffer = false;
+		/** Struct members, or the one element or pointee type of an array or pointer. */
+		std::vector<StructMemberInfo> children;
 	};
 
 	// A buffer, texture or sampler argument of a function, as the shader declares it. `index` is the
@@ -129,6 +181,41 @@ namespace Iridium {
 		size_t size = 0;
 		size_t alignment = 0;
 		std::vector<StructMemberInfo> members;
+		StructMemberInfo::Access access = StructMemberInfo::Access::ReadWrite;
+		bool active = true;
+		/** The buffer's pointee type. Empty for old reflection producers and non-buffer arguments. */
+		StructMemberInfo bufferData;
+		size_t arrayLength = 1;
+		bool threadgroupMemory = false;
+	};
+
+	enum class ArgumentBufferMemberKind: uint8_t {
+		Texture,
+		Sampler,
+		Pointer,
+		Data,
+	};
+
+	struct ArgumentBufferInfo;
+
+	struct ArgumentBufferMemberInfo {
+		std::string name;
+		ArgumentBufferMemberKind kind = ArgumentBufferMemberKind::Data;
+		size_t id = 0;
+		size_t arrayLength = 1;
+		size_t offset = 0;
+		size_t byteSize = sizeof(uint64_t);
+		TextureAccessType textureAccessType = TextureAccessType::Sample;
+		bool writable = false;
+		std::shared_ptr<ArgumentBufferInfo> nestedArgumentBuffer;
+	};
+
+	struct ArgumentBufferInfo {
+		size_t index = 0;
+		std::string name;
+		size_t encodedLength = 0;
+		size_t alignment = 8;
+		std::vector<ArgumentBufferMemberInfo> members;
 	};
 
 	/**
@@ -156,14 +243,44 @@ namespace Iridium {
 		 * of `type`; specializationID is that of the first. Empty for a scalar.
 		 */
 		std::vector<uint32_t> componentSpecializationIDs;
+
+		/** False when the function tests whether the constant was supplied before reading it. */
+		bool required = true;
 	};
 
 	struct FunctionInfo {
 		FunctionType type;
+		PatchTopology patchTopology = PatchTopology::None;
+		// Zero denotes a patch function that does not read control points.
+		uint32_t patchControlPointCount = 0;
+		std::optional<uint32_t> patchIDPatchLocation;
+		std::optional<uint32_t> instanceIDPatchLocation;
+		std::optional<uint32_t> baseInstancePatchLocation;
+		/** True when this function needs render-pass tile imageblock storage. */
+		bool implicitImageblock = false;
+		/** True for a fragment function with [[imageblock_data]], which tile pipelines must refuse. */
+		bool fragmentImageblock = false;
+		struct ImageblockInfo {
+			uint32_t widthSpecializationID = 0;
+			uint32_t heightSpecializationID = 0;
+			uint32_t wordCountSpecializationID = 0;
+			size_t sampleLength = 0;
+		};
+		std::optional<ImageblockInfo> imageblock;
+		struct TileAttachmentInfo {
+			size_t attachment = 0;
+			size_t textureIndex = 0;
+			size_t offset = 0;
+			size_t size = 0;
+			std::string typeName;
+			std::string name;
+		};
+		std::vector<TileAttachmentInfo> tileAttachments;
 		std::vector<FunctionConstantInfo> functionConstants;
 		std::vector<BindingInfo> bindings;
 		std::vector<EmbeddedSampler> embeddedSamplers;
 		std::vector<ArgumentInfo> arguments;
+		std::vector<ArgumentBufferInfo> argumentBuffers;
 
 		/**
 		 * The varyings that link a vertex function to a fragment function: for a vertex function its outputs, for
@@ -181,6 +298,7 @@ namespace Iridium {
 			std::string name;
 			std::string type;
 			uint32_t location = 0;
+			bool perPrimitive = false;
 		};
 		std::vector<StageInterfaceField> stageInterface;
 
@@ -197,14 +315,19 @@ namespace Iridium {
 			size_t elementSize = 0;
 		};
 		std::vector<ThreadgroupArgumentInfo> threadgroupArguments;
+		size_t staticThreadgroupMemoryLength = 0;
 
 		/** For a kernel: the most threads a threadgroup may have, as the module declares it, or 0 when it declares none. */
 		size_t maxTotalThreadsPerThreadgroup = 0;
+		/** For an object function: the most mesh threadgroups it may emit, or 0 when no limit is declared. */
+		size_t maxTotalThreadgroupsPerMeshGrid = 0;
+		/** The object payload size and alignment, or zero when the function has no payload. */
+		size_t payloadMemoryLength = 0;
+		size_t payloadMemoryAlignment = 0;
+		/** Workgroup memory added by mesh output lowering. */
+		size_t meshSharedMemoryLength = 0;
 
-		/**
-		 * For a kernel that reads the stage-in region (MSL's [[grid_origin]] and [[grid_size]]): the SpecIds of its
-		 * origin and size, x, y and z of each, 32-bit unsigned integers.
-		 */
+		/** A kernel's grid origin and size specialization IDs, in x, y, z order. */
 		std::optional<std::array<uint32_t, 6>> stageInRegionSpecializationIDs;
 
 		/**
@@ -249,6 +372,10 @@ namespace Iridium {
 			uint32_t srgbWriteMaskOffset = 0;
 		};
 		std::optional<TextureFlags> textureFlags;
+
+		/** A kernel can instead take the grid origin and size through a buffer address. */
+		static constexpr uint32_t stageInRegionAddressOffset = 32;
+		bool readsStageInRegion = false;
 	};
 
 	/**
@@ -278,6 +405,18 @@ namespace Iridium {
 		std::unordered_map<std::string, FunctionInfo> functionInfos;
 	};
 
+	/** The dynamic-linking information carried by a Metal library container. */
+	struct LibraryInfo {
+		bool dynamic = false;
+		std::string installName;
+		std::vector<std::string> dependencies;
+		std::vector<std::string> imports;
+		std::vector<std::string> exports;
+	};
+
+	/** Reads container metadata without translating its AIR modules. */
+	bool inspect(const void* inputData, size_t inputSize, LibraryInfo& info, std::string* errorMessage = nullptr);
+
 	/**
 	 * Identifies this build of the translator: its sources and flags, the LLVM it was built against and the
 	 * LLVM it loaded (after init()). Two builds with the same id translate the same AIR to the same SPIR-V, so
@@ -297,13 +436,22 @@ namespace Iridium {
 	/**
 	 * @returns A pointer allocated with `malloc`, or `nullptr` if translation failed, with the reason in `errorMessage`.
 	 */
-	void* translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo, std::string* errorMessage = nullptr);
+	void* translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo,
+		std::string* errorMessage = nullptr);
+	void* translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo,
+		std::string* errorMessage, const TranslationLimits* limits);
+
+	/** Translates one library entry with the library's own visible functions. */
+	void* translateEntry(const void* inputData, size_t inputSize, const std::string& entry,
+		size_t& outputSize, OutputInfo& outputInfo, std::string* errorMessage = nullptr);
 
 	/** A visible function a pipeline links: the function `name` of the library in `libraryData`. */
 	struct LinkedFunction {
 		const void* libraryData = nullptr;
 		size_t librarySize = 0;
 		std::string name;
+		/** Dynamic-library exports are direct calls, not function-table candidates. */
+		bool dynamicExport = false;
 	};
 
 	/**
@@ -314,5 +462,10 @@ namespace Iridium {
 	 *
 	 * @returns A pointer allocated with `malloc`, or `nullptr` if translation failed, with the reason in `errorMessage`.
 	 */
-	void* translateLinked(const void* inputData, size_t inputSize, const std::string& entry, const std::vector<LinkedFunction>& linked, size_t& outputSize, OutputInfo& outputInfo, std::string* errorMessage = nullptr);
+	void* translateLinked(const void* inputData, size_t inputSize, const std::string& entry,
+		const std::vector<LinkedFunction>& linked, size_t& outputSize, OutputInfo& outputInfo,
+		std::string* errorMessage = nullptr);
+	void* translateLinked(const void* inputData, size_t inputSize, const std::string& entry,
+		const std::vector<LinkedFunction>& linked, size_t& outputSize, OutputInfo& outputInfo,
+		std::string* errorMessage, const TranslationLimits* limits);
 };

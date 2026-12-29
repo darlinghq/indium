@@ -133,7 +133,20 @@ namespace {
 		auto& all = resources();
 		std::lock_guard lock(all.mutex);
 		auto it = (all.*byID).find(id);
-		return it == (all.*byID).end() ? nullptr : it->second.lock();
+		if (it == (all.*byID).end()) {
+			return nullptr;
+		}
+		if (auto object = it->second.lock()) {
+			return object;
+		}
+		for (auto entry = all.ids.begin(); entry != all.ids.end(); ++entry) {
+			if (entry->second.id == id) {
+				all.forget(entry->second);
+				all.ids.erase(entry);
+				break;
+			}
+		}
+		return nullptr;
 	}
 
 	Indium::ArgumentTable::BufferEntry bufferAt(uint64_t address) {
@@ -188,6 +201,9 @@ std::shared_ptr<Indium::ArgumentTable> Indium::syncedArgumentTable(PrivateBuffer
 		return table;
 	}
 	for (const auto& member: info.members) {
+		if (member.kind == ArgumentBufferMemberKind::Data) {
+			continue;
+		}
 		for (size_t element = 0; element < member.arrayLength; ++element) {
 			uint64_t value = 0;
 			std::memcpy(&value, memory + offset + member.offset + element * idSize, idSize);
@@ -246,6 +262,8 @@ void Indium::ArgumentTable::sync(size_t id, ArgumentBufferMemberKind kind, uint6
 			setBuffer(id, entry.buffer, entry.offset, value);
 			break;
 		}
+		case ArgumentBufferMemberKind::Data:
+			break;
 	}
 };
 
@@ -329,6 +347,67 @@ Indium::PrivateArgumentEncoder::PrivateArgumentEncoder(std::shared_ptr<PrivateDe
 	}
 };
 
+Indium::PrivateArgumentEncoder::PrivateArgumentEncoder(std::shared_ptr<PrivateDevice> device, const ArgumentMemberInfo& type):
+	_privateDevice(std::move(device)),
+	_requiresMappedMemory(true)
+{
+	using Kind = ArgumentMemberInfo::Kind;
+	_info.name = type.name.empty() ? type.typeName : type.name;
+	_info.encodedLength = type.size;
+	_info.alignment = type.alignment;
+	if (type.kind != Kind::Struct || !type.size || !type.alignment) {
+		throw std::invalid_argument("the argument buffer has no reflected structure layout");
+	}
+
+	// AIR reads these slots through the buffer address. The offsets describe the original layout.
+	auto addMembers = [&](auto& recurse, const ArgumentMemberInfo& member, size_t byteBase, size_t indexBase) -> void {
+		if (member.offset > type.size - byteBase || member.argumentIndex > SIZE_MAX - indexBase) {
+			throw std::invalid_argument("an argument buffer member lies outside its reflected layout");
+		}
+		const size_t offset = byteBase + member.offset;
+		const size_t index = indexBase + member.argumentIndex;
+		if (member.kind == Kind::Struct) {
+			for (const auto& child: member.children) recurse(recurse, child, offset, index);
+			return;
+		}
+		if (member.kind == Kind::Value) return;
+
+		const ArgumentMemberInfo* slot = &member;
+		size_t count = 1;
+		if (slot->kind == Kind::Array && slot->children.size() == 1
+			&& slot->stride == idSize && slot->argumentIndexStride == 1) {
+			count = slot->arrayLength;
+			slot = &slot->children.front();
+		}
+		ArgumentBufferMember item;
+		switch (slot->kind) {
+			case Kind::Pointer: item.kind = ArgumentBufferMemberKind::Pointer; break;
+			case Kind::Texture: item.kind = ArgumentBufferMemberKind::Texture; break;
+			case Kind::Sampler: item.kind = ArgumentBufferMemberKind::Sampler; break;
+			default: throw std::invalid_argument("the argument buffer uses an unsupported array layout");
+		}
+		if (count == 0 || count > (type.size - offset) / idSize || count > SIZE_MAX - index) {
+			throw std::invalid_argument("argument buffer resource slots lie outside their reflected layout");
+		}
+		const auto next = _memberByFirstId.lower_bound(index);
+		if ((next != _memberByFirstId.end() && next->first - index < count)
+			|| (next != _memberByFirstId.begin() && index - std::prev(next)->first
+				< _info.members[std::prev(next)->second].arrayLength)) {
+			throw std::invalid_argument("argument buffer members use overlapping indices");
+		}
+		item.name = member.name;
+		item.id = index;
+		item.offset = offset;
+		item.arrayLength = count;
+		_memberByFirstId.emplace(index, _info.members.size());
+		_info.members.push_back(std::move(item));
+		if (slot->argumentBuffer && slot->kind == Kind::Pointer && slot->children.size() == 1) {
+			_nestedBuffers.emplace(index, slot->children.front());
+		}
+	};
+	for (const auto& member: type.children) addMembers(addMembers, member, 0, 0);
+};
+
 std::shared_ptr<Indium::Device> Indium::PrivateArgumentEncoder::device() {
 	return _privateDevice;
 };
@@ -364,15 +443,42 @@ Indium::ArgumentTable& Indium::PrivateArgumentEncoder::table() const {
 
 void Indium::PrivateArgumentEncoder::setArgumentBuffer(std::shared_ptr<Buffer> buffer, size_t offset) {
 	auto privateBuffer = std::dynamic_pointer_cast<PrivateBuffer>(buffer);
-	if (!privateBuffer) {
-		throw std::invalid_argument("argument buffer '" + _info.name + "' needs a buffer");
+	if (!privateBuffer || privateBuffer->device() != _privateDevice) {
+		throw std::invalid_argument("argument buffer '" + _info.name + "' needs a buffer of this device");
 	}
 	if (offset > privateBuffer->length() || privateBuffer->length() - offset < _info.encodedLength) {
 		throw std::invalid_argument("argument buffer '" + _info.name + "' takes " + std::to_string(_info.encodedLength) + " bytes, which do not fit in the buffer at offset " + std::to_string(offset));
 	}
+	if (_requiresMappedMemory && (!privateBuffer->contents() || offset % _info.alignment != 0)) {
+		throw std::invalid_argument("the argument buffer needs aligned CPU-accessible storage");
+	}
 	_table = privateBuffer->argumentTable(offset);
 	_buffer = std::move(privateBuffer);
 	_offset = offset;
+};
+
+void* Indium::PrivateArgumentEncoder::constantData(size_t index) {
+	const auto& member = memberAt(index, ArgumentBufferMemberKind::Data);
+	table();
+	auto memory = static_cast<char*>(_buffer->contents());
+	if (!memory) {
+		throw std::invalid_argument("constant data of argument buffer '" + _info.name + "' needs a mapped buffer");
+	}
+	return memory + _offset + member.offset + (index - member.id) * member.byteSize;
+};
+
+std::shared_ptr<Indium::ArgumentEncoder> Indium::PrivateArgumentEncoder::newArgumentEncoder(size_t index) {
+	const ArgumentBufferMember* member = nullptr;
+	try {
+		member = &memberAt(index, ArgumentBufferMemberKind::Pointer);
+	} catch (const std::invalid_argument&) {
+		return nullptr;
+	}
+	if (member->nestedArgumentBuffer) {
+		return std::make_shared<PrivateArgumentEncoder>(_privateDevice, *member->nestedArgumentBuffer);
+	}
+	const auto nested = _nestedBuffers.find(member->id);
+	return nested == _nestedBuffers.end() ? nullptr : std::make_shared<PrivateArgumentEncoder>(_privateDevice, nested->second);
 };
 
 void Indium::PrivateArgumentEncoder::writeSlot(const ArgumentBufferMember& member, size_t index, uint64_t value) {
@@ -386,6 +492,9 @@ void Indium::PrivateArgumentEncoder::writeSlot(const ArgumentBufferMember& membe
 void Indium::PrivateArgumentEncoder::setBuffer(std::shared_ptr<Buffer> buffer, size_t offset, size_t index) {
 	const auto& member = memberAt(index, ArgumentBufferMemberKind::Pointer);
 	auto& argumentTable = table();
+	if (buffer && buffer->device() != _privateDevice) {
+		throw std::invalid_argument("the encoded buffer does not belong to this device");
+	}
 
 	// the address is also where Metal puts it, for an app that reads or copies the argument buffer
 	const uint64_t address = buffer ? buffer->gpuAddress() + offset : 0;
@@ -404,6 +513,9 @@ void Indium::PrivateArgumentEncoder::setBuffers(const std::vector<std::shared_pt
 
 void Indium::PrivateArgumentEncoder::setTexture(std::shared_ptr<Texture> texture, size_t index) {
 	const auto& member = memberAt(index, ArgumentBufferMemberKind::Texture);
+	if (texture && texture->device() != _privateDevice) {
+		throw std::invalid_argument("the encoded texture does not belong to this device");
+	}
 	const uint64_t id = textureResourceID(texture);
 	table().setTexture(index, std::move(texture), id);
 	writeSlot(member, index, id);
@@ -420,6 +532,9 @@ void Indium::PrivateArgumentEncoder::setTextures(const std::vector<std::shared_p
 
 void Indium::PrivateArgumentEncoder::setSamplerState(std::shared_ptr<SamplerState> state, size_t index) {
 	const auto& member = memberAt(index, ArgumentBufferMemberKind::Sampler);
+	if (state && state->device() != _privateDevice) {
+		throw std::invalid_argument("the encoded sampler does not belong to this device");
+	}
 	const uint64_t id = samplerResourceID(state);
 	table().setSampler(index, std::move(state), id);
 	writeSlot(member, index, id);

@@ -12,3 +12,16 @@ No Metal compiler was used. `shadersrc/air-unpack.ll` is hand-written AIR for `s
 
     llvm-as-19 shadersrc/air-unpack.ll -o air-unpack.air
     ../air-ops/make-metallib.py air-unpack.air air-unpack.metallib kernel:unpack
+
+## air-packing
+
+`air-packing.metallib` uses the AIR signatures from the supplied imageblock
+fixtures and the synthesized forms of the same signatures for both precisions.
+It exercises ordinary pack and unpack calls for all sixteen formats. The
+readback checks each float within 1e-6, the widened half within half a
+binary16 ULP, and the packed words exactly. The disassembly test requires the
+native GLSL instructions for both precisions of the four normalized formats.
+
+Regenerate the library from this directory with
+`python3 make-packing-fixtures.py <output-directory> llvm-as-19`. Pass
+`--separate` to generate one small module per conversion for instruction counts.

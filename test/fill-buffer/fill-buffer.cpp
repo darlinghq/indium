@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -125,6 +126,20 @@ int main() {
 		// a whole buffer shorter than a word
 		auto tiny = device->newBuffer(3, ResourceOptions::StorageModeShared);
 		report(fillsExactly(queue, tiny, Case { 0, 3 }) && fillsExactly(queue, tiny, Case { 1, 1 }), "fills of a 3-byte buffer write exactly their bytes");
+		report(fillsExactly(queue, tiny, Case { 2, 4 }) && fillsExactly(queue, tiny, Case { 3, 5 }),
+			"fills extending past the end are clipped to the buffer");
+		{
+			auto commands = queue->commandBuffer();
+			auto blit = commands->blitCommandEncoder();
+			bool refused = false;
+			try {
+				blit->fillBuffer(tiny, { 2, SIZE_MAX }, value);
+			} catch (const std::invalid_argument&) {
+				refused = true;
+			}
+			report(refused, "an overflowing fill range is rejected before recording");
+			blit->endEncoding();
+		}
 
 		{
 			// a copy after a fill in the same encoder sees the filled bytes, the ragged ends included

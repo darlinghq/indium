@@ -16,6 +16,7 @@ namespace Iridium {
 		enum class MemoryModel: uint32_t {
 			Simple = 0,
 			GLSL450 = 1,
+			Vulkan = 3,
 		};
 
 		enum class AddressingModel: uint32_t {
@@ -27,8 +28,12 @@ namespace Iridium {
 
 		enum class ExecutionModel: uint32_t {
 			Vertex = 0,
+			TessellationControl = 1,
+			TessellationEvaluation = 2,
 			Fragment = 4,
 			GLCompute = 5,
+			TaskEXT = 5364,
+			MeshEXT = 5365,
 		};
 
 		enum class DecorationType: uint32_t {
@@ -38,14 +43,18 @@ namespace Iridium {
 			Builtin = 11,
 			NoPerspective = 13,
 			Flat = 14,
+			Patch = 15,
 			Centroid = 16,
 			Invariant = 18,
+			Coherent = 23,
 			NonWritable = 24,
 			Location = 30,
 			Binding = 33,
 			DescriptorSet = 34,
 			Offset = 35,
+			NoContraction = 42,
 			InputAttachmentIndex = 43,
+			PerPrimitiveEXT = 5271,
 			NonUniform = 5300,
 		};
 
@@ -56,6 +65,10 @@ namespace Iridium {
 			CullDistance = 4,
 			VertexID = 5,
 			PrimitiveId = 7,
+			InvocationId = 8,
+			TessLevelOuter = 11,
+			TessLevelInner = 12,
+			TessCoord = 13,
 			Layer = 9,
 			ViewportIndex = 10,
 			FragCoord = 15,
@@ -64,6 +77,7 @@ namespace Iridium {
 			SampleId = 18,
 			SampleMask = 20,
 			FragDepth = 22,
+			HelperInvocation = 23,
 			NumWorkgroups = 24,
 			WorkgroupId = 26,
 			LocalInvocationId = 27,
@@ -78,6 +92,12 @@ namespace Iridium {
 			BaseVertex = 4424,
 			BaseInstance = 4425,
 			FragStencilRefEXT = 5014,
+			BaryCoordKHR = 5286,
+			BaryCoordNoPerspKHR = 5287,
+			PrimitivePointIndicesEXT = 5294,
+			PrimitiveLineIndicesEXT = 5295,
+			PrimitiveTriangleIndicesEXT = 5296,
+			CullPrimitiveEXT = 5299,
 		};
 
 		enum class StorageClass: uint32_t {
@@ -89,7 +109,9 @@ namespace Iridium {
 			Private = 6,
 			Function = 7,
 			PushConstant = 9,
+			Image = 11,
 			StorageBuffer = 12,
+			TaskPayloadWorkgroupEXT = 5402,
 			PhysicalStorageBuffer = 5349,
 		};
 
@@ -97,6 +119,7 @@ namespace Iridium {
 			Matrix = 0,
 			Shader = 1,
 			Geometry = 2,
+			Tessellation = 3,
 			Addresses = 4,
 			Float16 = 9,
 			Float64 = 10,
@@ -112,6 +135,7 @@ namespace Iridium {
 			Image1D = 44,
 			SampledCubeArray = 45,
 			ImageQuery = 50,
+			InterpolationFunction = 52,
 			SampledBuffer = 46,
 			ImageBuffer = 47,
 			GroupNonUniform = 61,
@@ -120,6 +144,8 @@ namespace Iridium {
 			GroupNonUniformBallot = 64,
 			GroupNonUniformShuffle = 65,
 			GroupNonUniformShuffleRelative = 66,
+			GroupNonUniformClustered = 67,
+			GroupNonUniformQuad = 68,
 			ShaderLayer = 69,
 			ShaderViewportIndex = 70,
 			ImageMSArray = 48,
@@ -134,7 +160,15 @@ namespace Iridium {
 			DrawParameters = 4427,
 			SampleMaskPostDepthCoverage = 4447,
 			StencilExportEXT = 5013,
+			Int64ImageEXT = 5016,
+			MeshShadingEXT = 5283,
+			VulkanMemoryModel = 5345,
+			VulkanMemoryModelDeviceScope = 5346,
 			AtomicFloat32AddEXT = 6033,
+			FragmentBarycentricKHR = 5284,
+			FragmentShaderSampleInterlockEXT = 5363,
+			FragmentShaderPixelInterlockEXT = 5378,
+			DemoteToHelperInvocationEXT = 5379,
 		};
 
 		struct Decoration {
@@ -168,15 +202,29 @@ namespace Iridium {
 		constexpr ResultID ResultIDInvalid = 0;
 
 		enum class ExecutionMode: uint32_t {
+			SpacingEqual = 1,
+			SpacingFractionalEven = 2,
+			SpacingFractionalOdd = 3,
+			VertexOrderCw = 4,
+			VertexOrderCcw = 5,
 			OriginUpperLeft = 7,
 			OriginLowerLeft = 8,
 			EarlyFragmentTests = 9,
 			DepthReplacing = 12,
 			DepthGreater = 14,
 			DepthLess = 15,
+			Triangles = 22,
+			Quads = 24,
+			OutputVertices = 26,
+			OutputPoints = 27,
+			OutputLinesEXT = 5269,
+			OutputPrimitivesEXT = 5270,
+			OutputTrianglesEXT = 5298,
 			LocalSizeId = 38,
 			PostDepthCoverage = 4446,
 			StencilRefReplacingEXT = 5027,
+			PixelInterlockOrderedEXT = 5366,
+			SampleInterlockOrderedEXT = 5368,
 		};
 
 		struct ExecutionModeEntry {
@@ -526,7 +574,9 @@ namespace Iridium {
 			Function = 54,
 			FunctionParameter = 55,
 			FunctionEnd = 56,
+			FunctionCall = 57,
 			Variable = 59,
+			ImageTexelPointer = 60,
 			Load = 61,
 			Store = 62,
 			AccessChain = 65,
@@ -658,6 +708,7 @@ namespace Iridium {
 			GroupNonUniformBroadcast = 337,
 			GroupNonUniformBroadcastFirst = 338,
 			GroupNonUniformBallot = 339,
+			GroupNonUniformBallotBitExtract = 341,
 			GroupNonUniformShuffle = 345,
 			GroupNonUniformShuffleXor = 346,
 			GroupNonUniformShuffleUp = 347,
@@ -675,11 +726,18 @@ namespace Iridium {
 			GroupNonUniformBitwiseAnd = 359,
 			GroupNonUniformBitwiseOr = 360,
 			GroupNonUniformBitwiseXor = 361,
+			GroupNonUniformQuadBroadcast = 365,
+			IsHelperInvocationEXT = 5381,
 			Kill = 252,
 			Return = 253,
 			ReturnValue = 254,
 			Unreachable = 255,
 			ExecutionModeId = 331,
+			BeginInvocationInterlockEXT = 5364,
+			EndInvocationInterlockEXT = 5365,
+			DemoteToHelperInvocationEXT = 5380,
+			EmitMeshTasksEXT = 5294,
+			SetMeshOutputsEXT = 5295,
 		};
 
 		enum class GLSLOpcode: uint16_t {
@@ -779,6 +837,7 @@ namespace Iridium {
 				ResultID firstLabel;
 				std::unordered_map<ResultID, FunctionVariable> variables;
 				std::vector<ResultID> referencedGlobalVariables;
+				std::vector<ResultID> calledFunctions;
 			};
 
 			DynamicByteWriter _writer;
@@ -794,7 +853,7 @@ namespace Iridium {
 			std::unordered_map<ResultID, std::unordered_set<Decoration>> _decorations;
 			std::unordered_map<ResultID, GlobalVariable> _globalVariables;
 			AddressingModel _addressingModel;
-			MemoryModel _memoryModel;
+			MemoryModel _memoryModel = MemoryModel::GLSL450;
 			DynamicByteWriter _constants;
 			std::unordered_map<ResultID, PrivateFunctionInfo> _functionInfos;
 			std::unordered_map<ResultID, DynamicByteWriter> _functionWriters;
@@ -827,6 +886,7 @@ namespace Iridium {
 			InstructionState beginInstruction(uint16_t opcode, DynamicByteWriter& writer);
 			InstructionState beginInstruction(Opcode opcode, DynamicByteWriter& writer);
 			void endInstruction(InstructionState&& state);
+			void encodeMemoryAccess(ResultID pointer, uint8_t alignment);
 
 			ResultID declareConstantScalarCommon(uintmax_t value, ResultID typeID, bool usesTwoWords, SpecializationID specializationID);
 
@@ -846,6 +906,9 @@ namespace Iridium {
 
 			void setAddressingModel(AddressingModel addressingModel);
 			void setMemoryModel(MemoryModel memoryModel);
+			ResultID memoryScope(uint32_t scope);
+			uint32_t memorySemantics(uint32_t semantics) const;
+			std::vector<uint32_t> imageOperands(Opcode opcode, size_t mask, std::vector<uint32_t> operands);
 			void setVersion(uint8_t major, uint8_t minor);
 			void setGeneratorID(uint16_t id, uint16_t version);
 
@@ -881,6 +944,7 @@ namespace Iridium {
 
 			ResultID insertLabel(ResultID id = ResultIDInvalid);
 			void referenceGlobalVariable(ResultID id);
+			ResultID encodeFunctionCall(ResultID resultTypeID, ResultID function, const std::vector<ResultID>& arguments = {});
 			ResultID encodeUConvert(ResultID typeID, ResultID operand);
 			ResultID encodeAccessChain(ResultID resultTypeID, ResultID base, std::vector<ResultID> indices, bool asPointer = false);
 			ResultID encodeLoad(ResultID resultTypeID, ResultID pointer, uint8_t alignment = 0);

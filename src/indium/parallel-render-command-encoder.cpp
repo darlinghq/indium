@@ -18,6 +18,7 @@ void Indium::RecordingRenderCommandEncoder::replay(RenderCommandEncoder& encoder
 	for (auto& call: _calls) {
 		call(encoder);
 	}
+	for (size_t i = 0; i < _debugGroupDepth; ++i) encoder.popDebugGroup();
 	// what the calls held is the real encoder's or already released with it
 	_calls.clear();
 };
@@ -25,6 +26,24 @@ void Indium::RecordingRenderCommandEncoder::replay(RenderCommandEncoder& encoder
 void Indium::RecordingRenderCommandEncoder::endEncoding() {
 	// nothing to do: what was recorded is played when the whole pass ends
 };
+
+void Indium::RecordingRenderCommandEncoder::insertDebugSignpost(const std::string& string) {
+	if (!debugLabelsEnabled()) return;
+	record([string](RenderCommandEncoder& encoder) { encoder.insertDebugSignpost(string); });
+}
+
+void Indium::RecordingRenderCommandEncoder::pushDebugGroup(const std::string& string) {
+	if (!debugLabelsEnabled()) return;
+	record([string](RenderCommandEncoder& encoder) { encoder.pushDebugGroup(string); });
+	++_debugGroupDepth;
+}
+
+void Indium::RecordingRenderCommandEncoder::popDebugGroup() {
+	if (!debugLabelsEnabled()) return;
+	if (_debugGroupDepth == 0) return;
+	record([](RenderCommandEncoder& encoder) { encoder.popDebugGroup(); });
+	--_debugGroupDepth;
+}
 
 void Indium::RecordingRenderCommandEncoder::setRenderPipelineState(const std::shared_ptr<RenderPipelineState>& renderPipelineState) {
 	record([renderPipelineState = renderPipelineState](RenderCommandEncoder& encoder) mutable {
@@ -175,6 +194,45 @@ void Indium::RecordingRenderCommandEncoder::setVisibilityResultMode(VisibilityRe
 		encoder.setVisibilityResultMode(mode, offset);
 	});
 };
+
+void Indium::RecordingRenderCommandEncoder::setTessellationFactorBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t instanceStride) {
+	record([buffer, offset, instanceStride](RenderCommandEncoder& encoder) { encoder.setTessellationFactorBuffer(buffer, offset, instanceStride); });
+}
+
+void Indium::RecordingRenderCommandEncoder::setTessellationFactorScale(float scale) {
+	record([scale](RenderCommandEncoder& encoder) { encoder.setTessellationFactorScale(scale); });
+}
+
+void Indium::RecordingRenderCommandEncoder::drawPatches(size_t controlPointCount, size_t patchStart, size_t patchCount,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset, size_t instanceCount, size_t baseInstance) {
+	record([=](RenderCommandEncoder& encoder) { encoder.drawPatches(controlPointCount, patchStart, patchCount,
+		patchIndexBuffer, patchIndexBufferOffset, instanceCount, baseInstance); });
+}
+
+void Indium::RecordingRenderCommandEncoder::drawIndexedPatches(size_t controlPointCount, size_t patchStart, size_t patchCount,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset,
+	size_t instanceCount, size_t baseInstance) {
+	record([=](RenderCommandEncoder& encoder) { encoder.drawIndexedPatches(controlPointCount, patchStart, patchCount,
+		patchIndexBuffer, patchIndexBufferOffset, controlPointIndexBuffer, controlPointIndexBufferOffset,
+		instanceCount, baseInstance); });
+}
+
+void Indium::RecordingRenderCommandEncoder::drawPatches(size_t controlPointCount,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) {
+	record([=](RenderCommandEncoder& encoder) { encoder.drawPatches(controlPointCount, patchIndexBuffer,
+		patchIndexBufferOffset, indirectBuffer, indirectBufferOffset); });
+}
+
+void Indium::RecordingRenderCommandEncoder::drawIndexedPatches(size_t controlPointCount,
+	const std::shared_ptr<Buffer>& patchIndexBuffer, size_t patchIndexBufferOffset,
+	const std::shared_ptr<Buffer>& controlPointIndexBuffer, size_t controlPointIndexBufferOffset,
+	const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset) {
+	record([=](RenderCommandEncoder& encoder) { encoder.drawIndexedPatches(controlPointCount, patchIndexBuffer,
+		patchIndexBufferOffset, controlPointIndexBuffer, controlPointIndexBufferOffset,
+		indirectBuffer, indirectBufferOffset); });
+}
 
 void Indium::RecordingRenderCommandEncoder::drawPrimitives(PrimitiveType primitiveType, size_t vertexStart, size_t vertexCount, size_t instanceCount, size_t baseInstance) {
 	record([primitiveType = primitiveType, vertexStart = vertexStart, vertexCount = vertexCount, instanceCount = instanceCount, baseInstance = baseInstance](RenderCommandEncoder& encoder) mutable {
@@ -350,6 +408,112 @@ void Indium::RecordingRenderCommandEncoder::setFragmentTextures(std::vector<std:
 	});
 };
 
+void Indium::RecordingRenderCommandEncoder::setObjectBytes(const void* bytes, size_t length, size_t index) {
+	record([bytes = std::vector<uint8_t>(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + length), index](RenderCommandEncoder& encoder) {
+		encoder.setObjectBytes(bytes.data(), bytes.size(), index);
+	});
+};
+
+void Indium::RecordingRenderCommandEncoder::setObjectBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) {
+	record([buffer, offset, index](RenderCommandEncoder& encoder) { encoder.setObjectBuffer(buffer, offset, index); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setObjectBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) {
+	record([buffers, offsets, range](RenderCommandEncoder& encoder) { encoder.setObjectBuffers(buffers, offsets, range); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setObjectBufferOffset(size_t offset, size_t index) {
+	record([offset, index](RenderCommandEncoder& encoder) { encoder.setObjectBufferOffset(offset, index); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setObjectSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) {
+	record([state, index](RenderCommandEncoder& encoder) { encoder.setObjectSamplerState(state, index); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setObjectSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) {
+	record([state, lodMinClamp, lodMaxClamp, index](RenderCommandEncoder& encoder) { encoder.setObjectSamplerState(state, lodMinClamp, lodMaxClamp, index); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setObjectSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) {
+	record([states, range](RenderCommandEncoder& encoder) { encoder.setObjectSamplerStates(states, range); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setObjectSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) {
+	record([states, lodMinClamps, lodMaxClamps, range](RenderCommandEncoder& encoder) { encoder.setObjectSamplerStates(states, lodMinClamps, lodMaxClamps, range); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setObjectTexture(const std::shared_ptr<Texture>& texture, size_t index) {
+	record([texture, index](RenderCommandEncoder& encoder) { encoder.setObjectTexture(texture, index); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setObjectTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) {
+	record([textures, range](RenderCommandEncoder& encoder) { encoder.setObjectTextures(textures, range); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setObjectThreadgroupMemoryLength(size_t length, size_t index) {
+	record([length, index](RenderCommandEncoder& encoder) { encoder.setObjectThreadgroupMemoryLength(length, index); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setMeshBytes(const void* bytes, size_t length, size_t index) {
+	record([bytes = std::vector<uint8_t>(static_cast<const uint8_t*>(bytes), static_cast<const uint8_t*>(bytes) + length), index](RenderCommandEncoder& encoder) {
+		encoder.setMeshBytes(bytes.data(), bytes.size(), index);
+	});
+};
+
+void Indium::RecordingRenderCommandEncoder::setMeshBuffer(const std::shared_ptr<Buffer>& buffer, size_t offset, size_t index) {
+	record([buffer, offset, index](RenderCommandEncoder& encoder) { encoder.setMeshBuffer(buffer, offset, index); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setMeshBuffers(const std::vector<std::shared_ptr<Buffer>>& buffers, const std::vector<size_t>& offsets, Range<size_t> range) {
+	record([buffers, offsets, range](RenderCommandEncoder& encoder) { encoder.setMeshBuffers(buffers, offsets, range); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setMeshBufferOffset(size_t offset, size_t index) {
+	record([offset, index](RenderCommandEncoder& encoder) { encoder.setMeshBufferOffset(offset, index); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setMeshSamplerState(const std::shared_ptr<SamplerState>& state, size_t index) {
+	record([state, index](RenderCommandEncoder& encoder) { encoder.setMeshSamplerState(state, index); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setMeshSamplerState(const std::shared_ptr<SamplerState>& state, float lodMinClamp, float lodMaxClamp, size_t index) {
+	record([state, lodMinClamp, lodMaxClamp, index](RenderCommandEncoder& encoder) { encoder.setMeshSamplerState(state, lodMinClamp, lodMaxClamp, index); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setMeshSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, Range<size_t> range) {
+	record([states, range](RenderCommandEncoder& encoder) { encoder.setMeshSamplerStates(states, range); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setMeshSamplerStates(const std::vector<std::shared_ptr<SamplerState>>& states, const std::vector<float>& lodMinClamps, const std::vector<float>& lodMaxClamps, Range<size_t> range) {
+	record([states, lodMinClamps, lodMaxClamps, range](RenderCommandEncoder& encoder) { encoder.setMeshSamplerStates(states, lodMinClamps, lodMaxClamps, range); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setMeshTexture(const std::shared_ptr<Texture>& texture, size_t index) {
+	record([texture, index](RenderCommandEncoder& encoder) { encoder.setMeshTexture(texture, index); });
+};
+
+void Indium::RecordingRenderCommandEncoder::setMeshTextures(const std::vector<std::shared_ptr<Texture>>& textures, Range<size_t> range) {
+	record([textures, range](RenderCommandEncoder& encoder) { encoder.setMeshTextures(textures, range); });
+};
+
+void Indium::RecordingRenderCommandEncoder::drawMeshThreadgroups(Size threadgroupsPerGrid, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) {
+	record([threadgroupsPerGrid, threadsPerObjectThreadgroup, threadsPerMeshThreadgroup](RenderCommandEncoder& encoder) {
+		encoder.drawMeshThreadgroups(threadgroupsPerGrid, threadsPerObjectThreadgroup, threadsPerMeshThreadgroup);
+	});
+};
+
+void Indium::RecordingRenderCommandEncoder::drawMeshThreads(Size threadsPerGrid, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) {
+	record([threadsPerGrid, threadsPerObjectThreadgroup, threadsPerMeshThreadgroup](RenderCommandEncoder& encoder) {
+		encoder.drawMeshThreads(threadsPerGrid, threadsPerObjectThreadgroup, threadsPerMeshThreadgroup);
+	});
+};
+
+void Indium::RecordingRenderCommandEncoder::drawMeshThreadgroups(const std::shared_ptr<Buffer>& indirectBuffer, size_t indirectBufferOffset, Size threadsPerObjectThreadgroup, Size threadsPerMeshThreadgroup) {
+	record([indirectBuffer, indirectBufferOffset, threadsPerObjectThreadgroup, threadsPerMeshThreadgroup](RenderCommandEncoder& encoder) {
+		encoder.drawMeshThreadgroups(indirectBuffer, indirectBufferOffset, threadsPerObjectThreadgroup, threadsPerMeshThreadgroup);
+	});
+};
+
 void Indium::RecordingRenderCommandEncoder::useResource(std::shared_ptr<Resource> resource, ResourceUsage usage, RenderStages stages) {
 	record([resource = resource, usage = usage, stages = stages](RenderCommandEncoder& encoder) mutable {
 		encoder.useResource(resource, usage, stages);
@@ -404,6 +568,10 @@ void Indium::RecordingRenderCommandEncoder::memoryBarrier(BarrierScope scope, Re
 	});
 };
 
+void Indium::RecordingRenderCommandEncoder::memoryBarrier(const std::vector<std::shared_ptr<Resource>>& resources, RenderStages after, RenderStages before) {
+	record([resources, after, before](RenderCommandEncoder& encoder) { encoder.memoryBarrier(resources, after, before); });
+};
+
 void Indium::RecordingRenderCommandEncoder::updateFence(const std::shared_ptr<Fence>& fence, RenderStages after) {
 	record([fence = fence, after = after](RenderCommandEncoder& encoder) mutable {
 		encoder.updateFence(fence, after);
@@ -429,7 +597,11 @@ std::shared_ptr<Indium::RenderCommandEncoder> Indium::PrivateParallelRenderComma
 		return nullptr;
 	}
 	auto encoder = std::make_shared<RecordingRenderCommandEncoder>();
-	_encoders.push_back(encoder);
+	_calls.push_back([encoder, reset = _hasChild](PrivateRenderCommandEncoder& pass) {
+		if (reset) pass.resetState();
+		encoder->replay(pass);
+	});
+	_hasChild = true;
 	return encoder;
 };
 
@@ -476,14 +648,14 @@ void Indium::PrivateParallelRenderCommandEncoder::setStencilStoreActionOptions(S
 };
 
 void Indium::PrivateParallelRenderCommandEncoder::endEncoding() {
-	std::vector<std::shared_ptr<RecordingRenderCommandEncoder>> encoders;
+	std::vector<std::function<void(PrivateRenderCommandEncoder&)>> calls;
 	{
 		std::scoped_lock lock(_mutex);
 		if (_ended) {
 			return;
 		}
 		_ended = true;
-		encoders.swap(_encoders);
+		calls.swap(_calls);
 	}
 
 	auto commandBuffer = _commandBuffer.lock();
@@ -493,14 +665,36 @@ void Indium::PrivateParallelRenderCommandEncoder::endEncoding() {
 
 	// One pass: the load actions apply at its start and the store actions at its end, and the encoders' commands
 	// follow each other in the order the encoders were made.
-	auto pass = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(commandBuffer->renderCommandEncoder(_descriptor));
-	bool first = true;
-	for (const auto& encoder: encoders) {
-		if (!first) {
-			pass->resetState();
-		}
-		first = false;
-		encoder->replay(*pass);
+	std::shared_ptr<PrivateRenderCommandEncoder> pass;
+	try {
+		pass = std::dynamic_pointer_cast<PrivateRenderCommandEncoder>(commandBuffer->renderCommandEncoder(_descriptor));
+	} catch (...) {
+		commandBuffer->endEncoderSegment({}, {});
+		throw;
+	}
+	try {
+		for (auto& call: calls) call(*pass);
+	} catch (...) {
+		pass->endEncoding();
+		throw;
 	}
 	pass->endEncoding();
 };
+
+void Indium::PrivateParallelRenderCommandEncoder::insertDebugSignpost(const std::string& string) {
+	if (!debugLabelsEnabled()) return;
+	std::scoped_lock lock(_mutex);
+	if (!_ended) _calls.push_back([string](PrivateRenderCommandEncoder& pass) { pass.insertDebugSignpost(string); });
+}
+
+void Indium::PrivateParallelRenderCommandEncoder::pushDebugGroup(const std::string& string) {
+	if (!debugLabelsEnabled()) return;
+	std::scoped_lock lock(_mutex);
+	if (!_ended) _calls.push_back([string](PrivateRenderCommandEncoder& pass) { pass.pushDebugGroup(string); });
+}
+
+void Indium::PrivateParallelRenderCommandEncoder::popDebugGroup() {
+	if (!debugLabelsEnabled()) return;
+	std::scoped_lock lock(_mutex);
+	if (!_ended) _calls.push_back([](PrivateRenderCommandEncoder& pass) { pass.popDebugGroup(); });
+}

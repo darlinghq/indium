@@ -69,9 +69,15 @@ Indium::TranslationCache::Entry handMade() {
 	entry.spirv = { 0x03, 0x02, 0x23, 0x07, 0, 0, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
 
 	FunctionInfo vertex;
-	vertex.type = FunctionType::Vertex;
+	vertex.type = FunctionType::PostTessellationVertex;
+	vertex.patchTopology = PatchTopology::Triangle;
+	vertex.patchControlPointCount = 3;
+	vertex.patchIDPatchLocation = 17;
+	vertex.instanceIDPatchLocation = 19;
+	vertex.baseInstancePatchLocation = 20;
 	vertex.functionConstants.push_back(FunctionConstantInfo { "flag", FunctionConstantInfo::Type::Bool, 7, 11, 12 });
 	vertex.functionConstants.push_back(FunctionConstantInfo { "scale", FunctionConstantInfo::Type::Float, 8, 13, 14, { 15, 16 } });
+	vertex.functionConstants[0].required = false;
 	vertex.bindings.push_back(BindingInfo { BindingType::Texture, 3, 5, TextureAccessType::ReadWrite, 9, true, 16, false, 5 });
 	vertex.bindings.push_back(BindingInfo { BindingType::VertexInput, 1, 2, TextureAccessType::Sample, 0, false });
 	vertex.embeddedSamplers.push_back(EmbeddedSampler {
@@ -87,20 +93,81 @@ Indium::TranslationCache::Entry handMade() {
 	argument.alignment = 16;
 	argument.members.push_back(StructMemberInfo { 32, "float4", "color" });
 	argument.members.push_back(StructMemberInfo { 48, "int", "count" });
+	argument.access = StructMemberInfo::Access::ReadOnly;
+	argument.active = false;
+	argument.bufferData.kind = StructMemberInfo::Kind::Struct;
+	argument.bufferData.typeName = "Uniforms";
+	argument.bufferData.size = 64;
+	argument.bufferData.alignment = 16;
+	StructMemberInfo array;
+	array.kind = StructMemberInfo::Kind::Array;
+	array.name = "values";
+	array.typeName = "array<float4, 2>";
+	array.offset = 16;
+	array.size = 32;
+	array.alignment = 16;
+	array.arrayLength = 2;
+	array.stride = 16;
+	array.argumentIndex = 3;
+	array.argumentIndexStride = 1;
+	array.children.push_back(StructMemberInfo { 0, "float4", "" });
+	argument.bufferData.children.push_back(array);
 	vertex.arguments.push_back(argument);
+	ArgumentBufferInfo argumentBuffer;
+	argumentBuffer.index = 6;
+	argumentBuffer.name = "resources";
+	argumentBuffer.encodedLength = 24;
+	argumentBuffer.alignment = 8;
+	ArgumentBufferMemberInfo texture;
+	texture.name = "texture";
+	texture.kind = ArgumentBufferMemberKind::Texture;
+	texture.id = 2;
+	texture.arrayLength = 2;
+	texture.offset = 8;
+	texture.textureAccessType = TextureAccessType::Read;
+	ArgumentBufferMemberInfo pointer;
+	pointer.name = "nested";
+	pointer.kind = ArgumentBufferMemberKind::Pointer;
+	pointer.writable = true;
+	pointer.nestedArgumentBuffer = std::make_shared<ArgumentBufferInfo>();
+	pointer.nestedArgumentBuffer->encodedLength = 16;
+	pointer.nestedArgumentBuffer->alignment = 16;
+	argumentBuffer.members = { texture, pointer };
+	vertex.argumentBuffers.push_back(argumentBuffer);
 	vertex.stageInterface.push_back(Iridium::FunctionInfo::StageInterfaceField { "position", "Dv4_f", 0 });
 	vertex.stageInterface.push_back(Iridium::FunctionInfo::StageInterfaceField { "uv", "Dv2_f", 3 });
 	vertex.maxTotalThreadsPerThreadgroup = 1024;
 	vertex.stageInRegionSpecializationIDs = std::array<uint32_t, 6> { 1, 2, 3, 4, 5, 6 };
+	vertex.readsStageInRegion = true;
 	vertex.gridSizeSpecializationIDs = std::array<uint32_t, 3> { 7, 8, 9 };
 	vertex.textureFlags = FunctionInfo::TextureFlags { 32, 48, 36, 64 };
 	entry.outputInfo.functionInfos["vertex_main"] = vertex;
 
 	FunctionInfo kernel;
 	kernel.type = FunctionType::Kernel;
+	kernel.stageInRegionSpecializationIDs = std::array<uint32_t, 6> { 131075, 131076, 131077, 131078, 131079, 131080 };
 	kernel.threadgroupArguments.push_back(FunctionInfo::ThreadgroupArgumentInfo { 3, 21, 16 });
 	kernel.threadgroupArguments.push_back(FunctionInfo::ThreadgroupArgumentInfo { 0, 18, 4 });
+	kernel.staticThreadgroupMemoryLength = 256;
+	kernel.imageblock = FunctionInfo::ImageblockInfo { 22, 23, 24, 16 };
 	entry.outputInfo.functionInfos["a_kernel"] = kernel;
+	FunctionInfo tile;
+	tile.type = FunctionType::Kernel;
+	tile.implicitImageblock = true;
+	tile.tileAttachments.push_back(FunctionInfo::TileAttachmentInfo { 1, 127, 16, 8, "half4", "color" });
+	entry.outputInfo.functionInfos["tile"] = tile;
+	FunctionInfo mesh;
+	mesh.type = FunctionType::Mesh;
+	mesh.payloadMemoryLength = 80;
+	mesh.payloadMemoryAlignment = 16;
+	mesh.meshSharedMemoryLength = 32;
+	mesh.stageInterface.push_back({ "color", "Dv4_f", 0, true });
+	entry.outputInfo.functionInfos["mesh"] = mesh;
+	FunctionInfo object;
+	object.type = FunctionType::Object;
+	object.maxTotalThreadsPerThreadgroup = 64;
+	object.maxTotalThreadgroupsPerMeshGrid = 8;
+	entry.outputInfo.functionInfos["object"] = object;
 	return entry;
 }
 
@@ -120,10 +187,15 @@ void testHandMade() {
 
 	// spot checks, so that a field left out of both directions cannot hide behind the comparison above
 	const auto& vertex = decoded.outputInfo.functionInfos.at("vertex_main");
-	report(vertex.type == Iridium::FunctionType::Vertex && vertex.functionConstants.size() == 2 && vertex.functionConstants[1].name == "scale" &&
+	report(vertex.type == Iridium::FunctionType::PostTessellationVertex && vertex.patchTopology == Iridium::PatchTopology::Triangle
+		&& vertex.patchControlPointCount == 3 && vertex.patchIDPatchLocation == 17
+		&& vertex.instanceIDPatchLocation == 19 && vertex.baseInstancePatchLocation == 20,
+		"post-tessellation patch information and IDs");
+	report(vertex.functionConstants.size() == 2 && vertex.functionConstants[1].name == "scale" &&
 		vertex.functionConstants[1].type == Iridium::FunctionConstantInfo::Type::Float && vertex.functionConstants[1].index == 8 &&
 		vertex.functionConstants[1].specializationID == 13 && vertex.functionConstants[1].definedSpecializationID == 14 &&
-		vertex.functionConstants[1].componentSpecializationIDs == std::vector<uint32_t>({ 15, 16 }) && vertex.functionConstants[0].componentSpecializationIDs.empty(), "function constants");
+		vertex.functionConstants[1].componentSpecializationIDs == std::vector<uint32_t>({ 15, 16 }) && vertex.functionConstants[0].componentSpecializationIDs.empty()
+		&& !vertex.functionConstants[0].required && vertex.functionConstants[1].required, "function constants");
 	report(vertex.bindings.size() == 2 && vertex.bindings[0].type == Iridium::BindingType::Texture && vertex.bindings[0].index == 3 &&
 		vertex.bindings[0].internalIndex == 5 && vertex.bindings[0].textureAccessType == Iridium::TextureAccessType::ReadWrite &&
 		vertex.bindings[0].embeddedSamplerIndex == 9 && vertex.bindings[0].texelBuffer && vertex.bindings[0].arraySize == 16 && vertex.bindings[1].arraySize == 1 &&
@@ -133,13 +205,47 @@ void testHandMade() {
 		vertex.embeddedSamplers[0].lodMax == 12.25f && vertex.embeddedSamplers[0].usesNormalizedCoordinates, "embedded samplers");
 	report(vertex.arguments.size() == 1 && vertex.arguments[0].name == "uniforms" && vertex.arguments[0].typeName == "Uniforms" && vertex.arguments[0].size == 64 &&
 		vertex.arguments[0].alignment == 16 && vertex.arguments[0].members.size() == 2 && vertex.arguments[0].members[1].name == "count" &&
-		vertex.arguments[0].members[1].offset == 48, "arguments and their members");
+		vertex.arguments[0].members[1].offset == 48 && vertex.arguments[0].access == Iridium::StructMemberInfo::Access::ReadOnly
+		&& !vertex.arguments[0].active && vertex.arguments[0].bufferData.kind == Iridium::StructMemberInfo::Kind::Struct
+		&& vertex.arguments[0].bufferData.children.size() == 1
+		&& vertex.arguments[0].bufferData.children[0].kind == Iridium::StructMemberInfo::Kind::Array
+		&& vertex.arguments[0].bufferData.children[0].arrayLength == 2
+		&& vertex.arguments[0].bufferData.children[0].stride == 16
+		&& vertex.arguments[0].bufferData.children[0].argumentIndex == 3
+		&& vertex.arguments[0].bufferData.children[0].argumentIndexStride == 1, "arguments and their recursive members");
+	report(vertex.argumentBuffers.size() == 1 && vertex.argumentBuffers[0].name == "resources"
+		&& vertex.argumentBuffers[0].encodedLength == 24 && vertex.argumentBuffers[0].members.size() == 2
+		&& vertex.argumentBuffers[0].members[0].textureAccessType == Iridium::TextureAccessType::Read
+		&& vertex.argumentBuffers[0].members[1].nestedArgumentBuffer
+		&& vertex.argumentBuffers[0].members[1].nestedArgumentBuffer->alignment == 16,
+		"argument buffers and their nested layouts");
 	report(vertex.stageInterface.size() == 2 && vertex.stageInterface[1].name == "uv" && vertex.stageInterface[1].type == "Dv2_f" && vertex.stageInterface[1].location == 3 && vertex.stageInterface[0].name == "position", "stage interface");
 	const auto& threadgroupArguments = decoded.outputInfo.functionInfos.at("a_kernel").threadgroupArguments;
 	report(threadgroupArguments.size() == 2 && threadgroupArguments[0].index == 3 && threadgroupArguments[0].specializationID == 21 &&
 		threadgroupArguments[0].elementSize == 16 && threadgroupArguments[1].index == 0 && vertex.threadgroupArguments.empty(), "threadgroup memory arguments");
 	report(vertex.maxTotalThreadsPerThreadgroup == 1024 && vertex.stageInRegionSpecializationIDs && (*vertex.stageInRegionSpecializationIDs)[5] == 6, "thread limit and stage-in region");
-	report(!decoded.outputInfo.functionInfos.at("a_kernel").stageInRegionSpecializationIDs && decoded.outputInfo.functionInfos.size() == 2, "an absent stage-in region stays absent");
+	const auto& kernel = decoded.outputInfo.functionInfos.at("a_kernel");
+	report(kernel.staticThreadgroupMemoryLength == 256 && kernel.imageblock && kernel.imageblock->sampleLength == 16
+		&& kernel.imageblock->widthSpecializationID == 22 && kernel.imageblock->heightSpecializationID == 23
+		&& kernel.imageblock->wordCountSpecializationID == 24, "explicit imageblock and static threadgroup memory");
+	const auto& tile = decoded.outputInfo.functionInfos.at("tile");
+	report(tile.implicitImageblock && !tile.imageblock && tile.tileAttachments.size() == 1
+		&& tile.tileAttachments[0].attachment == 1 && tile.tileAttachments[0].textureIndex == 127
+		&& tile.tileAttachments[0].offset == 16 && tile.tileAttachments[0].size == 8
+		&& tile.tileAttachments[0].typeName == "half4" && tile.tileAttachments[0].name == "color",
+		"tile imageblock attachment");
+	const auto& mesh = decoded.outputInfo.functionInfos.at("mesh");
+	report(mesh.type == Iridium::FunctionType::Mesh && mesh.payloadMemoryLength == 80
+		&& mesh.payloadMemoryAlignment == 16 && mesh.meshSharedMemoryLength == 32
+		&& mesh.stageInterface.size() == 1 && mesh.stageInterface[0].perPrimitive,
+		"mesh payload, shared memory and per-primitive output");
+	const auto& object = decoded.outputInfo.functionInfos.at("object");
+	report(object.type == Iridium::FunctionType::Object && object.maxTotalThreadsPerThreadgroup == 64
+		&& object.maxTotalThreadgroupsPerMeshGrid == 8, "object threadgroup and grid limits");
+	report(vertex.readsStageInRegion && !kernel.readsStageInRegion && decoded.outputInfo.functionInfos.size() == 5,
+		"the stage-in region buffer flag survives and stays absent where unused");
+	report(kernel.stageInRegionSpecializationIDs == entry.outputInfo.functionInfos.at("a_kernel").stageInRegionSpecializationIDs
+		&& !tile.stageInRegionSpecializationIDs, "standalone stage-in region constants survive the record");
 	report(vertex.textureFlags && vertex.textureFlags->pushConstantOffset == 32 && vertex.textureFlags->pushConstantSize == 48 && vertex.textureFlags->nullMaskOffset == 36 &&
 		vertex.textureFlags->srgbWriteMaskOffset == 64 && !decoded.outputInfo.functionInfos.at("a_kernel").textureFlags, "texture flags survive and absent ones stay absent");
 	report(vertex.gridSizeSpecializationIDs && (*vertex.gridSizeSpecializationIDs)[2] == 9 && !decoded.outputInfo.functionInfos.at("a_kernel").gridSizeSpecializationIDs, "grid size constants survive and absent ones stay absent");

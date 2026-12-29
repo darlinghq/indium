@@ -2,6 +2,10 @@
 
 #include <memory>
 #include <functional>
+#include <cstdint>
+#include <string>
+
+#include <indium/init.hpp>
 
 #include <indium/render-command-encoder.hpp>
 #include <indium/parallel-render-command-encoder.hpp>
@@ -46,6 +50,15 @@ namespace Indium {
 		 * restrictions as `encodeSignalEvent()`.
 		 */
 		virtual void encodeWaitForEvent(const std::shared_ptr<Event>& event, uint64_t value) = 0;
+		virtual void insertDebugSignpost(const std::string& string) = 0;
+		virtual void pushDebugGroup(const std::string& string) = 0;
+		void insertDebugSignpost(const char* string) {
+			if (debugLabelsEnabled()) insertDebugSignpost(std::string(string ? string : ""));
+		}
+		void pushDebugGroup(const char* string) {
+			if (debugLabelsEnabled()) pushDebugGroup(std::string(string ? string : ""));
+		}
+		virtual void popDebugGroup() = 0;
 
 		/**
 		 * Reserves the command buffer's place in the order its queue executes in: command buffers run in the order
@@ -71,5 +84,8 @@ namespace Indium {
 		virtual std::shared_ptr<CommandQueue> commandQueue() = 0;
 		virtual std::shared_ptr<Device> device() = 0;
 		virtual void waitUntilScheduled() = 0;
+
+		/** GPU execution bounds on the host monotonic clock, in nanoseconds, after completion. */
+		bool gpuTimeRange(uint64_t* startNanoseconds, uint64_t* endNanoseconds) const;
 	};
 };

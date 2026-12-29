@@ -20,6 +20,8 @@ namespace Indium {
 	class CommandQueue;
 	class RenderPipelineState;
 	struct RenderPipelineDescriptor;
+	struct TileRenderPipelineDescriptor;
+	struct MeshRenderPipelineDescriptor;
 	class Buffer;
 	class Library;
 	class Texture;
@@ -155,6 +157,8 @@ namespace Indium {
 		 * Whether textures of `PixelFormat::Depth24Unorm_Stencil8` can be created and rendered to.
 		 */
 		virtual bool supportsDepth24Stencil8PixelFormat() const = 0;
+		virtual bool supportsShaderBarycentricCoordinates() const = 0;
+		virtual bool supportsRasterOrderGroups() const = 0;
 
 		/**
 		 * Whether textures of `format` can be sampled in shaders, and, with `filtered`, sampled with
@@ -209,6 +213,8 @@ namespace Indium {
 
 		virtual std::shared_ptr<CommandQueue> newCommandQueue() = 0;
 		virtual std::shared_ptr<RenderPipelineState> newRenderPipelineState(const RenderPipelineDescriptor& descriptor) = 0;
+		virtual std::shared_ptr<RenderPipelineState> newTileRenderPipelineState(const TileRenderPipelineDescriptor& descriptor) = 0;
+		virtual std::shared_ptr<RenderPipelineState> newRenderPipelineState(const MeshRenderPipelineDescriptor& descriptor) = 0;
 		virtual std::shared_ptr<ComputePipelineState> newComputePipelineState(const ComputePipelineDescriptor& descriptor, PipelineOption options, std::shared_ptr<ComputePipelineReflection> reflection) = 0;
 		virtual std::shared_ptr<ComputePipelineState> newComputePipelineState(std::shared_ptr<Function> computeFunction, PipelineOption options = PipelineOption::None, std::shared_ptr<ComputePipelineReflection> reflection = nullptr) = 0;
 		virtual std::shared_ptr<Buffer> newBuffer(size_t length, ResourceOptions options) = 0;
@@ -343,6 +349,8 @@ namespace Indium {
 		 * members, a member without elements, or ids that two members have.
 		 */
 		virtual std::shared_ptr<ArgumentEncoder> newArgumentEncoder(const std::vector<ArgumentEncoderMember>& members) = 0;
+		/** Whether resource IDs in program-written argument buffers can address the device-wide resource heap. */
+		virtual bool supportsArgumentBuffersTier2() = 0;
 		virtual std::shared_ptr<DepthStencilState> newDepthStencilState(const DepthStencilDescriptor& descriptor) = 0;
 
 		/**
@@ -398,8 +406,12 @@ namespace Indium {
 		virtual void wakeupEventLoop() = 0;
 
 		virtual bool supportsPixelFormatMSAA(PixelFormat format, uint32_t sampleCount) const = 0;
+		virtual bool supportsTessellation() const = 0;
 		virtual uint32_t maxPerStageDescriptorSamplers() const = 0;
 		virtual Size sparseTileSize(TextureType textureType, PixelFormat pixelFormat, uint32_t sampleCount, size_t tileSizeInBytes) const = 0;
+
+		/** Whether shaders can both load from and store to a texture of `format`. */
+		bool supportsPixelFormatReadWrite(PixelFormat format) const;
 	};
 
 	std::shared_ptr<Device> createSystemDefaultDevice();

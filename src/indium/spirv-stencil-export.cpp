@@ -7,7 +7,8 @@ namespace {
 	constexpr uint32_t version1_4 = 0x00010400;
 
 	constexpr uint32_t opExtension = 10, opEntryPoint = 15, opExecutionMode = 16, opCapability = 17, opTypePointer = 32,
-		opFunction = 54, opVariable = 59, opLoad = 61, opStore = 62, opCopyMemory = 63, opCopyMemorySized = 64,
+		opFunction = 54, opFunctionEnd = 56, opVariable = 59, opLoad = 61, opStore = 62,
+		opCopyMemory = 63, opCopyMemorySized = 64,
 		opDecorate = 71, opMemberDecorate = 72;
 	constexpr uint32_t decorationBuiltIn = 11, storageClassInput = 1, storageClassOutput = 3, storageClassPrivate = 6;
 
@@ -17,26 +18,33 @@ namespace {
 		std::unordered_set<uint32_t> builtins;
 		std::unordered_set<uint32_t> executionModes;
 		std::unordered_set<uint32_t> decorations;
+		std::unordered_set<uint32_t> opcodes;
 	};
 
 	FeatureDescription describe(Indium::StageIOFeature feature) {
 		switch (feature) {
 			case Indium::StageIOFeature::StencilExport:
-				return { 5013, "SPV_EXT_shader_stencil_export", { 5014 }, { 5027 }, {} };
+				return { 5013, "SPV_EXT_shader_stencil_export", { 5014 }, { 5027 }, {}, {} };
 			case Indium::StageIOFeature::Layer:
-				return { 69, nullptr, { 9 }, {}, {} };
+				return { 69, nullptr, { 9 }, {}, {}, {} };
 			case Indium::StageIOFeature::ViewportIndex:
-				return { 70, nullptr, { 10 }, {}, {} };
+				return { 70, nullptr, { 10 }, {}, {}, {} };
 			case Indium::StageIOFeature::ClipDistance:
-				return { 32, nullptr, { 3 }, {}, {} };
+				return { 32, nullptr, { 3 }, {}, {}, {} };
 			case Indium::StageIOFeature::SampleRateShading:
-				return { 35, nullptr, { 18 }, {}, { 17 } };
+				return { 35, nullptr, { 18 }, {}, { 17 }, {} };
 			case Indium::StageIOFeature::PrimitiveId:
-				return { 2, nullptr, { 7 }, {}, {} };
+				return { 2, nullptr, { 7 }, {}, {}, {} };
 			case Indium::StageIOFeature::DrawParameters:
-				return { 4427, nullptr, { 4424, 4425 }, {}, {} };
+				return { 4427, nullptr, { 4424, 4425 }, {}, {}, {} };
 			case Indium::StageIOFeature::PostDepthCoverage:
-				return { 4447, "SPV_KHR_post_depth_coverage", {}, { 4446 }, {} };
+				return { 4447, "SPV_KHR_post_depth_coverage", {}, { 4446 }, {}, {} };
+			case Indium::StageIOFeature::Barycentric:
+				return { 5284, "SPV_KHR_fragment_shader_barycentric", { 5286, 5287 }, {}, {}, {} };
+			case Indium::StageIOFeature::PixelInterlock:
+				return { 5378, "SPV_EXT_fragment_shader_interlock", {}, { 5366 }, {}, { 5364, 5365 } };
+			case Indium::StageIOFeature::SampleInterlock:
+				return { 5363, "SPV_EXT_fragment_shader_interlock", {}, { 5368 }, {}, { 5364, 5365 } };
 		}
 		return {};
 	}
@@ -72,6 +80,7 @@ namespace {
 		std::unordered_set<uint32_t> decoratedVariables;
 		std::unordered_set<uint32_t> decoratedStructs;
 		std::unordered_set<uint32_t> interfaceVariables;
+		std::unordered_set<uint32_t> entryFunctions;
 		std::unordered_map<uint32_t, uint32_t> interfacePointees;
 		std::unordered_map<uint32_t, uint32_t> variableTypes;
 		std::unordered_set<std::string> functions;
@@ -150,6 +159,7 @@ namespace {
 			} else if (opcode == opExecutionMode && count >= 3
 				&& analysis.description.executionModes.count(words[at + 2])) {
 				relevantMode = true;
+				analysis.entryFunctions.insert(words[at + 1]);
 				auto entry = entryNames.find(words[at + 1]);
 				if (entry != entryNames.end()) analysis.functions.insert(entry->second);
 			} else if (inFunctions && opcode != opLoad && opcode != opStore
@@ -174,7 +184,8 @@ uint32_t Indium::spirvDeclaredStageIOFeatures(const uint32_t* words, size_t word
 		if (opcode == opCapability && count == 2) {
 			for (StageIOFeature feature: { StageIOFeature::StencilExport, StageIOFeature::Layer,
 				StageIOFeature::ViewportIndex, StageIOFeature::ClipDistance, StageIOFeature::SampleRateShading,
-				StageIOFeature::PrimitiveId, StageIOFeature::DrawParameters, StageIOFeature::PostDepthCoverage }) {
+				StageIOFeature::PrimitiveId, StageIOFeature::DrawParameters, StageIOFeature::PostDepthCoverage,
+				StageIOFeature::Barycentric, StageIOFeature::PixelInterlock, StageIOFeature::SampleInterlock }) {
 				if (words[at + 1] == describe(feature).capability) result |= stageIOFeatureBit(feature);
 			}
 		}
@@ -197,10 +208,24 @@ bool Indium::spirvWithoutStageIOFeature(std::vector<uint32_t>& words, StageIOFea
 	if (!analyze(words.data(), words.size(), feature, analysis)) return false;
 
 	const bool listsPrivate = words[1] >= version1_4;
+	bool keepSharedExtension = false;
+	if (feature == StageIOFeature::PixelInterlock || feature == StageIOFeature::SampleInterlock) {
+		const uint32_t otherCapability = feature == StageIOFeature::PixelInterlock ? 5363 : 5378;
+		for (size_t at = headerWords; at < words.size();) {
+			const uint32_t count = words[at] >> 16;
+			const uint32_t opcode = words[at] & 0xffff;
+			if (opcode == opCapability && count == 2 && words[at + 1] == otherCapability) {
+				keepSharedExtension = true;
+				break;
+			}
+			at += count;
+		}
+	}
 	uint32_t bound = words[3];
 	std::unordered_map<uint32_t, uint32_t> privatePointers;
 	std::vector<uint32_t> result(words.begin(), words.begin() + headerWords);
 	result.reserve(words.size() + 4 * analysis.privateVariables.size());
+	bool inFeatureEntry = false;
 	for (size_t at = headerWords; at < words.size();) {
 		uint32_t count = words[at] >> 16;
 		uint32_t opcode = words[at] & 0xffff;
@@ -208,11 +233,14 @@ bool Indium::spirvWithoutStageIOFeature(std::vector<uint32_t>& words, StageIOFea
 		at += count;
 
 		if (opcode == opCapability && count == 2 && first[1] == analysis.description.capability) continue;
-		if (analysis.description.extension && opcode == opExtension) {
+		if (analysis.description.extension && opcode == opExtension && !keepSharedExtension) {
 			size_t end = 0;
 			if (literalString(words.data(), at - count + 1, at, end) == analysis.description.extension) continue;
 		}
 		if (opcode == opExecutionMode && count >= 3 && analysis.description.executionModes.count(first[2])) continue;
+		if (opcode == opFunction && count >= 3) inFeatureEntry = analysis.entryFunctions.count(first[2]);
+		if (analysis.description.opcodes.count(opcode) && inFeatureEntry) continue;
+		if (opcode == opFunctionEnd) inFeatureEntry = false;
 		if (opcode == opDecorate && count >= 3) {
 			if (analysis.privateVariables.count(first[1])) continue;
 			if (analysis.decoratedVariables.count(first[1]) && analysis.description.decorations.count(first[2])) continue;

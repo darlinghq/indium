@@ -15,6 +15,7 @@
 
 namespace Indium {
 	class Device;
+	class Library;
 	class RenderCommandEncoder;
 
 	struct RenderPipelineColorAttachmentDescriptor {
@@ -58,8 +59,46 @@ namespace Indium {
 		bool supportAddingVertexBinaryFunctions;
 		bool supportAddingFragmentBinaryFunctions;
 		std::vector<std::shared_ptr<BinaryArchive>> binaryArchives;
+		std::vector<std::shared_ptr<Library>> vertexPreloadedLibraries;
+		std::vector<std::shared_ptr<Library>> fragmentPreloadedLibraries;
 		std::shared_ptr<LinkedFunctions> vertexLinkedFunctions;
 		std::shared_ptr<LinkedFunctions> fragmentLinkedFunctions;
+	};
+
+	struct TileRenderPipelineDescriptor {
+		std::shared_ptr<Function> tileFunction;
+		std::unordered_map<size_t, PipelineBufferDescriptor> tileBuffers;
+		std::vector<PixelFormat> colorAttachments;
+		size_t rasterSampleCount = 1;
+		bool threadgroupSizeMatchesTileSize = false;
+		size_t maxTotalThreadsPerThreadgroup = 0;
+		Size requiredThreadsPerThreadgroup { 0, 0, 0 };
+	};
+
+	struct MeshRenderPipelineDescriptor {
+		std::shared_ptr<Function> objectFunction;
+		std::shared_ptr<Function> meshFunction;
+		std::shared_ptr<Function> fragmentFunction;
+		size_t maxTotalThreadsPerObjectThreadgroup = 0;
+		size_t maxTotalThreadsPerMeshThreadgroup = 0;
+		bool objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = false;
+		bool meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = false;
+		size_t payloadMemoryLength = 0;
+		size_t maxTotalThreadgroupsPerMeshGrid = 0;
+		std::unordered_map<size_t, PipelineBufferDescriptor> objectBuffers;
+		std::unordered_map<size_t, PipelineBufferDescriptor> meshBuffers;
+		std::unordered_map<size_t, PipelineBufferDescriptor> fragmentBuffers;
+		std::vector<RenderPipelineColorAttachmentDescriptor> colorAttachments;
+		PixelFormat depthAttachmentPixelFormat = PixelFormat::Invalid;
+		PixelFormat stencilAttachmentPixelFormat = PixelFormat::Invalid;
+		size_t rasterSampleCount = 1;
+		bool alphaToCoverageEnabled = false;
+		bool alphaToOneEnabled = false;
+		bool rasterizationEnabled = true;
+		size_t maxVertexAmplificationCount = 1;
+		bool supportIndirectCommandBuffers = false;
+		Size requiredThreadsPerObjectThreadgroup {};
+		Size requiredThreadsPerMeshThreadgroup {};
 	};
 
 	class RenderPipelineState {
@@ -75,6 +114,9 @@ namespace Indium {
 		virtual std::shared_ptr<FunctionHandle> functionHandle(std::shared_ptr<Function> function, RenderStages stage) = 0;
 		/** A table of `descriptor.functionCount` entries that name no function yet, for the stage `stage`. */
 		virtual std::shared_ptr<VisibleFunctionTable> newVisibleFunctionTable(const VisibleFunctionTableDescriptor& descriptor, RenderStages stage) = 0;
+		virtual bool isTilePipeline() const { return false; }
+		virtual size_t tileImageblockSampleLength() const { return 0; }
+		virtual size_t tileImageblockMemoryLength(Size dimensions) const { return 0; }
 
 		INDIUM_PROPERTY_READONLY(size_t, m, M,axTotalThreadsPerThreadgroup);
 		INDIUM_PROPERTY_READONLY(bool, t, T,hreadgroupSizeMatchesTileSize);
@@ -85,5 +127,8 @@ namespace Indium {
 		INDIUM_PROPERTY_READONLY(size_t, m, M,axTotalThreadsPerMeshThreadgroup);
 		INDIUM_PROPERTY_READONLY(size_t, o, O,bjectThreadExecutionWidth);
 		INDIUM_PROPERTY_READONLY(size_t, m, M,eshThreadExecutionWidth);
+		INDIUM_PROPERTY_READONLY(size_t, m, M,axTotalThreadgroupsPerMeshGrid);
+		INDIUM_PROPERTY_READONLY(Size, r, R,equiredThreadsPerObjectThreadgroup);
+		INDIUM_PROPERTY_READONLY(Size, r, R,equiredThreadsPerMeshThreadgroup);
 	};
 };

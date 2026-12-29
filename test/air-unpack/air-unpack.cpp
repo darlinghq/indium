@@ -95,7 +95,7 @@ int main() {
 			std::memcpy(got.data(), output->contents(), got.size() * sizeof(float));
 			size_t bad = 0;
 			for (size_t i = 0; i < want.size(); ++i) {
-				if (!(std::fabs(got[i] - want[i]) <= 1e-5f * std::fmax(1.0f, std::fabs(want[i])))) {
+				if (!(std::fabs(got[i] - want[i]) <= 1e-6f)) {
 					if (bad++ < 16) {
 						std::cerr << "value 0x" << std::hex << values[i / slots] << std::dec << " slot " << i % slots << ": got " << got[i] << ", expected " << want[i] << std::endl;
 					}

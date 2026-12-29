@@ -14,7 +14,7 @@
 namespace Indium {
 	class Device;
 	class Function;
-	class DynamicLibrary;
+	class Library;
 	class IntersectionFunctionTable;
 	struct IntersectionFunctionTableDescriptor;
 
@@ -45,7 +45,7 @@ namespace Indium {
 		std::optional<StageInputOutputDescriptor> stageInputDescriptor = std::nullopt;
 		std::unordered_map<size_t, PipelineBufferDescriptor> buffers;
 		bool supportIndirectCommandBuffers = false; // XXX: not sure what the actual default is
-		std::vector<std::shared_ptr<DynamicLibrary>> preloadedLibraries;
+		std::vector<std::shared_ptr<Library>> preloadedLibraries;
 		std::shared_ptr<LinkedFunctions> linkedFunctions;
 		bool supportAddingBinaryFunctions = false; // XXX: not sure what the actual default is
 		std::vector<std::shared_ptr<BinaryArchive>> binaryArchives;

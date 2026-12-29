@@ -97,26 +97,41 @@ int main() {
 			pass.depthAttachment->loadAction = Indium::LoadAction::Clear;
 			pass.depthAttachment->storeAction = Indium::StoreAction::Store;
 
-			auto commandBuffer = queue->commandBuffer();
-			auto encoder = commandBuffer->renderCommandEncoder(pass);
-			encoder->setDepthStencilState(writeDepth);
-			encoder->setRenderPipelineState(writePipeline);
-			encoder->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
-			encoder->memoryBarrier(Indium::BarrierScope::RenderTargets, Indium::RenderStages::Fragment, Indium::RenderStages::Fragment);
-			encoder->setDepthStencilState(keepDepth);
-			encoder->setRenderPipelineState(readPipeline);
-			encoder->setFragmentTexture(depth, 0);
-			encoder->setFragmentSamplerState(sampler, 0);
-			encoder->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
-			encoder->endEncoding();
-			commandBuffer->commit();
-			commandBuffer->waitUntilCompleted();
+			enum class Barrier { Scope, DepthTexture, UnknownResource };
+			for (auto barrier: { Barrier::Scope, Barrier::DepthTexture, Barrier::UnknownResource }) {
+				auto commandBuffer = queue->commandBuffer();
+				auto encoder = commandBuffer->renderCommandEncoder(pass);
+				encoder->setDepthStencilState(writeDepth);
+				encoder->setRenderPipelineState(writePipeline);
+				encoder->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+				if (barrier == Barrier::UnknownResource) {
+					const std::vector<std::shared_ptr<Indium::Resource>> unknown { nullptr };
+					encoder->memoryBarrier(unknown, Indium::RenderStages::Fragment, Indium::RenderStages::Fragment);
+				} else if (barrier == Barrier::DepthTexture) {
+					encoder->memoryBarrier({ depth }, Indium::RenderStages::Fragment, Indium::RenderStages::Fragment);
+				} else {
+					encoder->memoryBarrier(Indium::BarrierScope::RenderTargets, Indium::RenderStages::Fragment, Indium::RenderStages::Fragment);
+				}
+				encoder->setDepthStencilState(keepDepth);
+				encoder->setRenderPipelineState(readPipeline);
+				encoder->setFragmentTexture(depth, 0);
+				encoder->setFragmentSamplerState(sampler, 0);
+				encoder->drawPrimitives(Indium::PrimitiveType::Triangle, 0, 3);
+				encoder->endEncoding();
+				commandBuffer->commit();
+				commandBuffer->waitUntilCompleted();
 
-			std::vector<uint32_t> pixels(size * size);
-			color->getBytes(Indium::Region::make2D(0, 0, size, size), 0, pixels.data(), size * 4);
-			// the red channel is the depth the first draw wrote, 0.5, so 127 or 128 as a normalized byte
-			uint32_t red = pixels[size * size / 2 + size / 2] & 0xFF;
-			report(red >= 126 && red <= 129, "the second draw reads the depth the first one wrote");
+				std::vector<uint32_t> pixels(size * size);
+				color->getBytes(Indium::Region::make2D(0, 0, size, size), 0, pixels.data(), size * 4);
+				// the red channel is the depth the first draw wrote, 0.5, so 127 or 128 as a normalized byte
+				uint32_t red = pixels[size * size / 2 + size / 2] & 0xFF;
+				const char* description = barrier == Barrier::UnknownResource
+					? "an unknown resource falls back to a barrier that covers depth"
+					: barrier == Barrier::DepthTexture
+						? "a barrier on the depth texture makes the first draw visible to the second"
+						: "the second draw reads the depth the first one wrote";
+				report(red >= 126 && red <= 129, description);
+			}
 		}
 
 		keepPollingDevice = false;
