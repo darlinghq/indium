@@ -101,14 +101,22 @@ std::shared_ptr<Indium::PrivateSamplerState> Indium::PrivateSamplerState::cloneW
 VkSampler Indium::PrivateSamplerState::lodQuerySampler() {
 	std::call_once(_lodQueryOnce, [this]() {
 		VkSamplerCreateInfo info = _createInfo;
-		// MSL returns a fractional LOD with any mip filter and applies the sampler clamps without bias.
-		info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+		// The clamped level is the one the sampler would read from: fractional with a linear mip filter, a whole
+		// level with the nearest one, 0 without a mip filter, and within the sampler's LOD clamps. Anisotropic
+		// filtering lowers the level; maxAnisotropy is not a limit for it.
+		// QUIRK: the MSL specification describes maxAnisotropy as an upper limit; the level is not limited by it.
+		// Evidence: black-box observation of calculate_clamped_lod on macOS 27.3, Apple M2 (tier 2).
+		// Test: texture-lod-query
 		info.mipLodBias = 0;
-		info.anisotropyEnable = VK_FALSE;
 		info.unnormalizedCoordinates = VK_FALSE;
-		info.minLod = std::max(0.0f, _descriptor.lodMinClamp);
-		info.maxLod = std::max(0.0f, std::min(_descriptor.lodMaxClamp, float(_descriptor.maxAnisotropy)));
-		info.minLod = std::min(info.minLod, info.maxLod);
+		if (_descriptor.mipFilter == SamplerMipFilter::NotMipmapped) {
+			// the range the sampler itself has, which the nearest mode turns into level 0
+			info.minLod = 0;
+			info.maxLod = 0.25f;
+		} else {
+			info.minLod = std::max(0.0f, _descriptor.lodMinClamp);
+			info.maxLod = std::max(info.minLod, _descriptor.lodMaxClamp);
+		}
 		if (DynamicVK::vkCreateSampler(_privateDevice->device(), &info, nullptr, &_lodQuerySampler) != VK_SUCCESS) {
 			throw std::runtime_error("Vulkan rejected the Metal texture LOD query sampler");
 		}

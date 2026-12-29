@@ -12,7 +12,30 @@
 #include <thread>
 #include <vector>
 
-static bool queryLod(const std::shared_ptr<Indium::Device>& device, const std::vector<char>& bytes) {
+struct Test {
+	size_t size, levels;
+	Indium::SamplerMipFilter mipFilter;
+	float lodMin, lodMax;
+	size_t maxAnisotropy;
+	float clamped, unclamped;
+};
+
+// The target is 16 pixels wide and shows the whole texture. The results for these sampler states are the ones
+// calculate_clamped_lod and calculate_unclamped_lod give on macOS 27.3 (Apple M2).
+static const Test tests[] = {
+	{ 64, 2, Indium::SamplerMipFilter::Nearest, 0, 1000, 1, 1, 2 },
+	{ 64, 7, Indium::SamplerMipFilter::Nearest, 0, 1000, 1, 2, 2 },
+	{ 64, 7, Indium::SamplerMipFilter::Linear, 0, 1000, 1, 2, 2 },
+	{ 64, 7, Indium::SamplerMipFilter::NotMipmapped, 0, 1000, 1, 0, 2 },
+	{ 64, 7, Indium::SamplerMipFilter::NotMipmapped, 3, 4, 1, 0, 2 },
+	{ 64, 7, Indium::SamplerMipFilter::Linear, 0, 1000, 16, 2, 2 },
+	{ 64, 7, Indium::SamplerMipFilter::Linear, 3, 4, 8, 3, 2 },
+	{ 40, 6, Indium::SamplerMipFilter::Linear, 0, 1000, 1, 1.32f, 1.32f },
+	{ 40, 6, Indium::SamplerMipFilter::Nearest, 0, 1000, 1, 1, 1.32f },
+	{ 40, 6, Indium::SamplerMipFilter::Linear, 1, 1.25f, 1, 1.25f, 1.32f },
+};
+
+static bool queryLod(const std::shared_ptr<Indium::Device>& device, const std::vector<char>& bytes, const Test& test) {
 	std::string error;
 	auto library = device->newLibrary(bytes.data(), bytes.size(), &error);
 	if (!library) {
@@ -31,11 +54,14 @@ static bool queryLod(const std::shared_ptr<Indium::Device>& device, const std::v
 	auto pipeline = device->newRenderPipelineState(descriptor);
 	if (!pipeline) return false;
 
-	auto sampledDescriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, 64, 64, true);
-	sampledDescriptor.mipmapLevelCount = 2;
+	auto sampledDescriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, test.size, test.size, true);
+	sampledDescriptor.mipmapLevelCount = test.levels;
 	auto sampled = device->newTexture(sampledDescriptor);
 	Indium::SamplerDescriptor samplerDescriptor;
-	samplerDescriptor.mipFilter = Indium::SamplerMipFilter::Nearest;
+	samplerDescriptor.mipFilter = test.mipFilter;
+	samplerDescriptor.lodMinClamp = test.lodMin;
+	samplerDescriptor.lodMaxClamp = test.lodMax;
+	samplerDescriptor.maxAnisotropy = test.maxAnisotropy;
 	auto sampler = device->newSamplerState(samplerDescriptor);
 
 	constexpr size_t width = 16;
@@ -63,8 +89,10 @@ static bool queryLod(const std::shared_ptr<Indium::Device>& device, const std::v
 	std::vector<float> pixels(width * width * 4);
 	color->getBytes(Indium::Region::make2D(0, 0, width, width), 0, pixels.data(), width * 4 * sizeof(float));
 	const size_t center = (width / 2 * width + width / 2) * 4;
-	std::printf("clamped %g, unclamped %g\n", pixels[center], pixels[center + 1]);
-	return std::abs(pixels[center] - 1.0f) < 0.05f && std::abs(pixels[center + 1] - 2.0f) < 0.05f;
+	const bool ok = std::abs(pixels[center] - test.clamped) < 0.05f && std::abs(pixels[center + 1] - test.unclamped) < 0.05f;
+	std::printf("%s: clamped %g (expected %g), unclamped %g (expected %g)\n", ok ? "ok" : "FAILED", pixels[center], test.clamped,
+		pixels[center + 1], test.unclamped);
+	return ok;
 }
 
 int main(int argc, char** argv) {
@@ -80,7 +108,8 @@ int main(int argc, char** argv) {
 			while (polling) device->pollEvents(100000000);
 		});
 		try {
-			ok = queryLod(device, bytes);
+			ok = true;
+			for (const auto& test : tests) ok = queryLod(device, bytes, test) && ok;
 		} catch (const std::exception& exception) {
 			std::fprintf(stderr, "%s\n", exception.what());
 		}
