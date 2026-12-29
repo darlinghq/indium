@@ -16,6 +16,7 @@ namespace Iridium {
 		enum class MemoryModel: uint32_t {
 			Simple = 0,
 			GLSL450 = 1,
+			Vulkan = 3,
 		};
 
 		enum class AddressingModel: uint32_t {
@@ -45,6 +46,7 @@ namespace Iridium {
 			Patch = 15,
 			Centroid = 16,
 			Invariant = 18,
+			Coherent = 23,
 			NonWritable = 24,
 			Location = 30,
 			Binding = 33,
@@ -160,6 +162,8 @@ namespace Iridium {
 			StencilExportEXT = 5013,
 			Int64ImageEXT = 5016,
 			MeshShadingEXT = 5283,
+			VulkanMemoryModel = 5345,
+			VulkanMemoryModelDeviceScope = 5346,
 			AtomicFloat32AddEXT = 6033,
 			FragmentBarycentricKHR = 5284,
 			FragmentShaderSampleInterlockEXT = 5363,
@@ -849,7 +853,7 @@ namespace Iridium {
 			std::unordered_map<ResultID, std::unordered_set<Decoration>> _decorations;
 			std::unordered_map<ResultID, GlobalVariable> _globalVariables;
 			AddressingModel _addressingModel;
-			MemoryModel _memoryModel;
+			MemoryModel _memoryModel = MemoryModel::GLSL450;
 			DynamicByteWriter _constants;
 			std::unordered_map<ResultID, PrivateFunctionInfo> _functionInfos;
 			std::unordered_map<ResultID, DynamicByteWriter> _functionWriters;
@@ -882,6 +886,7 @@ namespace Iridium {
 			InstructionState beginInstruction(uint16_t opcode, DynamicByteWriter& writer);
 			InstructionState beginInstruction(Opcode opcode, DynamicByteWriter& writer);
 			void endInstruction(InstructionState&& state);
+			void encodeMemoryAccess(ResultID pointer, uint8_t alignment);
 
 			ResultID declareConstantScalarCommon(uintmax_t value, ResultID typeID, bool usesTwoWords, SpecializationID specializationID);
 
@@ -901,6 +906,9 @@ namespace Iridium {
 
 			void setAddressingModel(AddressingModel addressingModel);
 			void setMemoryModel(MemoryModel memoryModel);
+			ResultID memoryScope(uint32_t scope);
+			uint32_t memorySemantics(uint32_t semantics) const;
+			std::vector<uint32_t> imageOperands(Opcode opcode, size_t mask, std::vector<uint32_t> operands);
 			void setVersion(uint8_t major, uint8_t minor);
 			void setGeneratorID(uint16_t id, uint16_t version);
 

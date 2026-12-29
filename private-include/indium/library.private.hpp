@@ -454,6 +454,7 @@ public:
 		std::map<std::tuple<std::string, TessellationPartitionMode, Winding>, VkShaderModule> _tessellationModules;
 		std::set<uint32_t> _capabilities;
 		std::string _missingModuleFeature;
+		const char* missingShaderMemoryFeature(const std::string& entry) const;
 		std::map<std::pair<uint32_t, std::string>, VkSubgroupFeatureFlags> _subgroupOperations;
 		std::shared_ptr<const std::vector<uint8_t>> _air;
 		Iridium::LibraryInfo _metalLibraryInfo;

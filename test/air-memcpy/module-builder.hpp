@@ -28,13 +28,13 @@ void appendTag(std::vector<uint8_t>& out, const char* name, const std::vector<ui
 	append(out, payload.data(), payload.size());
 }
 
-std::vector<uint8_t> makeLibrary(const std::vector<uint8_t>& bitcode, const char* kernelName) {
+std::vector<uint8_t> makeLibrary(const std::vector<uint8_t>& bitcode, const char* entryName, uint8_t stage = 2) {
 	std::vector<uint8_t> list;
 	appendInteger<uint32_t>(list, 1);
 	std::vector<uint8_t> group, payload;
-	payload.assign(kernelName, kernelName + std::strlen(kernelName) + 1);
+	payload.assign(entryName, entryName + std::strlen(entryName) + 1);
 	appendTag(group, "NAME", payload);
-	appendTag(group, "TYPE", { 2 });
+	appendTag(group, "TYPE", { stage });
 	payload.clear();
 	appendInteger<uint64_t>(payload, bitcode.size());
 	appendTag(group, "MDSZ", payload);

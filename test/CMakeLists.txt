@@ -216,6 +216,16 @@ add_test(NAME point-coord
 add_iridium_check(indium-test-pixel-features pixel-features/pixel-features-module.cpp)
 add_test(NAME pixel-features
 	COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/pixel-features/check.sh" $<TARGET_FILE:indium-test-pixel-features> "${CMAKE_CURRENT_BINARY_DIR}/pixel-features-out")
+add_executable(indium-test-ordered-resources pixel-features/ordered-resources.cpp)
+target_include_directories(indium-test-ordered-resources PRIVATE ${LLVM_INCLUDE_DIRS})
+target_link_libraries(indium-test-ordered-resources PRIVATE indium_private iridium LLVM)
+set_target_properties(indium-test-ordered-resources PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+add_test(NAME ordered-resources
+	COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/pixel-features/check-ordered-resources.sh"
+		$<TARGET_FILE:indium-test-ordered-resources> "${CMAKE_CURRENT_SOURCE_DIR}/pixel-features/ordered-resources.ll"
+		"${CMAKE_CURRENT_SOURCE_DIR}/pixel-features/pixel.metallib" "${CMAKE_CURRENT_BINARY_DIR}/ordered-resources-out"
+		"${SPIRV_VAL}" "${SPIRV_DIS}")
+set_tests_properties(ordered-resources PROPERTIES SKIP_RETURN_CODE 77)
 add_iridium_check(indium-test-half-derivatives half-derivatives/half-derivatives-module.cpp)
 add_test(NAME half-derivatives
 	COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/half-derivatives/check.sh" $<TARGET_FILE:indium-test-half-derivatives> "${CMAKE_CURRENT_BINARY_DIR}/half-derivatives-out")

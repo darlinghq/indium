@@ -704,6 +704,9 @@ Indium::PrivateDevice::PrivateDevice(VkPhysicalDevice physicalDevice):
 		_shaderCapabilityFeatures.shaderDemoteToHelperInvocation = supported13.shaderDemoteToHelperInvocation;
 		_shaderCapabilityFeatures.sampleRateShading = supported.features.sampleRateShading;
 		_shaderCapabilityFeatures.imageCubeArray = supported.features.imageCubeArray;
+		_shaderCapabilityFeatures.fragmentStoresAndAtomics = supported.features.fragmentStoresAndAtomics;
+		_shaderCapabilityFeatures.vulkanMemoryModel = supported12.vulkanMemoryModel;
+		_shaderCapabilityFeatures.vulkanMemoryModelDeviceScope = supported12.vulkanMemoryModelDeviceScope;
 
 		auto add = [&](bool supportedFeature, Feature feature) {
 			if (supportedFeature) {
@@ -1255,7 +1258,8 @@ bool Indium::PrivateDevice::supportsShaderBarycentricCoordinates() const {
 }
 
 bool Indium::PrivateDevice::supportsRasterOrderGroups() const {
-	return !!(_features & Feature::FragmentShaderPixelInterlock);
+	return !!(_features & Feature::FragmentShaderPixelInterlock) && _shaderCapabilityFeatures.vulkanMemoryModel
+		&& _shaderCapabilityFeatures.fragmentStoresAndAtomics;
 }
 
 bool Indium::PrivateDevice::supportsPixelFormatSampling(PixelFormat format, bool filtered) const {
@@ -1924,8 +1928,11 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* d
 		return function.second.functionType == FunctionType::Object || function.second.functionType == FunctionType::Mesh;
 	});
 	std::unordered_map<std::string, std::vector<uint32_t>> entryPointWords;
-	if (meshEntries) {
-		// Primitive-index builtins constrain the topology of every mesh entry in a Vulkan module.
+	const uint32_t ordered = stageIOFeatureBit(StageIOFeature::PixelInterlock) | stageIOFeatureBit(StageIOFeature::SampleInterlock);
+	const bool orderedEntries = functionInfos.size() > 1 && (spirvDeclaredStageIOFeatures(
+		reinterpret_cast<const uint32_t*>(entry->spirv.data()), entry->spirv.size() / sizeof(uint32_t)) & ordered) != 0;
+	if (meshEntries || orderedEntries) {
+		// A Vulkan module shares its mesh topology and memory model across entry points.
 		for (auto& [name, function]: functionInfos) {
 			if (function.functionType == FunctionType::Visible) continue;
 			Iridium::OutputInfo outputInfo;

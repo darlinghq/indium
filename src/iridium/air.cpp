@@ -5449,8 +5449,13 @@ static bool translateAirAtomic(Iridium::SPIRV::Builder& builder, LLVMValueRef in
 		return builder.lookupResultType(value) == memoryType ? value : builder.encodeBitcast(memoryType, value);
 	};
 
-	auto scopeID = builder.declareConstantScalar<uint32_t>(scope);
-	auto semanticsID = builder.declareConstantScalar<uint32_t>(semantics);
+	auto scopeID = builder.memoryScope(scope);
+	const uint32_t memory = parts[0] == "local" ? 0x100 : 0x40; // WorkgroupMemory or UniformMemory
+	auto scopedSemantics = [&](uint32_t flags) {
+		const auto lowered = builder.memorySemantics(flags);
+		return builder.declareConstantScalar<uint32_t>(lowered == flags ? flags : lowered | memory);
+	};
+	auto semanticsID = scopedSemantics(semantics);
 
 	if (load) {
 		auto value = builder.encodeOp(Opcode::AtomicLoad, memoryType, { pointer, scopeID, semanticsID });
@@ -5474,7 +5479,7 @@ static bool translateAirAtomic(Iridium::SPIRV::Builder& builder, LLVMValueRef in
 		auto expected = asMemoryType(builder.encodeLoad(expectedType, expectedPointer));
 		auto desired = asMemoryType(llvmValueToResultID(builder, DynamicLLVM::LLVMGetOperand(inst, 2)));
 		uint32_t failureSemantics = failureOrder == 0 ? 0 : 0x2;
-		auto old = builder.encodeOp(Opcode::AtomicCompareExchange, memoryType, { pointer, scopeID, semanticsID, builder.declareConstantScalar<uint32_t>(failureSemantics), desired, expected });
+		auto old = builder.encodeOp(Opcode::AtomicCompareExchange, memoryType, { pointer, scopeID, semanticsID, scopedSemantics(failureSemantics), desired, expected });
 		builder.encodeStore(expectedPointer, builder.lookupResultType(old) == expectedType ? old : builder.encodeBitcast(expectedType, old));
 		// the call returns the value that was in memory; the module compares it with the expected value itself
 		resID = builder.lookupResultType(old) == resultType ? old : builder.encodeBitcast(resultType, old);
@@ -8332,7 +8337,7 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 			scalarInfo->scalarWidth / 8));
 		auto pointer = builder.encodeOp(Opcode::ImageTexelPointer, atomicPointerType,
 			{ texturePointer, coordinate, builder.declareConstantScalar<int32_t>(0) });
-		auto scope = builder.declareConstantScalar<uint32_t>(1);
+		auto scope = builder.memoryScope(1);
 		auto vectorValue = [&](unsigned index) {
 			auto llvmValue = argument(index);
 			auto value = llvmValueToResultID(builder, llvmValue);
@@ -8348,7 +8353,7 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 			if (!DynamicLLVM::LLVMIsAConstantInt(value)) {
 				throw ImpossibleResultID("texture atomic with a non-constant memory order");
 			}
-			return DynamicLLVM::LLVMConstIntGetZExtValue(value) == 0 ? 0u : (0x800u | orderedSemantics);
+			return DynamicLLVM::LLVMConstIntGetZExtValue(value) == 0 ? 0u : builder.memorySemantics(0x800u | orderedSemantics);
 		};
 		auto vectorResult = [&](ResultID scalar) {
 			auto resultInfo = builder.reverseLookupType(resultType);
@@ -8629,7 +8634,8 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 				texel = builder.encodeOp(Opcode::Select, texelType, { everyChannel, encodeSrgb(builder, texel), texel });
 			}
 		}
-		builder.encodeOpWithoutResult(Opcode::ImageWrite, { image, coordinates, texel });
+		builder.encodeOpWithoutResult(Opcode::ImageWrite,
+			builder.imageOperands(Opcode::ImageWrite, 3, { image, coordinates, texel }));
 		return true;
 	}
 
@@ -8685,10 +8691,12 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		}
 
 		if (gatherCompare) {
-			finish(builder.encodeOp(Opcode::ImageDrefGather, valueTypeID, arguments));
+			finish(builder.encodeOp(Opcode::ImageDrefGather, valueTypeID,
+				builder.imageOperands(Opcode::ImageDrefGather, 3, std::move(arguments))));
 			return true;
 		}
-		value = builder.encodeOp(Opcode::ImageGather, texelType, arguments);
+		value = builder.encodeOp(Opcode::ImageGather, texelType,
+			builder.imageOperands(Opcode::ImageGather, 3, std::move(arguments)));
 	} else if (sample && isReadSampler(argument(1))) {
 		} else if (sample) {
 		auto sampler = loadSampler(argument(1));
@@ -8786,10 +8794,11 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 		bool explicitSample = explicitLod || gradients;
 		if (compare) {
 			auto opcode = explicitSample ? Opcode::ImageSampleDrefExplicitLod : Opcode::ImageSampleDrefImplicitLod;
-			finish(builder.encodeOp(opcode, valueTypeID, arguments));
+			finish(builder.encodeOp(opcode, valueTypeID, builder.imageOperands(opcode, 3, std::move(arguments))));
 			return true;
 		}
-		value = builder.encodeOp(explicitSample ? Opcode::ImageSampleExplicitLod : Opcode::ImageSampleImplicitLod, texelType, arguments);
+		const auto opcode = explicitSample ? Opcode::ImageSampleExplicitLod : Opcode::ImageSampleImplicitLod;
+		value = builder.encodeOp(opcode, texelType, builder.imageOperands(opcode, 2, std::move(arguments)));
 		if (sampleDepth) {
 			finish(builder.encodeCompositeExtract(valueTypeID, value, { 0 }));
 			return true;
@@ -8803,7 +8812,8 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 			builder.requireCapability(Capability::ImageMSArray);
 		}
 		// image operands: Sample = 0x40
-		value = builder.encodeOp(Opcode::ImageFetch, texelType, { image, coordinates, 0x40, scalarIndex(coordinatesIndex + 1 + layerOperands) });
+		value = builder.encodeOp(Opcode::ImageFetch, texelType, builder.imageOperands(Opcode::ImageFetch, 2,
+			{ image, coordinates, 0x40, scalarIndex(coordinatesIndex + 1 + layerOperands) }));
 	} else {
 		std::vector<uint32_t> arguments { image, coordinates };
 		if (!storage && !texelBuffer) {
@@ -8835,7 +8845,8 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 				arguments[0] = levelImage(argument(coordinatesIndex + layerOperands + 1));
 			}
 		}
-		value = builder.encodeOp(storage ? Opcode::ImageRead : Opcode::ImageFetch, texelType, arguments);
+		const auto opcode = storage ? Opcode::ImageRead : Opcode::ImageFetch;
+		value = builder.encodeOp(opcode, texelType, builder.imageOperands(opcode, 2, std::move(arguments)));
 	}
 
 	// a depth texture yields a single value, the first component of the fetched texel
@@ -9605,6 +9616,43 @@ static std::vector<BlockSet> solveBlockSets(size_t blockCount, const BlockSet& u
 	return sets;
 }
 
+// Argument-buffer members have their own resource descriptors inside air.struct_type_info.
+static bool hasOrderedResource(LLVMValueRef descriptor) {
+	std::vector<LLVMValueRef> pending { descriptor };
+	std::unordered_set<LLVMValueRef> visited;
+	while (!pending.empty()) {
+		auto current = pending.back();
+		pending.pop_back();
+		if (!current || !DynamicLLVM::LLVMIsAMDNode(current) || !visited.insert(current).second) continue;
+		auto info = airParameterOperands(current);
+		if (info.size() >= 2 && info[1] && DynamicLLVM::LLVMIsAMDString(info[1])) {
+			const auto kind = llvmMDStringToStringView(info[1]);
+			if ((kind == "air.buffer" || kind == "air.indirect_buffer" || kind == "air.texture")
+				&& hasAIMDFlag(current, "air.raster_order_group")) return true;
+		}
+		for (size_t i = 0; i + 1 < info.size(); ++i) {
+			if (!info[i] || !DynamicLLVM::LLVMIsAMDString(info[i])) continue;
+			const auto key = llvmMDStringToStringView(info[i]);
+			if (key == "air.indirect_argument" || key == "air.struct_type_info") pending.push_back(info[i + 1]);
+		}
+	}
+	return false;
+}
+
+bool Iridium::AIR::Function::usesRasterOrderGroups() const {
+	if (_type != Type::Fragment) return false;
+	constexpr char stage[] = "air.fragment";
+	std::vector<LLVMValueRef> entries(DynamicLLVM::LLVMGetNamedMetadataNumOperands(_module.get(), stage));
+	DynamicLLVM::LLVMGetNamedMetadataOperands(_module.get(), stage, entries.data());
+	for (const auto entry: entries) {
+		const auto fields = airParameterOperands(entry);
+		if (fields.size() < 3 || fields[0] != _function || !fields[2]) continue;
+		const auto parameters = airParameterOperands(fields[2]);
+		if (std::any_of(parameters.begin(), parameters.end(), hasOrderedResource)) return true;
+	}
+	return false;
+}
+
 void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& outputInfo,
 	StageInRegionBinding regionBinding) {
 	TranslationBudget::currentFunction();
@@ -9763,13 +9811,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			return DynamicLLVM::LLVMIsAMDString(value) && llvmMDStringToStringView(value) == mark;
 		});
 	};
-	const bool ordered = selectedStage == 1 && std::any_of(parameterOperands.begin(), parameterOperands.end(),
-		[&](LLVMValueRef descriptor) {
-			auto info = airParameterOperands(descriptor);
-			auto kind = airParameterKind(info);
-			return (kind == "air.buffer" || kind == "air.indirect_buffer" || kind == "air.texture")
-				&& isMarked(descriptor, "air.raster_order_group");
-		});
+	const bool ordered = selectedStage == 1
+		&& std::any_of(parameterOperands.begin(), parameterOperands.end(), hasOrderedResource);
+	if (ordered) builder.setMemoryModel(SPIRV::MemoryModel::Vulkan);
 	const bool perSample = selectedStage == 1 && std::any_of(parameterOperands.begin(), parameterOperands.end(),
 		[&](LLVMValueRef descriptor) {
 			return airParameterKind(airParameterOperands(descriptor)) == "air.sample_id"
@@ -13196,8 +13240,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						// scopes: Device 1, Workgroup 2
 						builder.encodeOpWithoutResult(SPIRV::Opcode::ControlBarrier, {
 							builder.declareConstantScalar<uint32_t>(2),
-							builder.declareConstantScalar<uint32_t>((memFlags & 1) ? 1 : 2),
-							builder.declareConstantScalar<uint32_t>(semantics),
+							builder.memoryScope((memFlags & 1) ? 1 : 2),
+							builder.declareConstantScalar<uint32_t>(builder.memorySemantics(semantics)),
 						});
 					} else if (name == "air.atomic.fence") {
 						// atomic_thread_fence(flags, order, scope): memory the flags name is ordered for the threads of the scope
@@ -13225,8 +13269,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 								builder.requireCapability(SPIRV::Capability::GroupNonUniform);
 							}
 							builder.encodeOpWithoutResult(SPIRV::Opcode::MemoryBarrier, {
-								builder.declareConstantScalar<uint32_t>(airScope == 2 ? 1 : (airScope == 1 ? 2 : 3)),
-								builder.declareConstantScalar<uint32_t>(semantics),
+								builder.memoryScope(airScope == 2 ? 1 : (airScope == 1 ? 2 : 3)),
+								builder.declareConstantScalar<uint32_t>(builder.memorySemantics(semantics)),
 							});
 						}
 					} else if (name == "air.simdgroup.barrier") {
@@ -13243,7 +13287,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						builder.encodeOpWithoutResult(SPIRV::Opcode::ControlBarrier, {
 							builder.declareConstantScalar<uint32_t>(3),
 							builder.declareConstantScalar<uint32_t>(3),
-							builder.declareConstantScalar<uint32_t>(semantics),
+							builder.declareConstantScalar<uint32_t>(builder.memorySemantics(semantics)),
 						});
 					} else if (name == "air.get_simdgroup_size.i16" || name == "air.get_simdgroup_size.i32") {
 						// the threads of a simdgroup, as [[threads_per_simdgroup]] has them
@@ -14190,8 +14234,15 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	builder.endFunction();
 	if (ordered) {
 		builder.beginFunction(entryFunction.id);
+		// The interlock orders execution. The barriers make the previous fragment's writes visible.
+		const auto scope = builder.memoryScope(5); // QueueFamily
+		constexpr uint32_t memory = 0x40 | 0x800; // UniformMemory | ImageMemory
 		builder.encodeOpWithoutResult(SPIRV::Opcode::BeginInvocationInterlockEXT, {});
+		builder.encodeOpWithoutResult(SPIRV::Opcode::MemoryBarrier,
+			{ scope, builder.declareConstantScalar<uint32_t>(builder.memorySemantics(memory | 0x2)) });
 		builder.encodeFunctionCall(voidType, funcID.id);
+		builder.encodeOpWithoutResult(SPIRV::Opcode::MemoryBarrier,
+			{ scope, builder.declareConstantScalar<uint32_t>(builder.memorySemantics(memory | 0x4)) });
 		builder.encodeOpWithoutResult(SPIRV::Opcode::EndInvocationInterlockEXT, {});
 		builder.encodeReturn();
 		builder.endFunction();
@@ -14546,7 +14597,11 @@ void Iridium::AIR::Library::buildModule(SPIRV::Builder& builder, OutputInfo& out
 	builder.requireCapability(SPIRV::Capability::Shader);
 	builder.requireCapability(SPIRV::Capability::PhysicalStorageBufferAddresses);
 	builder.setAddressingModel(SPIRV::AddressingModel::PhysicalStorageBuffer64);
-	builder.setMemoryModel(SPIRV::MemoryModel::GLSL450);
+	// A SPIR-V module has one memory model, including its ordinary entry points.
+	const bool ordered = std::any_of(_functions.begin(), _functions.end(), [](const auto& entry) {
+		return entry.second.usesRasterOrderGroups();
+	});
+	builder.setMemoryModel(ordered ? SPIRV::MemoryModel::Vulkan : SPIRV::MemoryModel::GLSL450);
 	builder.setVersion(1, 5);
 
 	for (auto& [name, func]: _functions) {

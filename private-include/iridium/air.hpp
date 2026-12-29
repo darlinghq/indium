@@ -47,6 +47,8 @@ namespace Iridium {
 		};
 
 		class Function {
+			friend class Library;
+
 		public:
 			enum class Type: uint8_t {
 				Vertex = 0,
@@ -101,6 +103,7 @@ namespace Iridium {
 			std::vector<std::string> _externalFunctions;
 			bool _callsThroughAddresses = false;
 
+			bool usesRasterOrderGroups() const;
 			void bindProgramScopeResources();
 			void lowerImageblock();
 			void lowerThreadgroupArguments();

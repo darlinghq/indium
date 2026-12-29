@@ -41,6 +41,7 @@ namespace {
 	const char* missingModuleFeature(const Indium::SpirvScan& scan, const Indium::ShaderCapabilityFeatures& features) {
 		using namespace Indium;
 		const auto& capabilities = scan.capabilities;
+		if (auto missing = missingVulkanMemoryModel(capabilities, features)) return missing;
 		if (scan.usesSubgroupExtendedTypes && !features.shaderSubgroupExtendedTypes) return "shaderSubgroupExtendedTypes";
 		if (capabilities.count(SpirvCapability::DemoteToHelperInvocation) && !features.shaderDemoteToHelperInvocation) {
 			return "shaderDemoteToHelperInvocation";
@@ -1660,6 +1661,18 @@ std::vector<std::string> Indium::PrivateLibrary::functionNames() const {
 	return names;
 };
 
+const char* Indium::PrivateLibrary::missingShaderMemoryFeature(const std::string& entry) const {
+	const auto module = _entryPointModuleInfo.find(entry);
+	const auto& capabilities = module == _entryPointModuleInfo.end() ? _capabilities : module->second.capabilities;
+	const auto& features = _privateDevice->shaderCapabilityFeatures();
+	if (const auto* feature = missingVulkanMemoryModel(capabilities, features)) return feature;
+	const uint32_t interlock = stageIOFeatureBit(StageIOFeature::PixelInterlock) | stageIOFeatureBit(StageIOFeature::SampleInterlock);
+	if (!features.fragmentStoresAndAtomics && (_functionInfos.at(entry).stageIOFeatures & interlock)) {
+		return "fragmentStoresAndAtomics";
+	}
+	return nullptr;
+};
+
 static const char* unavailableFunctionFeature(Indium::FunctionType type, const Indium::PrivateDevice& device) {
 	if ((type == Indium::FunctionType::Object || type == Indium::FunctionType::Mesh) && !device.meshShaderEnabled()) {
 		return "Object and mesh functions need VK_EXT_mesh_shader with taskShader and meshShader";
@@ -1674,6 +1687,9 @@ std::shared_ptr<Indium::Function> Indium::PrivateLibrary::newFunction(const std:
 	const auto info = _functionInfos.find(name);
 	if (info == _functionInfos.end()) {
 		return nullptr;
+	}
+	if (auto feature = missingShaderMemoryFeature(name)) {
+		throw std::runtime_error("Shader function " + name + " requires " + feature);
 	}
 	const auto missing = info->second.unsupportedStageIOFeatures;
 	if (missing & stageIOFeatureBit(StageIOFeature::Barycentric)) {
@@ -1699,6 +1715,10 @@ std::shared_ptr<Indium::Function> Indium::PrivateLibrary::newFunction(const std:
 std::shared_ptr<Indium::Function> Indium::PrivateLibrary::newFunction(const std::string& name, const FunctionConstantValues& values, std::string* errorMessage) {
 	const auto info = _functionInfos.find(name);
 	if (info == _functionInfos.end()) {
+		return nullptr;
+	}
+	if (auto feature = missingShaderMemoryFeature(name)) {
+		if (errorMessage) *errorMessage = "Shader function " + name + " requires " + feature;
 		return nullptr;
 	}
 	const auto missing = info->second.unsupportedStageIOFeatures;

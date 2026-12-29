@@ -13,7 +13,8 @@ namespace Indium::TranslationRecord {
 	// Layout 18 combines patch, imageblock and mesh metadata with recursive argument
 	// reflection, required function constants and dispatch-time stage-in regions.
 	// Sampler and atomic-image binding metadata is derived from the module at load time.
-	constexpr uint32_t layoutVersion = 18;
+	// Layout 19 invalidates raster order translations made with the GLSL450 memory model.
+	constexpr uint32_t layoutVersion = 19;
 
 	/**
 	 * What a cache file holds: a header (magic, layout version, the key the record is for, the size and

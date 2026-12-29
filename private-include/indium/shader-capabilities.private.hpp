@@ -26,6 +26,8 @@ namespace Indium {
 		static constexpr uint32_t StoragePushConstant8 = 4450;
 		static constexpr uint32_t MeshShadingEXT = 5283;
 		static constexpr uint32_t Int64ImageEXT = 5016;
+		static constexpr uint32_t VulkanMemoryModel = 5345;
+		static constexpr uint32_t VulkanMemoryModelDeviceScope = 5346;
 		static constexpr uint32_t DemoteToHelperInvocation = 5379;
 	}
 
@@ -47,10 +49,21 @@ namespace Indium {
 		bool shaderDemoteToHelperInvocation = false;
 		bool sampleRateShading = false;
 		bool imageCubeArray = false;
+		bool fragmentStoresAndAtomics = false;
+		bool vulkanMemoryModel = false;
+		bool vulkanMemoryModelDeviceScope = false;
 		bool quadOperationsInAllStages = false;
 		VkShaderStageFlags subgroupStages = 0;
 		VkSubgroupFeatureFlags subgroupOperations = 0;
 	};
+
+	inline const char* missingVulkanMemoryModel(const std::set<uint32_t>& capabilities, const ShaderCapabilityFeatures& features) {
+		if (capabilities.count(SpirvCapability::VulkanMemoryModel) && !features.vulkanMemoryModel) return "vulkanMemoryModel";
+		if (capabilities.count(SpirvCapability::VulkanMemoryModelDeviceScope) && !features.vulkanMemoryModelDeviceScope) {
+			return "vulkanMemoryModelDeviceScope";
+		}
+		return nullptr;
+	}
 
 	// Returns human-readable descriptions of capabilities declared by a SPIR-V module that are
 	// unconditionally unsupported by the device.
