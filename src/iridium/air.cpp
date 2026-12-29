@@ -6372,6 +6372,19 @@ static Iridium::SPIRV::ResultID encodeSaturatingAddSub(Iridium::SPIRV::Builder& 
 	auto boolType = vector ? builder.declareType(Type(Type::VectorTag {}, info.entryCount, boolScalar)) : boolScalar;
 	auto zero = integerConstantOfType(builder, type, 0);
 	auto value = builder.encodeArithBinop(subtract ? Opcode::ISub : Opcode::IAdd, type, lhs, rhs);
+	if (!isSigned && width == 64) {
+		// NVIDIA's driver (seen with 620.73) recognizes "compare, then select the limit" on 64-bit operands as its
+		// saturating instruction and then drops the high half of a result that needs no saturation. The carry or
+		// borrow out of the top bit is therefore computed with bit operations.
+		auto all = integerConstantOfType(builder, type, -1);
+		auto binary = [&](Opcode opcode, ResultID a, ResultID b) { return builder.encodeArithBinop(opcode, type, a, b); };
+		auto first = subtract ? binary(Opcode::BitwiseXor, lhs, all) : lhs;
+		auto second = subtract ? value : binary(Opcode::BitwiseXor, value, all);
+		auto carry = binary(Opcode::BitwiseOr, binary(Opcode::BitwiseAnd, first, rhs),
+			binary(Opcode::BitwiseAnd, binary(Opcode::BitwiseOr, first, rhs), second));
+		auto mask = binary(Opcode::ISub, zero, binary(Opcode::ShiftRightLogical, carry, integerConstantOfType(builder, type, 63)));
+		return subtract ? binary(Opcode::BitwiseAnd, value, binary(Opcode::BitwiseXor, mask, all)) : binary(Opcode::BitwiseOr, value, mask);
+	}
 	if (!isSigned) {
 		// the subtrahend is the larger, or the sum wrapped around (it is less than an operand)
 		if (subtract) {
