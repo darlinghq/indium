@@ -38,7 +38,7 @@ namespace {
 		{ Capability::GroupNonUniform, VK_SUBGROUP_FEATURE_BASIC_BIT, "VK_SUBGROUP_FEATURE_BASIC_BIT" },
 	};
 
-	const char* missingModuleFeature(const Indium::SpirvScan& scan, const Indium::ShaderCapabilityFeatures& features) {
+	std::string missingModuleFeature(const Indium::SpirvScan& scan, const Indium::ShaderCapabilityFeatures& features) {
 		using namespace Indium;
 		const auto& capabilities = scan.capabilities;
 		if (auto missing = missingVulkanMemoryModel(capabilities, features)) return missing;
@@ -55,7 +55,14 @@ namespace {
 				return subgroup.name;
 			}
 		}
-		return nullptr;
+		// Check the integer buffer capabilities before loading the module. Other optional
+		// capabilities can have their own pipeline-specific error paths.
+		std::set<uint32_t> bufferCapabilities;
+		for (auto capability: { SpirvCapability::Int8, SpirvCapability::Int64, SpirvCapability::StorageBuffer8BitAccess }) {
+			if (capabilities.count(capability)) bufferCapabilities.insert(capability);
+		}
+		auto missing = missingShaderCapabilities(bufferCapabilities, features);
+		return missing.empty() ? std::string{} : std::move(missing.front());
 	}
 
 	// OpImageQueryLod requires ImageQuery. Most libraries need no LOD rewrite.
@@ -376,10 +383,8 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 		_capabilities = scanned->capabilities;
 		recordShaderFeatures(*scanned);
 		// Retain the function metadata so pipeline creation can report the missing feature.
-		if (const auto* feature = missingModuleFeature(*scanned, features)) {
-			_missingModuleFeature = feature;
-			return;
-		}
+		_missingModuleFeature = missingModuleFeature(*scanned, features);
+		if (!_missingModuleFeature.empty()) return;
 	}
 
 	// which sampler bindings each function compares through (FunctionInfo::comparisonSamplerBindings)
@@ -454,7 +459,7 @@ Indium::PrivateLibrary::PrivateLibrary(std::shared_ptr<PrivateDevice> device, co
 		if (!entryScan) continue;
 		module.capabilities = entryScan->capabilities;
 		recordShaderFeatures(*entryScan);
-		if (const auto* feature = missingModuleFeature(*entryScan, features)) module.missingFeature = feature;
+		module.missingFeature = missingModuleFeature(*entryScan, features);
 		auto& function = _functionInfos.at(name);
 		if (std::any_of(function.bindings.begin(), function.bindings.end(), [](const auto& binding) {
 			return binding.type == BindingType::Sampler;

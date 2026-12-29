@@ -7,6 +7,7 @@
 #include <vulkan/vulkan.h>
 
 #include <indium/device.hpp>
+#include <indium/library.private.hpp>
 #include <indium/types.private.hpp>
 #include <indium/extended-range-kernel.private.hpp>
 #include <indium/timestamp-convert-kernel.private.hpp>
@@ -589,6 +590,7 @@ namespace Indium {
 
 		bool pullInterpolationUsesCenterW() const { return _pullInterpolationUsesCenterW; }
 		const ShaderCapabilityFeatures& shaderCapabilityFeatures() const { return _shaderCapabilityFeatures; }
+		bool supportsFloat32Preservation() const { return (_signedZeroInfNanPreserve & SignedZeroInfNanPreserve32) != 0; }
 
 	private:
 		// Kept after every other member: QuartzCore uses this class through pointers only, so
