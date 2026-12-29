@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <iridium/spirv.hpp>
+#include <iridium/translation-budget.hpp>
 #include <optional>
 #include <functional>
 #include <stdexcept>
@@ -104,6 +105,7 @@ Iridium::SPIRV::Builder::InstructionState Iridium::SPIRV::Builder::beginInstruct
 
 void Iridium::SPIRV::Builder::endInstruction(InstructionState&& state) {
 	auto curr = state.writer->offset();
+	TranslationBudget::currentInstruction("SPIR-V emission", curr - state.position);
 	state.writer->seek(state.position);
 	encodeInstructionHeader(*state.writer, (curr - state.position) / sizeof(uint32_t), state.opcode);
 	state.writer->seek(curr);
@@ -115,6 +117,7 @@ Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::declareType(const Type& type) 
 	if (it != _typeIDs.end()) {
 		return it->second;
 	}
+	TranslationBudget::currentType("SPIR-V type declaration");
 
 	Type typeCopy = type;
 
@@ -1341,6 +1344,7 @@ void* Iridium::SPIRV::Builder::finalize(size_t& outputSize) {
 
 	// return final output size and extracted buffer
 	outputSize = _writer.size();
+	TranslationBudget::currentOutput(outputSize, "SPIR-V output");
 	return _writer.extractBuffer();
 };
 

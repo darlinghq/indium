@@ -14,6 +14,22 @@ namespace Iridium {
 	bool init();
 	void finit();
 
+	/**
+	 * Limits that stop the translation of a broken or hostile library. The counts apply to each function on its own
+	 * (parsing and lowering each get them afresh); the input size, the function table and the size of the module
+	 * made apply to the whole library. `totalBytes` is a running total of the sizes of the buffers and instructions
+	 * made, not the memory in use.
+	 */
+	struct TranslationLimits {
+		uint64_t steps = UINT64_C(1000000000);
+		uint64_t nestingDepth = UINT64_C(65536);
+		uint64_t types = UINT64_C(4000000);
+		uint64_t instructions = UINT64_C(16000000);
+		uint64_t totalBytes = UINT64_C(2147483648);
+		uint64_t outputBytes = UINT64_C(536870912);
+		const uint32_t* cancelFlag = nullptr;
+	};
+
 	enum class FunctionType {
 		Vertex = 1,
 		Fragment = 2,
@@ -340,7 +356,10 @@ namespace Iridium {
 	/**
 	 * @returns A pointer allocated with `malloc`, or `nullptr` if translation failed, with the reason in `errorMessage`.
 	 */
-	void* translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo, std::string* errorMessage = nullptr);
+	void* translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo,
+		std::string* errorMessage = nullptr);
+	void* translate(const void* inputData, size_t inputSize, size_t& outputSize, OutputInfo& outputInfo,
+		std::string* errorMessage, const TranslationLimits* limits);
 
 	/** A visible function a pipeline links: the function `name` of the library in `libraryData`. */
 	struct LinkedFunction {
@@ -359,5 +378,10 @@ namespace Iridium {
 	 *
 	 * @returns A pointer allocated with `malloc`, or `nullptr` if translation failed, with the reason in `errorMessage`.
 	 */
-	void* translateLinked(const void* inputData, size_t inputSize, const std::string& entry, const std::vector<LinkedFunction>& linked, size_t& outputSize, OutputInfo& outputInfo, std::string* errorMessage = nullptr);
+	void* translateLinked(const void* inputData, size_t inputSize, const std::string& entry,
+		const std::vector<LinkedFunction>& linked, size_t& outputSize, OutputInfo& outputInfo,
+		std::string* errorMessage = nullptr);
+	void* translateLinked(const void* inputData, size_t inputSize, const std::string& entry,
+		const std::vector<LinkedFunction>& linked, size_t& outputSize, OutputInfo& outputInfo,
+		std::string* errorMessage, const TranslationLimits* limits);
 };

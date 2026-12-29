@@ -202,6 +202,9 @@ namespace Iridium {
 			_macro(LLVMParseBitcodeInContext2) \
 			_macro(LLVMContextCreate) \
 			_macro(LLVMContextDispose) \
+			_macro(LLVMContextSetDiagnosticHandler) \
+			_macro(LLVMGetDiagInfoDescription) \
+			_macro(LLVMGetDiagInfoSeverity) \
 			_macro(LLVMPrintModuleToString) \
 			_macro(LLVMRunPasses) \
 			_macro(LLVMSetTarget) \

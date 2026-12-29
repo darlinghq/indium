@@ -115,6 +115,9 @@ for correctness: anything that fails validation is deleted and made again.
 `confstr(_CS_DARWIN_USER_CACHE_DIR)`, on Darwin, so inside a Darling prefix the
 cache lives in that prefix).
 
+Known differences in numerical and rasterization precision are collected in
+[docs/precision.md](docs/precision.md).
+
 The translator id is libiridium's own (`Iridium::translatorId()`): a SHA-256 made
 at build time of Iridium's sources and headers, the LLVM it was built against
 and the compiler flags, then the version of the libLLVM it loaded; libindium

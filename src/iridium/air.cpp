@@ -6,6 +6,7 @@
 #include <iridium/air.hpp>
 #include <iridium/bits.hpp>
 #include <iridium/spirv.hpp>
+#include <iridium/translation-budget.hpp>
 #include <iridium/dynamic-llvm.hpp>
 
 #include <llvm-c/BitReader.h>
@@ -17,6 +18,35 @@
 #include <numeric>
 
 namespace DynamicLLVM = Iridium::DynamicLLVM;
+
+// The last error LLVM reported on this thread.
+static thread_local std::string llvmDiagnostic;
+
+// Without a handler of our own LLVM prints an error, such as one about broken bitcode, and ends the process.
+static void keepLLVMDiagnostic(LLVMDiagnosticInfoRef info, void*) {
+	if (DynamicLLVM::LLVMGetDiagInfoSeverity(info) != LLVMDSError) {
+		return;
+	}
+	if (auto description = DynamicLLVM::LLVMGetDiagInfoDescription(info)) {
+		llvmDiagnostic = description;
+		DynamicLLVM::LLVMDisposeMessage(description);
+	}
+}
+
+static void meterModule(LLVMModuleRef module) {
+	for (auto function = DynamicLLVM::LLVMGetFirstFunction(module); function;
+		function = DynamicLLVM::LLVMGetNextFunction(function)) {
+		Iridium::TranslationBudget::currentStep("AIR function table");
+		for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block;
+			block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+			Iridium::TranslationBudget::currentStep("AIR control flow");
+			for (auto instruction = DynamicLLVM::LLVMGetFirstInstruction(block); instruction;
+				instruction = DynamicLLVM::LLVMGetNextInstruction(instruction)) {
+				Iridium::TranslationBudget::currentInstruction("AIR instructions", sizeof(void*));
+			}
+		}
+	}
+}
 
 // Whether `function` is a function the module declares as an undefined weak symbol (extern_weak), such as one that AIR
 // places in its air.externally_defined section for a runtime to provide.
@@ -216,6 +246,7 @@ struct CallGraphWalk {
 	}
 
 	uint64_t visit(LLVMValueRef function, unsigned depth) {
+		Iridium::TranslationBudget::Nesting budgetNesting("AIR call graph");
 		if (depth > maxCallDepth) {
 			throw std::runtime_error("Calls are nested too deeply (function " + nameOf(function) + ")");
 		}
@@ -1052,6 +1083,7 @@ class FunctionPointerResolver {
 		if (failed) {
 			throw std::runtime_error("Failed to parse the bitcode of function " + name);
 		}
+		meterModule(other);
 		// the linker takes the other module over, whether it succeeds or not
 		if (DynamicLLVM::LLVMLinkModules2(_module, other)) {
 			throw std::runtime_error("Failed to link function " + name + " into the module of the function that calls it");
@@ -2025,9 +2057,11 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 	_name(name),
 	_type(type)
 {
+	TranslationBudget::currentFunction();
 	if (bitcode == nullptr || bitcodeSize < 16) {
 		throw std::runtime_error("Bitcode buffer too small");
 	}
+	TranslationBudget::currentBytes(bitcodeSize, "LLVM bitcode buffer");
 	const uint8_t* bc = reinterpret_cast<const uint8_t*>(bitcode);
 	bool has_bc_magic = (bc[0] == 'B' && bc[1] == 'C' && bc[2] == 0xc0 && bc[3] == 0xde);
 	bool has_wrapper_magic = (bc[0] == 0xde && bc[1] == 0xc0 && bc[2] == 0x17 && bc[3] == 0x0b);
@@ -2043,11 +2077,14 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 	}
 
 	_context = LLVMSupport::Context(DynamicLLVM::LLVMContextCreate(), DynamicLLVM::LLVMContextDispose);
+	DynamicLLVM::LLVMContextSetDiagnosticHandler(_context.get(), keepLLVMDiagnostic, nullptr);
+	llvmDiagnostic.clear();
 	if (DynamicLLVM::LLVMParseBitcodeInContext2(_context.get(), _bitcodeBuffer.get(), &moduleRef)) {
-		throw std::runtime_error("Failed to parse LLVM bitcode");
+		throw std::runtime_error("Failed to parse LLVM bitcode: " + llvmDiagnostic);
 	}
 
 	_module = LLVMSupport::Module(moduleRef, DynamicLLVM::LLVMDisposeModule);
+	meterModule(moduleRef);
 
 	// The library's visible functions that the module calls are linked into it (see FunctionPointerResolver), and
 	// helper functions called by the kernel are expanded into it (see prepareCallsForInlining).
@@ -8131,6 +8168,7 @@ static std::vector<BlockSet> solveBlockSets(size_t blockCount, const BlockSet& u
 }
 
 void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& outputInfo) {
+	TranslationBudget::currentFunction();
 	// the binding (an index into funcInfo.bindings) of each variable that is a texture argument
 	std::unordered_map<SPIRV::ResultID, size_t> textureBindingOfVariable;
 	//auto tmp = DynamicLLVM::LLVMPrintModuleToString(_module.get());
@@ -10322,6 +10360,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		}
 
 		for (LLVMValueRef inst: blockInstructions) {
+			TranslationBudget::currentStep("AIR lowering");
 			if (blockTerminated) {
 				break;
 			}
@@ -11653,6 +11692,9 @@ void readDynamicInfo(Iridium::ByteReader reader, Iridium::LibraryInfo& info) {
 MetalLibraryContents readMetalLibrary(const void* data, size_t size) {
 	using namespace Iridium;
 	using Iridium::AIR::Function;
+	if (!data) {
+		throw std::runtime_error("Metal library data is null");
+	}
 	ByteReader reader(data, size);
 
 	// the header has a minimum length of 88 bytes
@@ -11683,56 +11725,100 @@ MetalLibraryContents readMetalLibrary(const void* data, size_t size) {
 	auto bcOffset = reader.readIntegerLE<uint64_t>();
 	auto bcSize = reader.readIntegerLE<uint64_t>();
 
-	reader.seek(funcListOffset);
+	// Bytes after the size the header gives are allowed: padding, or the rest of the file this is a slice of.
+	if (fileSize > size) {
+		throw std::runtime_error("Metal library is shorter than the size in its header");
+	}
+	auto checkedRange = [fileSize](uint64_t offset, uint64_t length, const char* what) {
+		if (offset > fileSize || length > fileSize - offset) {
+			throw std::runtime_error(std::string("Metal library ") + what + " range is outside the file");
+		}
+	};
+	if (funcListSize > UINT64_MAX - sizeof(uint32_t)) {
+		throw std::runtime_error("Metal library function list size overflows");
+	}
+	const uint64_t functionRegionSize = funcListSize + sizeof(uint32_t);
+	checkedRange(funcListOffset, functionRegionSize, "function list");
+	checkedRange(pubMetaOffset, pubMetaSize, "public metadata");
+	checkedRange(privMetaOffset, privMetaSize, "private metadata");
+	checkedRange(bcOffset, bcSize, "bitcode");
+	ByteReader functions(static_cast<const char*>(data) + static_cast<size_t>(funcListOffset),
+		static_cast<size_t>(functionRegionSize));
 
-	auto funcEntryCount = reader.readIntegerLE<uint32_t>();
+	auto funcEntryCount = functions.readIntegerLE<uint32_t>();
+	TranslationBudget::currentBytes(uint64_t(funcEntryCount) * sizeof(FunctionListEntry),
+		"Metal library function table");
 
 	MetalLibraryContents contents;
 	contents.info.dynamic = libType == 2;
 
 	for (size_t i = 0; i < funcEntryCount; ++i) {
-		auto tagGroupSize = reader.readIntegerLE<uint32_t>();
+		TranslationBudget::currentStep("Metal library function table");
+		auto tagGroupSize = functions.readIntegerLE<uint32_t>();
 		// for some reason, the tag group size includes the size itself, but tag sizes do *not* include the tag headers
-		auto subreader = reader.subrange(tagGroupSize - 4);
+		if (tagGroupSize < sizeof(uint32_t)) {
+			throw std::runtime_error("Metal library function tag group is smaller than its header");
+		}
+		auto subreader = functions.subrange(tagGroupSize - sizeof(uint32_t));
 
 		Function::Type funcType = Function::Type::Unqualified;
 		std::string funcName;
 		const void* bitcode = nullptr;
 		size_t bitcodeSize = 0;
 		uint64_t funcBCOffset = 0;
+		bool hasBitcodeOffset = false;
+		bool ended = false;
 
-		while (true) {
+		while (subreader.remainingSize() >= 4) {
+			TranslationBudget::currentStep("Metal library function tags");
 			auto tagName = subreader.readString(4);
 
 			if (tagName == "ENDT") {
+				ended = true;
 				break;
 			}
 
 			auto tagSize = subreader.readIntegerLE<uint16_t>();
+			auto tag = subreader.subrange(tagSize);
 
 			if (tagName == "NAME") {
-				funcName = subreader.readVariableString();
+				funcName = tag.readVariableString();
 			} else if (tagName == "MDSZ") {
-				bitcodeSize = subreader.readIntegerLE<uint64_t>();
+				bitcodeSize = tag.readIntegerLE<uint64_t>();
 			} else if (tagName == "TYPE") {
-				funcType = static_cast<Function::Type>(subreader.readIntegerLE<uint8_t>());
+				funcType = static_cast<Function::Type>(tag.readIntegerLE<uint8_t>());
 			} else if (tagName == "OFFT") {
-				auto funcPubMetaOffset = subreader.readIntegerLE<uint64_t>();
-				auto funcPrivMetaOffset = subreader.readIntegerLE<uint64_t>();
-				funcBCOffset = subreader.readIntegerLE<uint64_t>();
-
-				bitcode = static_cast<const char*>(data) + bcOffset + funcBCOffset;
-			} else {
-				subreader.skip(tagSize);
+				auto funcPubMetaOffset = tag.readIntegerLE<uint64_t>();
+				auto funcPrivMetaOffset = tag.readIntegerLE<uint64_t>();
+				funcBCOffset = tag.readIntegerLE<uint64_t>();
+				(void)funcPubMetaOffset;
+				(void)funcPrivMetaOffset;
+				hasBitcodeOffset = true;
 			}
+		}
+		if (!ended) {
+			throw std::runtime_error("Metal library function tags have no terminator");
+		}
+		if (hasBitcodeOffset) {
+			if (funcBCOffset > bcSize) {
+				throw std::runtime_error("Metal library function bitcode offset is outside the bitcode section");
+			}
+			bitcode = static_cast<const char*>(data) + static_cast<size_t>(bcOffset + funcBCOffset);
+		}
+		if (bitcodeSize > bcSize - funcBCOffset) {
+			throw std::runtime_error("Metal library function bitcode size is outside the bitcode section");
 		}
 
 		if (bitcodeSize == 0 && bitcode != nullptr) {
 			const uint8_t* bc = reinterpret_cast<const uint8_t*>(bitcode);
 			if (funcBCOffset < bcSize && (bcSize - funcBCOffset) >= 20) {
 				if (bc[0] == 0xde && bc[1] == 0xc0 && bc[2] == 0x17 && bc[3] == 0x0b) {
-					uint32_t wrappedOffset = *reinterpret_cast<const uint32_t*>(bc + 8);
-					uint32_t wrappedSize = *reinterpret_cast<const uint32_t*>(bc + 12);
+					uint32_t wrappedOffset = Iridium::readIntegerLE<uint32_t>(bc + 8);
+					uint32_t wrappedSize = Iridium::readIntegerLE<uint32_t>(bc + 12);
+					if (wrappedOffset > bcSize - funcBCOffset
+						|| wrappedSize > bcSize - funcBCOffset - wrappedOffset) {
+						throw std::runtime_error("Metal library wrapped bitcode range is outside the bitcode section");
+					}
 					bitcodeSize = static_cast<size_t>(wrappedOffset) + static_cast<size_t>(wrappedSize);
 				}
 			}

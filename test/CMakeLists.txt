@@ -157,6 +157,19 @@ endforeach()
 find_program(SPIRV_DIS spirv-dis REQUIRED)
 find_program(SPIRV_VAL spirv-val REQUIRED)
 get_filename_component(INDIUM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+
+add_executable(indium-test-translation-limits translation-limits.cpp)
+target_link_libraries(indium-test-translation-limits PRIVATE iridium)
+set_target_properties(indium-test-translation-limits PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+add_test(NAME translation-limits
+	COMMAND indium-test-translation-limits
+		"${CMAKE_CURRENT_SOURCE_DIR}/basic-compute/add.metallib"
+		"${CMAKE_CURRENT_BINARY_DIR}/translation-limits.spv"
+		"${CMAKE_CURRENT_SOURCE_DIR}/atomics/atomics.metallib")
+add_test(NAME translation-limits-spirv-val
+	COMMAND "${SPIRV_VAL}" --target-env vulkan1.3 "${CMAKE_CURRENT_BINARY_DIR}/translation-limits.spv")
+set_tests_properties(translation-limits-spirv-val PROPERTIES DEPENDS translation-limits)
+
 function(add_iridium_check target source)
 	add_executable(${target} ${source} "${INDIUM_ROOT}/src/iridium/spirv.cpp" "${INDIUM_ROOT}/src/iridium/dynamic-llvm.cpp")
 	target_include_directories(${target} PRIVATE "${INDIUM_ROOT}/include" "${INDIUM_ROOT}/private-include" ${LLVM_INCLUDE_DIRS})
