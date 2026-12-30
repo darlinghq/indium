@@ -1,8 +1,9 @@
 // Copyright (C) 2026 Lubos Dolezel
 //
-// The order Indium offers devices in, on synthetic device lists: GPUs before anything else, the
-// discrete GPU first, the loader's order kept among devices of the same kind, and CPU rasterizers
-// only when there is no GPU.
+// The order Indium offers devices in, on synthetic device lists: a device that reports Metal's
+// safe-math float-controls widths (standardFloatControls) before one that does not, GPUs before
+// anything else within that, the discrete GPU first, the loader's order kept among devices tied
+// on both, and CPU rasterizers only when there is no GPU.
 
 #include <indium/device-order.private.hpp>
 
@@ -30,8 +31,9 @@ std::string join(const std::vector<size_t>& order) {
 	return result;
 }
 
-void expect(const char* what, const std::vector<VkPhysicalDeviceType>& types, const std::vector<size_t>& want) {
-	auto got = Indium::orderDevices(types);
+void expect(const char* what, const std::vector<VkPhysicalDeviceType>& types, const std::vector<size_t>& want,
+		const std::vector<bool>& standardFloatControls = {}) {
+	auto got = Indium::orderDevices(types, standardFloatControls);
 	bool ok = got == want;
 	std::printf("%s %s: [%s] (expected [%s])\n", ok ? "PASS" : "FAIL", what, join(got).c_str(), join(want).c_str());
 	failures += !ok;
@@ -51,6 +53,22 @@ int main() {
 	expect("all kinds", { cpu, other, virtualGPU, integrated, discrete }, { 4, 3, 2, 1 });
 	expect("an unknown device type is offered after the GPUs", { other, integrated }, { 1, 0 });
 	expect("an unknown device type without a GPU", { cpu, other }, { 0, 1 });
+
+	// standardFloatControls: a discrete GPU lacking Metal's safe-math float-controls widths (this
+	// issue's reproduction, #3) is ranked after an integrated GPU that has them.
+	expect("a capable integrated GPU is preferred over an incapable discrete one",
+		{ discrete, integrated }, { 1, 0 }, { false, true });
+	// With no device capable, capability is not a distinguishing factor; type rank decides as before.
+	expect("the discrete GPU still comes first when neither is capable",
+		{ integrated, discrete }, { 1, 0 }, { false, false });
+	// Within one type rank, loader order is kept among devices that tie on capability too.
+	expect("capability breaks ties ahead of loader order, within one type",
+		{ discrete, discrete }, { 1, 0 }, { false, true });
+	// An absent entry (standardFloatControls shorter than types) is treated as capable, so a vector
+	// too short to cover every device still behaves like the all-capable (type-only) case for the
+	// devices it doesn't cover.
+	expect("a short standardFloatControls vector treats the missing entries as capable",
+		{ discrete, integrated }, { 0, 1 }, { true });
 
 	return failures ? 1 : 0;
 }

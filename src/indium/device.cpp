@@ -448,9 +448,13 @@ void Indium::initGlobalDeviceList() {
 	std::vector<VkPhysicalDevice> physicalDevices;
 	uint32_t count = 0;
 
-	// The devices that meet Indium's requirements, and their types, in the loader's order.
+	// The devices that meet Indium's requirements, their types, and whether each reports both
+	// shaderSignedZeroInfNanPreserveFloat32 and ...Float16 (see device-order.private.hpp's
+	// orderDevices() doc comment for why this matters for default-device selection), in the
+	// loader's order.
 	std::vector<VkPhysicalDevice> accepted;
 	std::vector<VkPhysicalDeviceType> acceptedTypes;
+	std::vector<bool> acceptedStandardFloatControls;
 
 auto result = DynamicVK::vkEnumeratePhysicalDevices(globalInstance, &count, nullptr);
 		if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
@@ -508,11 +512,20 @@ auto result = DynamicVK::vkEnumeratePhysicalDevices(globalInstance, &count, null
 			continue;
 		}
 
+		VkPhysicalDeviceFloatControlsProperties floatControls {};
+		floatControls.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+		VkPhysicalDeviceProperties2 properties2 {};
+		properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+		properties2.pNext = &floatControls;
+		DynamicVK::vkGetPhysicalDeviceProperties2(device, &properties2);
+
 		accepted.push_back(device);
 		acceptedTypes.push_back(props.deviceType);
+		acceptedStandardFloatControls.push_back(floatControls.shaderSignedZeroInfNanPreserveFloat32
+			&& floatControls.shaderSignedZeroInfNanPreserveFloat16);
 	}
 
-	for (size_t index: orderDevices(acceptedTypes)) {
+	for (size_t index: orderDevices(acceptedTypes, acceptedStandardFloatControls)) {
 		// All clients, including shared_from_this(), use this control block.
 		// Release the instance after destruction even if weak device observers remain.
 		auto device = std::shared_ptr<PrivateDevice>(new PrivateDevice(accepted[index]),
