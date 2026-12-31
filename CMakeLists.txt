@@ -59,6 +59,7 @@ set(indium_sources
 	src/indium/compute-command-encoder.cpp
 	src/indium/compute-pipeline.cpp
 	src/indium/function-table.cpp
+	src/indium/function-stitching.cpp
 	src/indium/counter.cpp
 	src/indium/depth-stencil.cpp
 	src/indium/device.cpp
@@ -101,6 +102,7 @@ set(indium_sources
 set(iridium_sources
 	src/iridium/air.cpp
 	src/iridium/dynamic-llvm.cpp
+	src/iridium/function-stitching.cpp
 	src/iridium/iridium.cpp
 	src/iridium/spirv.cpp
 )

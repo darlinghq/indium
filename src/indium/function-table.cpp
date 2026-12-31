@@ -149,6 +149,12 @@ std::shared_ptr<Indium::Function> Indium::linkPipelineFunction(const std::shared
 	}
 	std::vector<Iridium::LinkedFunction> linkedFunctions;
 	for (const auto& candidate: functions) {
+		const auto& stitched = candidate->library()->stitchedAir();
+		auto bitcode = stitched.find(candidate->name());
+		if (bitcode != stitched.end()) {
+			linkedFunctions.push_back({ bitcode->second.data(), bitcode->second.size(), candidate->name(), false, true });
+			continue;
+		}
 		const auto& candidateAir = candidate->library()->air();
 		if (!candidateAir) {
 			throw std::invalid_argument("The linked function " + candidate->name() + " was not made from a Metal library");
@@ -195,7 +201,8 @@ void Indium::checkRenderLinkedFunctions(const std::shared_ptr<Function>& functio
 	}
 	auto functions = allLinked(linked);
 	for (const auto& candidate: functions) {
-		if (candidate->library() != privateFunction->library()) {
+		if (candidate->library() != privateFunction->library()
+			&& !candidate->library()->stitchedAir().count(candidate->name())) {
 			throw std::invalid_argument("The linked function " + candidate->name() + " is not in the library of the stage's function; a render pipeline links visible functions of that library only");
 		}
 	}
