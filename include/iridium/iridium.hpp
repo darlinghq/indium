@@ -452,6 +452,8 @@ namespace Iridium {
 		std::string name;
 		/** Dynamic-library exports are direct calls, not function-table candidates. */
 		bool dynamicExport = false;
+		/** A stitched graph is supplied as LLVM bitcode. */
+		bool stitchedBitcode = false;
 	};
 
 	/**

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <iridium/iridium.hpp>
+#include <iridium/function-stitching.hpp>
 
 #include <algorithm>
 #include <array>
@@ -434,6 +435,9 @@ public:
 		const std::shared_ptr<const std::vector<uint8_t>>& air() const { return _air; }
 		void setAir(std::shared_ptr<const std::vector<uint8_t>> air) { _air = std::move(air); }
 
+		const Iridium::StitchedAIR& stitchedAir() const { return _stitchedAir; }
+		void setStitchedAir(Iridium::StitchedAIR air) { _stitchedAir = std::move(air); }
+
 		/** The SPIR-V OpCapability operands declared by this library's module. */
 		const std::set<uint32_t>& capabilities(const std::string& entry) const;
 		const std::vector<uint32_t>& words(const std::string& entry) const;
@@ -457,6 +461,7 @@ public:
 		const char* missingShaderMemoryFeature(const std::string& entry) const;
 		std::map<std::pair<uint32_t, std::string>, VkSubgroupFeatureFlags> _subgroupOperations;
 		std::shared_ptr<const std::vector<uint8_t>> _air;
+		Iridium::StitchedAIR _stitchedAir;
 		Iridium::LibraryInfo _metalLibraryInfo;
 	};
 

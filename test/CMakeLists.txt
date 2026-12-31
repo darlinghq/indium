@@ -375,3 +375,5 @@ add_subdirectory(srgb-shader-write)
 add_subdirectory(resource-arrays)
 
 add_subdirectory(explicit-imageblock)
+
+add_subdirectory(function-stitching)

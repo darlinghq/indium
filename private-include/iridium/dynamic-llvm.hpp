@@ -1,6 +1,7 @@
 #pragma once
 
 #include <llvm-c/BitReader.h>
+#include <llvm-c/BitWriter.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/Error.h>
 #include <llvm-c/Linker.h>
@@ -205,6 +206,13 @@ namespace Iridium {
 			_macro(LLVMParseBitcode2) \
 			_macro(LLVMParseBitcodeInContext2) \
 			_macro(LLVMContextCreate) \
+			_macro(LLVMModuleCreateWithNameInContext) \
+			_macro(LLVMVoidTypeInContext) \
+			_macro(LLVMGetDataLayoutStr) \
+			_macro(LLVMSetDataLayout) \
+			_macro(LLVMWriteBitcodeToMemoryBuffer) \
+			_macro(LLVMGetBufferStart) \
+			_macro(LLVMGetBufferSize) \
 			_macro(LLVMContextDispose) \
 			_macro(LLVMContextSetDiagnosticHandler) \
 			_macro(LLVMGetDiagInfoDescription) \

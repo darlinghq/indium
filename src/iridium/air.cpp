@@ -4,6 +4,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <iridium/air.hpp>
+#include <iridium/function-stitching.private.hpp>
 #include <iridium/bits.hpp>
 #include <iridium/spirv.hpp>
 #include <iridium/translation-budget.hpp>
@@ -1130,6 +1131,8 @@ class FunctionPointerResolver {
 			}
 			auto definition = DynamicLLVM::LLVMGetNamedFunction(_module, name.c_str());
 			if (definition && definition != declaration && !DynamicLLVM::LLVMIsDeclaration(definition)) {
+				if (DynamicLLVM::LLVMGlobalGetValueType(declaration) != DynamicLLVM::LLVMGlobalGetValueType(definition))
+					throw std::invalid_argument("The linked definition of " + name + " has a different function type");
 				DynamicLLVM::LLVMReplaceAllUsesWith(declaration, definition);
 				DynamicLLVM::LLVMDeleteFunction(declaration);
 				continue;
@@ -1263,6 +1266,9 @@ class FunctionPointerResolver {
 			}
 			if (opcode == LLVMIntToPtr && DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(value, 0)) == int64Type) {
 				return DynamicLLVM::LLVMGetOperand(value, 0);
+			}
+			if (opcode == LLVMBitCast && DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(value, 0)) == DynamicLLVM::LLVMTypeOf(value)) {
+				return addressOf(builder, DynamicLLVM::LLVMGetOperand(value, 0), depth + 1);
 			}
 			if (opcode == LLVMSelect) {
 				auto builder2 = DynamicLLVM::LLVMCreateBuilderInContext(_context);
@@ -1487,6 +1493,41 @@ class FunctionPointerResolver {
 		DynamicLLVM::LLVMDisposeBuilder(builder);
 	}
 
+	void lowerTableLookups() {
+		// QUIRK: AIR reads a visible function table entry through an intrinsic taking the table and an unsigned index.
+		// Evidence: stitch-3.0.metallib and stitch-3.2.metallib. Test: function-stitching.
+		auto intrinsic = DynamicLLVM::LLVMGetNamedFunction(_module, "air.get_function_pointer_visible_function_table");
+		if (!intrinsic || !DynamicLLVM::LLVMIsDeclaration(intrinsic)) return;
+
+		std::unique_ptr<LLVMOpaqueBuilder, void(*)(LLVMBuilderRef)> builder(DynamicLLVM::LLVMCreateBuilderInContext(_context),
+			[](LLVMBuilderRef value) { DynamicLLVM::LLVMDisposeBuilder(value); });
+		auto addressType = DynamicLLVM::LLVMInt64TypeInContext(_context);
+		while (auto use = DynamicLLVM::LLVMGetFirstUse(intrinsic)) {
+			auto call = DynamicLLVM::LLVMGetUser(use);
+			if (DynamicLLVM::LLVMGetValueKind(call) != LLVMInstructionValueKind
+				|| DynamicLLVM::LLVMGetInstructionOpcode(call) != LLVMCall
+				|| DynamicLLVM::LLVMGetCalledValue(call) != intrinsic || DynamicLLVM::LLVMGetNumArgOperands(call) != 2)
+				throw std::invalid_argument("Invalid visible function table lookup");
+			auto table = DynamicLLVM::LLVMGetOperand(call, 0);
+			auto index = DynamicLLVM::LLVMGetOperand(call, 1);
+			auto tableType = DynamicLLVM::LLVMTypeOf(table);
+			auto indexType = DynamicLLVM::LLVMTypeOf(index);
+			auto resultType = DynamicLLVM::LLVMTypeOf(call);
+			if (DynamicLLVM::LLVMGetTypeKind(tableType) != LLVMPointerTypeKind || DynamicLLVM::LLVMGetPointerAddressSpace(tableType) != 1
+				|| DynamicLLVM::LLVMGetTypeKind(indexType) != LLVMIntegerTypeKind || DynamicLLVM::LLVMGetIntTypeWidth(indexType) != 32
+				|| DynamicLLVM::LLVMGetTypeKind(resultType) != LLVMPointerTypeKind || DynamicLLVM::LLVMGetPointerAddressSpace(resultType) != 0)
+				throw std::invalid_argument("Invalid types in visible function table lookup");
+			DynamicLLVM::LLVMPositionBuilderBefore(builder.get(), call);
+			auto offset = DynamicLLVM::LLVMBuildZExt(builder.get(), index, addressType, "");
+			auto slot = DynamicLLVM::LLVMBuildGEP2(builder.get(), addressType, table, &offset, 1, "");
+			auto number = DynamicLLVM::LLVMBuildLoad2(builder.get(), addressType, slot, "");
+			DynamicLLVM::LLVMSetAlignment(number, 8);
+			auto pointer = DynamicLLVM::LLVMBuildIntToPtr(builder.get(), number, resultType, "");
+			DynamicLLVM::LLVMReplaceAllUsesWith(call, pointer);
+			DynamicLLVM::LLVMInstructionEraseFromParent(call);
+		}
+	}
+
 	void dispatchIndirectCalls() {
 		std::vector<LLVMValueRef> calls;
 		for (auto function = DynamicLLVM::LLVMGetFirstFunction(_module); function; function = DynamicLLVM::LLVMGetNextFunction(function)) {
@@ -1530,12 +1571,14 @@ class FunctionPointerResolver {
 			return;
 		}
 		auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(value);
-		if (opcode != LLVMLoad && opcode != LLVMSelect && opcode != LLVMIntToPtr) {
+		if (opcode != LLVMLoad && opcode != LLVMSelect && opcode != LLVMIntToPtr && opcode != LLVMBitCast) {
 			return;
 		}
 		std::vector<LLVMValueRef> operands;
 		if (opcode == LLVMSelect) {
 			operands = { DynamicLLVM::LLVMGetOperand(value, 1), DynamicLLVM::LLVMGetOperand(value, 2) };
+		} else if (opcode == LLVMBitCast) {
+			operands = { DynamicLLVM::LLVMGetOperand(value, 0) };
 		}
 		DynamicLLVM::LLVMInstructionEraseFromParent(value);
 		for (auto operand: operands) {
@@ -1580,6 +1623,7 @@ public:
 	bool throughAddresses = false;
 
 	void run() {
+		lowerTableLookups();
 		throughAddresses = callsThroughAddresses();
 		missing = link(throughAddresses);
 		replaceAddressUses();
@@ -9437,6 +9481,10 @@ void Iridium::AIR::Function::bindProgramScopeResources() {
 	_function = replacement;
 }
 
+static bool isBufferBindingKind(std::string_view kind) {
+	return kind == "air.buffer" || kind == "air.indirect_buffer" || kind == "air.visible_function_table";
+}
+
 // The reflection information for a buffer, texture, sampler or vertex input parameter; other parameters
 // (fragment stage inputs and built-ins) have none.
 static std::optional<Iridium::ArgumentInfo> airArgumentInfo(LLVMValueRef parameterOperand) {
@@ -9448,7 +9496,7 @@ static std::optional<Iridium::ArgumentInfo> airArgumentInfo(LLVMValueRef paramet
 	Iridium::ArgumentInfo argument;
 	auto kind = llvmMDStringToStringView(info[1]);
 	// an argument buffer (air.indirect_buffer) is a buffer whose memory the function reads, see analyze()
-	if (kind == "air.buffer" || kind == "air.indirect_buffer") {
+	if (isBufferBindingKind(kind)) {
 		argument.type = Iridium::BindingType::Buffer;
 	} else if (kind == "air.texture") {
 		argument.type = Iridium::BindingType::Texture;
@@ -10759,7 +10807,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 		// An argument buffer (air.indirect_buffer) is passed like any other buffer, by its address: the function
 		// reads its members from memory. Constants are inline, a pointer member is an address, and a texture or
 		// sampler member holds the resource's ID, which names it in the resource heap (see heapTexturePointer).
-		if ((kind == "air.buffer" || kind == "air.indirect_buffer") && !isThreadgroupArgument(i)) {
+		if (isBufferBindingKind(kind) && !isThreadgroupArgument(i)) {
 			++bufferCount;
 		}
 	}
@@ -10779,7 +10827,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			auto kind = airParameterKind(parameterInfo);
 
-			if ((kind == "air.buffer" || kind == "air.indirect_buffer") && !isThreadgroupArgument(i)) {
+			if (isBufferBindingKind(kind) && !isThreadgroupArgument(i)) {
 				auto typeNameNode = findAIMDValue(parameterOperand, "air.arg_type_name");
 				if (!typeNameNode) {
 					throw ImpossibleResultID(std::string(kind) + " descriptor has no air.arg_type_name");
@@ -11071,7 +11119,7 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			_parameterIDs.push_back(value);
 			builder.associateExistingResultID(value, llparamVal);
 			builder.setResultType(value, type);
-		} else if (kind == "air.buffer" || kind == "air.indirect_buffer") {
+		} else if (isBufferBindingKind(kind)) {
 			// find the location index info
 			size_t infoIdx = 0;
 			for (; infoIdx < parameterInfo.size(); ++infoIdx) {
@@ -14511,6 +14559,14 @@ bool Iridium::inspect(const void* inputData, size_t inputSize, LibraryInfo& info
 	}
 }
 
+Iridium::AIR::LinkableFunction Iridium::AIR::stitchableBitcode(const LinkedFunction& function) {
+	for (const auto& entry: readFunctionList(function.libraryData, function.librarySize)) {
+		if (entry.name == function.name && entry.type == Function::Type::Visible && entry.bitcode && entry.bitcodeSize)
+			return { static_cast<uint8_t>(entry.type), entry.bitcode, entry.bitcodeSize };
+	}
+	throw std::invalid_argument("No visible AIR function named " + function.name);
+}
+
 // Graphics, mesh and kernel functions are entry points. The others (visible functions, among them) are linked
 // into the entry functions that call them, so they are known before any entry function is made.
 Iridium::AIR::Library::Library(const void* data, size_t size, const std::string* entryName) {
@@ -14549,6 +14605,11 @@ Iridium::AIR::Library::Library(const void* data, size_t size, const std::string&
 	// a linked function takes the place of a function of the library of the same name
 	std::unordered_map<const void*, std::vector<FunctionListEntry>> libraries;
 	for (auto& function: linked) {
+		if (function.stitchedBitcode) {
+			_link.linkable[function.name] = { static_cast<uint8_t>(Function::Type::Visible), function.libraryData, function.librarySize };
+			_candidates.insert(function.name);
+			continue;
+		}
 		auto [it, inserted] = libraries.try_emplace(function.libraryData);
 		if (inserted) {
 			it->second = readFunctionList(function.libraryData, function.librarySize);
