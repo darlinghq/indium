@@ -338,6 +338,7 @@ namespace {
 
 			functionInfo.readsStageInRegion = info.readsStageInRegion;
 			functionInfo.gridSizeSpecializationIDs = info.gridSizeSpecializationIDs;
+			functionInfo.numSamplesSpecializationID = info.numSamplesSpecializationID;
 			functionInfo.staticThreadgroupMemoryLength = info.staticThreadgroupMemoryLength;
 			if (const auto& flags = info.textureFlags) {
 				functionInfo.textureFlags = Indium::FunctionReflection::TextureFlags { flags->pushConstantOffset, flags->pushConstantSize, flags->nullMaskOffset, flags->srgbWriteMaskOffset };
