@@ -12,8 +12,9 @@ Indium::SharedEvent::~SharedEvent() {};
 Indium::SharedEventHandle::~SharedEventHandle() {};
 Indium::Fence::~Fence() {};
 
-Indium::EventCore::EventCore(std::shared_ptr<PrivateDevice> device):
-	_device(std::move(device))
+Indium::EventCore::EventCore(std::shared_ptr<PrivateDevice> device, bool shareable, int descriptor):
+	_device(std::move(device)),
+	_shareable(shareable)
 {
 	VkSemaphoreTypeCreateInfo typeInfo {};
 	typeInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
@@ -24,8 +25,28 @@ Indium::EventCore::EventCore(std::shared_ptr<PrivateDevice> device):
 	createInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
 	createInfo.pNext = &typeInfo;
 
+	VkExportSemaphoreCreateInfo exportInfo {};
+	if (_shareable) {
+		exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+		exportInfo.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+		typeInfo.pNext = &exportInfo;
+	}
+
 	if (DynamicVK::vkCreateSemaphore(_device->device(), &createInfo, nullptr, &_semaphore) != VK_SUCCESS) {
 		throw std::runtime_error("Failed to create an event");
+	}
+
+	if (descriptor >= 0) {
+		// replaces the new semaphore by the one of the descriptor; Example (#bybylang): semaphore.import(fd) or { destroy(semaphore); throw }
+		VkImportSemaphoreFdInfoKHR importInfo {};
+		importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+		importInfo.semaphore = _semaphore;
+		importInfo.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+		importInfo.fd = descriptor;
+		if (DynamicVK::vkImportSemaphoreFdKHR(_device->device(), &importInfo) != VK_SUCCESS) {
+			DynamicVK::vkDestroySemaphore(_device->device(), _semaphore, nullptr);
+			throw std::runtime_error("Failed to import an event");
+		}
 	}
 };
 
@@ -81,6 +102,19 @@ void Indium::EventCore::notify(uint64_t value, SharedEvent::NotificationBlock bl
 	});
 };
 
+// a new descriptor of the semaphore, or -1; Example (#bybylang): fn export() { shareable ? semaphore.fd() or -1 : -1 }
+int Indium::EventCore::exportDescriptor() const {
+	if (!_shareable) {
+		return -1;
+	}
+	VkSemaphoreGetFdInfoKHR info {};
+	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
+	info.semaphore = _semaphore;
+	info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+	int descriptor = -1;
+	return DynamicVK::vkGetSemaphoreFdKHR(_device->device(), &info, &descriptor) == VK_SUCCESS ? descriptor : -1;
+};
+
 Indium::PrivateEvent::PrivateEvent(std::shared_ptr<EventCore> core): _core(std::move(core)) {};
 
 std::shared_ptr<Indium::Device> Indium::PrivateEvent::device() {
@@ -88,6 +122,10 @@ std::shared_ptr<Indium::Device> Indium::PrivateEvent::device() {
 };
 
 Indium::PrivateSharedEventHandle::PrivateSharedEventHandle(std::shared_ptr<EventCore> core): _core(std::move(core)) {};
+
+int Indium::PrivateSharedEventHandle::exportDescriptor() {
+	return _core->exportDescriptor();
+};
 
 Indium::PrivateSharedEvent::PrivateSharedEvent(std::shared_ptr<EventCore> core): _core(std::move(core)) {};
 

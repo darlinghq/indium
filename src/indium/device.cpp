@@ -47,6 +47,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include <unistd.h>
+
 namespace {
 	/**
 	 * One of the fields of an EmbeddedSamplerDescriptor that holds an
@@ -2749,7 +2751,7 @@ std::shared_ptr<Indium::Event> Indium::PrivateDevice::newEvent() {
 
 std::shared_ptr<Indium::SharedEvent> Indium::PrivateDevice::newSharedEvent() {
 	ensureLogicalDevice();
-	return std::make_shared<PrivateSharedEvent>(std::make_shared<EventCore>(shared_from_this()));
+	return std::make_shared<PrivateSharedEvent>(std::make_shared<EventCore>(shared_from_this(), supportsEventSharing()));
 };
 
 std::shared_ptr<Indium::SharedEvent> Indium::PrivateDevice::newSharedEvent(const std::shared_ptr<SharedEventHandle>& handle) {
@@ -2758,6 +2760,43 @@ std::shared_ptr<Indium::SharedEvent> Indium::PrivateDevice::newSharedEvent(const
 		return nullptr;
 	}
 	return std::make_shared<PrivateSharedEvent>(privateHandle->core());
+};
+
+// imports the event of a descriptor and closes it when that fails; Example (#bybylang): fn import(fd) { if can_share { try { return Event(fd) } }; close(fd); nil }
+std::shared_ptr<Indium::SharedEvent> Indium::PrivateDevice::newSharedEventWithDescriptor(int descriptor) {
+	if (descriptor < 0) {
+		return nullptr;
+	}
+	if (supportsEventSharing()) {
+		ensureLogicalDevice();
+		try {
+			return std::make_shared<PrivateSharedEvent>(std::make_shared<EventCore>(shared_from_this(), true, descriptor));
+		} catch (const std::runtime_error&) {
+			// not a semaphore of this GPU and driver
+		}
+	}
+	close(descriptor);
+	return nullptr;
+};
+
+// asks Vulkan whether timeline semaphores go both out and in as descriptors; Example (#bybylang): fn can_share() { p = query(Timeline, OpaqueFd); p has Exportable and p has Importable }
+bool Indium::PrivateDevice::supportsEventSharing() const {
+	if (!(_features & Feature::ExternalSemaphoreFD) || !DynamicVK::vkGetPhysicalDeviceExternalSemaphoreProperties.isAvailable()) {
+		return false;
+	}
+
+	VkSemaphoreTypeCreateInfo typeInfo {};
+	typeInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+	typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+	VkPhysicalDeviceExternalSemaphoreInfo info {};
+	info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO;
+	info.pNext = &typeInfo;
+	info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+	VkExternalSemaphoreProperties properties {};
+	properties.sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
+	DynamicVK::vkGetPhysicalDeviceExternalSemaphoreProperties(physicalDevice(), &info, &properties);
+	const auto both = VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT | VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+	return (properties.externalSemaphoreFeatures & both) == both;
 };
 
 std::shared_ptr<Indium::Fence> Indium::PrivateDevice::newFence() {

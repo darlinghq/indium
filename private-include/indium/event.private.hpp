@@ -24,7 +24,12 @@ namespace Indium {
 	 */
 	class EventCore: public std::enable_shared_from_this<EventCore> {
 	public:
-		explicit EventCore(std::shared_ptr<PrivateDevice> device);
+		/**
+		 * @param shareable Whether `exportDescriptor()` may be called. Needs `PrivateDevice::supportsEventSharing()`.
+		 * @param descriptor The event to use instead of a new one (`exportDescriptor()` of another core), or -1. It is
+		 *                   taken over unless the constructor throws.
+		 */
+		explicit EventCore(std::shared_ptr<PrivateDevice> device, bool shareable = false, int descriptor = -1);
 		~EventCore();
 
 		EventCore(const EventCore&) = delete;
@@ -49,10 +54,13 @@ namespace Indium {
 		bool wait(uint64_t value, uint64_t timeoutNanoseconds) const;
 		void notify(uint64_t value, SharedEvent::NotificationBlock block);
 
+		/** A new descriptor for the semaphore, or -1. */
+		int exportDescriptor() const;
 
 	private:
 		std::shared_ptr<PrivateDevice> _device;
 		VkSemaphore _semaphore = VK_NULL_HANDLE;
+		const bool _shareable;
 		std::mutex _mutex;
 		// the highest value signaled or promised so far
 		uint64_t _promised = 0;
@@ -81,6 +89,7 @@ namespace Indium {
 		explicit PrivateSharedEventHandle(std::shared_ptr<EventCore> core);
 
 		const std::shared_ptr<EventCore>& core() const { return _core; }
+		virtual int exportDescriptor() override;
 
 	private:
 		std::shared_ptr<EventCore> _core;

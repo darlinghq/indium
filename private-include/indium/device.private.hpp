@@ -304,6 +304,9 @@ namespace Indium {
 		virtual std::shared_ptr<Event> newEvent() override;
 		virtual std::shared_ptr<SharedEvent> newSharedEvent() override;
 		virtual std::shared_ptr<SharedEvent> newSharedEvent(const std::shared_ptr<SharedEventHandle>& handle) override;
+		virtual std::shared_ptr<SharedEvent> newSharedEventWithDescriptor(int descriptor) override;
+		/** Whether the timeline semaphores of shared events can be exported to and imported from other processes. */
+		bool supportsEventSharing() const;
 		virtual std::shared_ptr<Fence> newFence() override;
 		virtual std::vector<CounterSet> counterSets() const override;
 		virtual bool supportsCounterSampling(CounterSamplingPoint point) const override;
