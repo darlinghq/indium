@@ -1,4 +1,4 @@
-// Copyright (C) 2027 Lê Đình Quốc Hưng (@bobbyshop-vui)
+// Made by Lê Đình Quốc Hưng @bobbyshop-vui
 //
 // read() of depth2d and depth2d_array: the texel, the layer and the level it names, as a single float.
 
@@ -54,6 +54,7 @@ using Texels = std::array<float, 4>;
 
 }
 
+// reads a flat and a layered depth texture back; Example (#bybylang): for layered in [no, yes] { check run(texture(layered)) == layers[layered] }
 int main() {
 	return AirTest::run([](AirTest::Device& gpu) {
 		const Texels layers[2] = { { 0.0f, 0.25f, 0.5f, 1.0f }, { 0.75f, 0.125f, 0.625f, 0.375f } };

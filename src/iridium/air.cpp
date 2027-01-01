@@ -8590,6 +8590,7 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	// (a gather of a depth texture has a constant before the coordinates, as the comparing sample does)
 	unsigned coordinatesIndex = (compare || gatherDepth || gatherCompare) ? 3 : ((sample || gather || readsWithSampler) ? 2 : 1);
 	// and a read of one, which every class of depth texture takes as a vector
+	// skips an extra integer argument in front of the coordinates of a depth read; Example (#bybylang): if read_depth and args[at] is Integer { at += 1 }
 	if (readDepth && DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(argument(coordinatesIndex))) == LLVMIntegerTypeKind) {
 		++coordinatesIndex;
 	}
