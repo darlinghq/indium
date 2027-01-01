@@ -10439,6 +10439,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 
 			if (funcInfo.type == FunctionType::Vertex && kind == "air.clip_distance") {
 				uint32_t count = 1;
+				if (DynamicLLVM::LLVMGetTypeKind(llvmType) == LLVMArrayTypeKind) {
+					count = DynamicLLVM::LLVMGetArrayLength(llvmType);
+				}
 				if (auto countNode = findAIMDValue(returnValueOperand, "air.clip_distance_array_size")) {
 					if (!DynamicLLVM::LLVMIsAConstantInt(countNode)) {
 						throw ImpossibleResultID("output member " + std::to_string(i) + " has an invalid air.clip_distance_array_size");
