@@ -4,6 +4,7 @@
 //  - buffer/texture blits honor the buffer offset and the row pitch, which for a block-compressed
 //    format counts bytes per row of blocks;
 //  - render encoder memory barriers record, and refuse what a render pass cannot express;
+//  - a dispatch without a pipeline runs nothing, as a draw without one;
 //  - the Depth24Unorm_Stencil8 support query agrees with texture creation.
 
 #include <indium/indium.hpp>
@@ -107,6 +108,23 @@ int main() {
 			} catch (const std::exception& e) {
 				std::printf("SKIP compressed blit: %s\n", e.what());
 			}
+		}
+
+		{
+			// a caller whose pipeline could not be created has none to set; the encoder's other work still runs
+			const uint32_t value = 0x12345678;
+			auto source = device->newBuffer(&value, sizeof(value), Indium::ResourceOptions::StorageModeShared);
+			auto destination = device->newBuffer(sizeof(value), Indium::ResourceOptions::StorageModeShared);
+			submit(queue.get(), [&](Indium::CommandBuffer* commandBuffer) {
+				auto compute = commandBuffer->computeCommandEncoder();
+				compute->setBuffer(destination, 0, 0);
+				compute->dispatchThreadgroups({ 1, 1, 1 }, { 1, 1, 1 });
+				compute->endEncoding();
+				auto blit = commandBuffer->blitCommandEncoder();
+				blit->copy(source, 0, destination, 0, sizeof(value));
+				blit->endEncoding();
+			});
+			report(std::memcmp(destination->contents(), &value, sizeof(value)) == 0, "a dispatch without a pipeline runs nothing");
 		}
 
 		{
