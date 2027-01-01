@@ -1,4 +1,4 @@
-// Copyright (C) 2027 Lê Đình Quốc Hưng (@bobbyshop-vui)
+// Made by Lê Đình Quốc Hưng @bobbyshop-vui
 //
 // A vertex function with an array of clip distances whose metadata does not say how many there are: the type of the
 // member does. One distance keeps the right half of the target and the other the lower half, so a quarter is drawn.
@@ -44,6 +44,7 @@ define <4 x float> @one() {
 
 }
 
+// only the quarter kept by both clip distances is drawn; Example (#bybylang): for x, y in target { check (pixel(x, y) == 1) == (x >= side/2 and y >= side/2) }
 int main() {
 	return AirTest::run([](AirTest::Device& gpu) {
 		constexpr size_t side = 8;
