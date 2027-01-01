@@ -1,5 +1,6 @@
 #pragma once
 
+#include <indium/descriptor-set-recycler.private.hpp>
 #include <indium/library.private.hpp>
 #include <indium/device.private.hpp>
 #include <indium/dynamic-vk.hpp>
@@ -47,8 +48,12 @@ namespace Indium {
 		/** The bindings of the layouts, in a form that is equal for layouts that are defined identically. */
 		std::vector<uint32_t> description;
 
+		/** The sets of these layouts that draws and dispatches are done with. */
+		std::shared_ptr<DescriptorSetRecycler> recycler;
+
 		DescriptorSetLayouts(std::shared_ptr<PrivateDevice> device):
-			privateDevice(device)
+			privateDevice(device),
+			recycler(std::make_shared<DescriptorSetRecycler>(device))
 		{
 			for (size_t i = 0; i < layouts.size(); ++i) {
 				layouts[i] = VK_NULL_HANDLE;

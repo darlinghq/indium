@@ -5,7 +5,9 @@
 //    own constants even though they share scratch memory, including constants too large for it;
 //  - encoding draws or dispatches does not allocate device memory for each one;
 //  - render passes with the same description share one VkRenderPass, and passes that differ in
-//    their load action do not; a Clear still clears with each pass's own clear color.
+//    their load action do not; a Clear still clears with each pass's own clear color;
+//  - draws and dispatches write again the descriptor sets that completed command buffers used with
+//    the same pipeline, and never one that a command buffer still in flight uses.
 // It also times a run of draws, each with its own setVertexBytes, and counts the device memory
 // allocations encoding them made ("BENCH" lines), for comparing builds; those numbers are not
 // checked.
@@ -49,6 +51,13 @@ PFN_vkCreateRenderPass originalCreateRenderPass;
 VKAPI_ATTR VkResult VKAPI_CALL countCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo* info, const VkAllocationCallbacks* allocator, VkRenderPass* renderPass) {
 	++renderPassCreations;
 	return originalCreateRenderPass(device, info, allocator, renderPass);
+}
+
+std::atomic<unsigned> descriptorSetAllocations { 0 };
+PFN_vkAllocateDescriptorSets originalAllocateDescriptorSets;
+VKAPI_ATTR VkResult VKAPI_CALL countAllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo* info, VkDescriptorSet* sets) {
+	descriptorSetAllocations += info->descriptorSetCount;
+	return originalAllocateDescriptorSets(device, info, sets);
 }
 
 // what air-ops.metal's control_flow kernel writes for each thread
@@ -121,6 +130,72 @@ void testSetBytes(Indium::Device* device, size_t dispatches) {
 	report(wrong == 0, "every dispatch sees the constants passed to its own setBytes");
 	// before: one allocation per setBytes and one per address table, at least 2 per dispatch
 	report(allocations * 4 < dispatches, "encoding dispatches does not allocate memory for each one");
+}
+
+// Rounds of command buffers that are all committed before the first of them is waited for. Each has
+// several encoders with many dispatches each, and every dispatch has constants and an output of its
+// own, so a descriptor set written again too early shows up in the results.
+void testDescriptorSets(Indium::Device* device) {
+	constexpr size_t rounds = 4, buffers = 6, encoders = 3, dispatches = 100;
+	constexpr size_t total = buffers * encoders * dispatches;
+	auto library = device->newLibrary(air_ops_metallib, air_ops_metallib_len);
+	auto pipeline = device->newComputePipelineState(library->newFunction("control_flow"));
+	auto queue = device->newCommandQueue();
+	const size_t outputSize = threadCount * slots * sizeof(int32_t);
+	auto output = device->newBuffer(outputSize * total, Indium::ResourceOptions::StorageModeShared);
+	auto constants = [](size_t i, size_t round) {
+		std::vector<int32_t> ns(threadCount);
+		for (size_t t = 0; t < threadCount; ++t) {
+			ns[t] = static_cast<int32_t>((i * 5 + t * 3 + round) % 13);
+		}
+		return ns;
+	};
+
+	size_t wrong = 0;
+	unsigned allocationsAfterFirstRound = 0;
+	for (size_t round = 0; round < rounds; ++round) {
+		std::memset(output->contents(), 0xA5, outputSize * total);
+		std::vector<std::shared_ptr<Indium::CommandBuffer>> committed;
+		size_t i = 0;
+		for (size_t b = 0; b < buffers; ++b) {
+			auto commandBuffer = queue->commandBuffer();
+			for (size_t e = 0; e < encoders; ++e) {
+				auto encoder = commandBuffer->computeCommandEncoder();
+				encoder->setComputePipelineState(pipeline);
+				for (size_t d = 0; d < dispatches; ++d, ++i) {
+					auto ns = constants(i, round);
+					encoder->setBuffer(output, i * outputSize, 0);
+					encoder->setBytes(ns.data(), ns.size() * sizeof(int32_t), 1);
+					encoder->dispatchThreads(Indium::Size { threadCount, 1, 1 }, Indium::Size { threadCount, 1, 1 });
+				}
+				encoder->endEncoding();
+			}
+			commandBuffer->commit();
+			committed.push_back(commandBuffer);
+		}
+		for (auto& commandBuffer: committed) {
+			commandBuffer->waitUntilCompleted();
+		}
+		committed.clear();
+		for (i = 0; i < total; ++i) {
+			auto ns = constants(i, round);
+			auto want = controlFlow(ns.data());
+			if (std::memcmp(static_cast<char*>(output->contents()) + i * outputSize, want.data(), outputSize) != 0) {
+				++wrong;
+			}
+		}
+		if (round == 0) {
+			allocationsAfterFirstRound = descriptorSetAllocations;
+		}
+		// the completed command buffers are let go of on the polling thread
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+
+	report(wrong == 0, "command buffers in flight together keep their own descriptor sets");
+	unsigned allocations = descriptorSetAllocations - allocationsAfterFirstRound;
+	std::printf("descriptor sets allocated after the first round: %u of %zu dispatches\n", allocations, (rounds - 1) * total);
+	// before: one for every dispatch
+	report(allocations * 10 < (rounds - 1) * total, "later dispatches reuse the descriptor sets of completed ones");
 }
 
 std::shared_ptr<Indium::Texture> newTarget(Indium::Device* device) {
@@ -294,7 +369,12 @@ int main(int argc, char** argv) {
 		originalCreateRenderPass = reinterpret_cast<PFN_vkCreateRenderPass>(Indium::DynamicVK::vkCreateRenderPass.pointer);
 		Indium::DynamicVK::vkCreateRenderPass.pointer = reinterpret_cast<void*>(countCreateRenderPass);
 
+		Indium::DynamicVK::vkAllocateDescriptorSets.resolve();
+		originalAllocateDescriptorSets = reinterpret_cast<PFN_vkAllocateDescriptorSets>(Indium::DynamicVK::vkAllocateDescriptorSets.pointer);
+		Indium::DynamicVK::vkAllocateDescriptorSets.pointer = reinterpret_cast<void*>(countAllocateDescriptorSets);
+
 		testSetBytes(device.get(), 500);
+		testDescriptorSets(device.get());
 		testRenderPasses(device.get());
 
 		// benchmark: argument = draws per encoder (default 20000), three runs each
