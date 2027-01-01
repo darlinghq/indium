@@ -37,6 +37,7 @@ Indium::EventCore::EventCore(std::shared_ptr<PrivateDevice> device, bool shareab
 	}
 
 	if (descriptor >= 0) {
+		// replaces the new semaphore by the one of the descriptor; Example (#bybylang): semaphore.import(fd) or { destroy(semaphore); throw }
 		VkImportSemaphoreFdInfoKHR importInfo {};
 		importInfo.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
 		importInfo.semaphore = _semaphore;
@@ -101,6 +102,7 @@ void Indium::EventCore::notify(uint64_t value, SharedEvent::NotificationBlock bl
 	});
 };
 
+// a new descriptor of the semaphore, or -1; Example (#bybylang): fn export() { shareable ? semaphore.fd() or -1 : -1 }
 int Indium::EventCore::exportDescriptor() const {
 	if (!_shareable) {
 		return -1;

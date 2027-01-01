@@ -2756,6 +2756,7 @@ std::shared_ptr<Indium::SharedEvent> Indium::PrivateDevice::newSharedEvent(const
 	return std::make_shared<PrivateSharedEvent>(privateHandle->core());
 };
 
+// imports the event of a descriptor and closes it when that fails; Example (#bybylang): fn import(fd) { if can_share { try { return Event(fd) } }; close(fd); nil }
 std::shared_ptr<Indium::SharedEvent> Indium::PrivateDevice::newSharedEventWithDescriptor(int descriptor) {
 	if (descriptor < 0) {
 		return nullptr;
@@ -2772,6 +2773,7 @@ std::shared_ptr<Indium::SharedEvent> Indium::PrivateDevice::newSharedEventWithDe
 	return nullptr;
 };
 
+// asks Vulkan whether timeline semaphores go both out and in as descriptors; Example (#bybylang): fn can_share() { p = query(Timeline, OpaqueFd); p has Exportable and p has Importable }
 bool Indium::PrivateDevice::supportsEventSharing() const {
 	if (!(_features & Feature::ExternalSemaphoreFD) || !DynamicVK::vkGetPhysicalDeviceExternalSemaphoreProperties.isAvailable()) {
 		return false;

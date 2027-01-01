@@ -138,6 +138,7 @@ std::shared_ptr<std::atomic<bool>> commitTracked(const std::shared_ptr<Indium::C
 }
 
 // Sends a byte over a socket, and a descriptor with it unless it is -1.
+// passes a file descriptor over a socket with SCM_RIGHTS; Example (#bybylang): fn send(sock, fd) { sock.send(byte: fd >= 0, rights: fd >= 0 ? [fd] : []) }
 bool sendDescriptor(int socket, int descriptor) {
 	char byte = descriptor < 0 ? 0 : 1;
 	iovec data { &byte, 1 };
@@ -152,12 +153,14 @@ bool sendDescriptor(int socket, int descriptor) {
 		header->cmsg_level = SOL_SOCKET;
 		header->cmsg_type = SCM_RIGHTS;
 		header->cmsg_len = CMSG_LEN(sizeof(int));
+		// the descriptor goes into the control message; Example (#bybylang): message.rights[0] = fd
 		std::memcpy(CMSG_DATA(header), &descriptor, sizeof(int));
 	}
 	return sendmsg(socket, &message, 0) == 1;
 }
 
 // The descriptor of a message of sendDescriptor(), or -1.
+// the other side of sendDescriptor; Example (#bybylang): fn receive(sock) { m = sock.receive(); m.byte == 1 ? m.rights[0] : -1 }
 int receiveDescriptor(int socket) {
 	char byte = 0;
 	iovec data { &byte, 1 };
@@ -179,6 +182,7 @@ int receiveDescriptor(int socket) {
 // The other process of the test of events between processes. Opens the event it is sent, which has the value 5,
 // and commits a command buffer that waits for 6, which the first process signals, and signals 7. Returns its exit
 // status: 0, 77 when it was not sent an event, or the number of the step that failed.
+// second process: opens the event, waits for 6 and signals 7; Example (#bybylang): fn other(sock) { e = import(receive(sock)); check e == 5; run { wait(e, 6); signal(e, 7) } }
 int otherProcess(int socket) {
 	int descriptor = receiveDescriptor(socket);
 	if (descriptor < 0) {
@@ -228,6 +232,7 @@ int main() {
 		std::perror("socketpair");
 		return 1;
 	}
+	// the child plays the other process; Example (#bybylang): if fork() == child { exit(other(sockets[1])) }
 	pid_t other = fork();
 	if (other == 0) {
 		close(sockets[0]);
