@@ -18,6 +18,7 @@
 #include <indium/indium.hpp>
 #include <indium/dynamic-vk.hpp>
 #include <indium/command-buffer.private.hpp>
+#include <indium/descriptor-set-recycler.private.hpp>
 
 #include <atomic>
 #include <chrono>
