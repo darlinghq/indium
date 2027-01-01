@@ -758,7 +758,7 @@ bool Indium::PrivateRenderCommandEncoder::updateBindings() {
 	}
 
 	if (_privatePSO->meshPipeline()) {
-		auto descriptorSets = createDescriptorSets(_privatePSO->descriptorSetLayouts().layouts, _descriptorPools, _privateDevice,
+		auto descriptorSets = createDescriptorSets(_privatePSO->descriptorSetLayouts().layouts, _privatePSO->descriptorSetLayouts().recycler, _descriptorPools, _privateDevice,
 			{ _functionResources[2], _functionResources[3], _functionResources[1] },
 			{ _privatePSO->objectFunctionInfo(), _privatePSO->meshFunctionInfo(), _privatePSO->fragmentFunctionInfo() },
 			_keepAliveBuffers, _scratch, &colorTextures);
@@ -774,7 +774,7 @@ bool Indium::PrivateRenderCommandEncoder::updateBindings() {
 		std::array<VkDescriptorSetLayout, 2> layouts {
 			_privatePSO->descriptorSetLayouts().layouts[0], _privatePSO->descriptorSetLayouts().layouts[1],
 		};
-		auto descriptorSets = createDescriptorSets(layouts, _descriptorPools, _privateDevice,
+		auto descriptorSets = createDescriptorSets(layouts, _privatePSO->descriptorSetLayouts().recycler, _descriptorPools, _privateDevice,
 			{ _functionResources[0], _functionResources[1] },
 			{ _privatePSO->vertexFunctionInfo(), _privatePSO->fragmentFunctionInfo() },
 			_keepAliveBuffers, _scratch, &colorTextures);
@@ -1664,7 +1664,7 @@ void Indium::PrivateRenderCommandEncoder::dispatchThreadsPerTile(Size threadsPer
 		_tileFunctionResources.setTexture(texture, attachment.textureIndex);
 	}
 	auto variant = compute->createPipeline(threadsPerTile, _tileThreadgroupMemoryLengths);
-	std::array<VkDescriptorSet, 1> sets = createDescriptorSets(compute->descriptorSetLayouts().layouts, _descriptorPools, _privateDevice,
+	std::array<VkDescriptorSet, 1> sets = createDescriptorSets(compute->descriptorSetLayouts().layouts, compute->descriptorSetLayouts().recycler, _descriptorPools, _privateDevice,
 		{ _tileFunctionResources }, { function }, _keepAliveBuffers, _scratch, nullptr, compute->imageblockStorageFormatRequirements());
 	_savedTilePipelines.push_back(variant);
 

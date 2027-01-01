@@ -275,7 +275,7 @@ Indium::DispatchType Indium::PrivateComputeCommandEncoder::dispatchType() {
 void Indium::PrivateComputeCommandEncoder::updateBindings() {
 	auto buf = _privateCommandBuffer.lock();
 
-	std::array<VkDescriptorSet, 1> descriptorSets = createDescriptorSets(_pso->descriptorSetLayouts().layouts, _descriptorPools, _privateDevice, { _functionResources }, { _pso->functionInfo() }, _keepAliveBuffers, _scratch, nullptr, _pso->imageblockStorageFormatRequirements());
+	std::array<VkDescriptorSet, 1> descriptorSets = createDescriptorSets(_pso->descriptorSetLayouts().layouts, _pso->descriptorSetLayouts().recycler, _descriptorPools, _privateDevice, { _functionResources }, { _pso->functionInfo() }, _keepAliveBuffers, _scratch, nullptr, _pso->imageblockStorageFormatRequirements());
 
 	DynamicVK::vkCmdBindDescriptorSets(buf->commandBuffer(), VK_PIPELINE_BIND_POINT_COMPUTE, _pso->layout(), 0, descriptorSets.size(), descriptorSets.data(), 0, nullptr);
 	if (_pso->usesResourceHeap()) {

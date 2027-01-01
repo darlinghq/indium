@@ -20,6 +20,7 @@
 #include <indium/texture.private.hpp>
 #include <indium/library.private.hpp>
 #include <indium/argument-encoder.private.hpp>
+#include <indium/descriptor-set-recycler.private.hpp>
 #include <indium/dynamic-vk.hpp>
 
 namespace Indium {
@@ -383,6 +384,8 @@ namespace Indium {
 	private:
 		VkDevice _device;
 		std::vector<VkDescriptorPool> _pools;
+		// the groups taken from pipelines' recyclers, to be given back with the chain
+		std::vector<std::pair<std::shared_ptr<DescriptorSetRecycler>, std::vector<VkDescriptorSet>>> _borrowed;
 
 		// A pool of the usual size, or, for sets with arrays of descriptors that do not fit one, a pool with room for
 		// several such sets (`needed` is how many descriptors of each type one allocation takes).
@@ -425,17 +428,36 @@ namespace Indium {
 		static constexpr uint32_t largeSetsPerPool = 8;
 
 	public:
-		explicit DescriptorPoolChain(VkDevice device): _device(device) {
-			addPool();
-		};
+		explicit DescriptorPoolChain(VkDevice device): _device(device) {};
 
 		~DescriptorPoolChain() {
+			for (auto& [recycler, sets]: _borrowed) {
+				recycler->give(sets);
+			}
 			for (auto pool: _pools) {
 				DynamicVK::vkDestroyDescriptorPool(_device, pool, nullptr);
 			}
 		};
 
+		/** As below, with sets that earlier draws of the same pipeline are done with, where it has any to give. */
+		template<typename Needed>
+		void allocate(const std::shared_ptr<DescriptorSetRecycler>& recycler, const VkDescriptorSetLayout* layouts, uint32_t count, VkDescriptorSet* sets, Needed&& needed) {
+			if (!recycler->take(layouts, count, sets, needed)) {
+				allocate(layouts, count, sets, needed());
+				return;
+			}
+			auto it = std::find_if(_borrowed.begin(), _borrowed.end(), [&](const auto& entry) { return entry.first == recycler; });
+			if (it == _borrowed.end()) {
+				it = _borrowed.emplace(_borrowed.end(), recycler, std::vector<VkDescriptorSet> {});
+			}
+			it->second.insert(it->second.end(), sets, sets + count);
+		};
+
 		void allocate(const VkDescriptorSetLayout* layouts, uint32_t count, VkDescriptorSet* sets, const std::vector<VkDescriptorPoolSize>& needed = {}) {
+			if (_pools.empty()) {
+				addPool();
+			}
+
 			VkDescriptorSetAllocateInfo allocateInfo {};
 			allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 			allocateInfo.descriptorSetCount = count;
@@ -530,10 +552,10 @@ namespace Indium {
 	}
 
 	template<size_t setCount>
-	std::array<VkDescriptorSet, setCount> createDescriptorSets(std::array<VkDescriptorSetLayout, setCount>& setLayouts, DescriptorPoolChain& pools, std::shared_ptr<PrivateDevice> privateDevice, const std::array<std::reference_wrapper<const FunctionResources>, setCount>& funcResources, const std::array<std::reference_wrapper<const FunctionInfo>, setCount>& functionInfos, std::vector<std::shared_ptr<Buffer>>& keepAliveBuffers, ScratchArena& scratch, const std::vector<std::shared_ptr<Texture>>* inputAttachments = nullptr, VkFormatFeatureFlags2 imageblockStorageRequirements = 0) {
+	std::array<VkDescriptorSet, setCount> createDescriptorSets(std::array<VkDescriptorSetLayout, setCount>& setLayouts, const std::shared_ptr<DescriptorSetRecycler>& recycler, DescriptorPoolChain& pools, std::shared_ptr<PrivateDevice> privateDevice, const std::array<std::reference_wrapper<const FunctionResources>, setCount>& funcResources, const std::array<std::reference_wrapper<const FunctionInfo>, setCount>& functionInfos, std::vector<std::shared_ptr<Buffer>>& keepAliveBuffers, ScratchArena& scratch, const std::vector<std::shared_ptr<Texture>>* inputAttachments = nullptr, VkFormatFeatureFlags2 imageblockStorageRequirements = 0) {
 		std::array<VkDescriptorSet, setCount> descriptorSets {};
 
-		pools.allocate(setLayouts.data(), descriptorSets.size(), descriptorSets.data(), descriptorCounts(functionInfos));
+		pools.allocate(recycler, setLayouts.data(), descriptorSets.size(), descriptorSets.data(), [&] { return descriptorCounts(functionInfos); });
 
 		for (size_t i = 0; i < descriptorSets.size(); ++i) {
 			std::vector<VkWriteDescriptorSet> writeDescSet;
