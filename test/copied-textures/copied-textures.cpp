@@ -1,4 +1,4 @@
-// Copyright (C) 2027 Lê Đình Quốc Hưng (@bobbyshop-vui)
+// Made by Lê Đình Quốc Hưng @bobbyshop-vui
 //
 // A kernel that copies a texture as a 64-bit integer, as a structure of textures is copied, and reads through the copy.
 
@@ -35,6 +35,7 @@ define void @copied_texture(ptr addrspace(1) %a, ptr addrspace(1) %out) {
 
 }
 
+// reads through the integer copy of a texture; Example (#bybylang): fn main() { out = run("copied_texture", texture); check out == texel }
 int main(int argc, char** argv) {
 	return AirTest::run([&](AirTest::Device& gpu) {
 		const std::array<float, 4> texel { 1, 2, 3, 4 };

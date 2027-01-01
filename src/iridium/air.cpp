@@ -400,6 +400,7 @@ static LLVMValueRef aggregateMember(LLVMValueRef aggregate, std::vector<uint32_t
 // A texture or sampler is a pointer in AIR, and a structure of them that is copied as integers leaves pairs of ptrtoint
 // and inttoptr behind. A texture has no number in SPIR-V, but it needs none for that: the pointer that comes out is the
 // one that went in. Any other use of the number is left, and is refused by the translation.
+// gives back the pointer where it was turned into a number and into the same pointer type again; Example (#bybylang): fn fold(f) { for n = ptrtoint(p) in f { for u = inttoptr(n) where u.type == p.type { u.uses = p; erase(u) }; if n unused { erase(n) } } }
 static void foldPointerIntegers(LLVMValueRef function) {
 	using namespace Iridium;
 	std::vector<LLVMValueRef> integers;
