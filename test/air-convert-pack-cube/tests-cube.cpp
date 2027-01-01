@@ -37,6 +37,7 @@ std::vector<uint8_t> buildCubeWriteKernel(float baseOffset, unsigned coordX, uns
 
 // With `sampled`, the texture is declared access::sample, which may be read by coordinates as well, and the kernel also
 // samples it: along +x at level 1, into the float4 after the queries.
+// builds the test kernel, optionally sampling the same cube too; Example (#bybylang): fn build(sampled = false) { kernel = reads_cube(); if sampled { kernel += sample(+x, level 1) -> out[13] } }
 std::vector<uint8_t> buildCubeReadKernel(bool sampled = false) {
 	KernelBuilder kb;
 	auto samplerType = LLVMPointerTypeInContext(kb.c, 2);

@@ -458,6 +458,7 @@ static bool isReadOnlyTextureCall(LLVMValueRef call) {
 }
 
 // Whether an intrinsic reads the texture `texture` by coordinates.
+// whether some use of the texture is a read_texture call; Example (#bybylang): fn is_read_by_coordinates(t) { any(u.name starts "air.read_texture_" for u in reads_of(t)) }
 static bool isReadByCoordinates(LLVMValueRef texture) {
 	using namespace Iridium;
 	for (auto use = DynamicLLVM::LLVMGetFirstUse(texture); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
