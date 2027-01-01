@@ -893,6 +893,44 @@ static void selectAtUses(LLVMModuleRef module, LLVMValueRef function) {
 	}
 }
 
+// Whether `value` is an undefined (or poison) pointer.
+// an undef or poison value of a pointer type; Example (#bybylang): fn is_undefined_pointer(v) { v.kind in [Undef, Poison] and v.type is Pointer }
+static bool isUndefinedPointer(LLVMValueRef value) {
+	using namespace Iridium;
+	auto kind = DynamicLLVM::LLVMGetValueKind(value);
+	return (kind == LLVMUndefValueValueKind || kind == LLVMPoisonValueValueKind)
+		&& DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(value)) == LLVMPointerTypeKind;
+}
+
+// A pointer variable that is used without having been given an address is an undefined value after the normalization, for
+// which there is no address to pass to the GPU. An address computed from it is undefined too, what is loaded through it
+// may be any value, for which zero is taken, and a store through it may go anywhere, so it is dropped.
+// removes loads, stores and address steps through undefined pointers until none is left; Example (#bybylang): fn fold_undefined(f) { repeat { for i in f where i.address is undefined { i.uses = zero_or_undef(i.type); erase(i) } } until unchanged }
+static void foldUndefinedAddresses(LLVMValueRef function) {
+	using namespace Iridium;
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+			for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst;) {
+				auto next = DynamicLLVM::LLVMGetNextInstruction(inst);
+				auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(inst);
+				bool store = opcode == LLVMStore;
+				if ((store || opcode == LLVMLoad || opcode == LLVMGetElementPtr)
+					&& isUndefinedPointer(DynamicLLVM::LLVMGetOperand(inst, store ? 1 : 0))) {
+					if (!store) {
+						auto type = DynamicLLVM::LLVMTypeOf(inst);
+						DynamicLLVM::LLVMReplaceAllUsesWith(inst, DynamicLLVM::LLVMGetTypeKind(type) == LLVMPointerTypeKind
+							? DynamicLLVM::LLVMGetUndef(type) : DynamicLLVM::LLVMConstNull(type));
+					}
+					DynamicLLVM::LLVMInstructionEraseFromParent(inst);
+					changed = true;
+				}
+				inst = next;
+			}
+		}
+	}
+}
+
 // A default-constructed texture (`texture2d<float>()` in Metal) is a null texture, which the module gets from an
 // air.get_null_texture_* call; nothing is bound to it, so it has no translation of its own. What a use of it gives is
 // known at translation time, as for a texture argument nothing is bound to (see is_null_texture in the texture
@@ -900,9 +938,34 @@ static void selectAtUses(LLVMModuleRef module, LLVMValueRef function) {
 // A write to it is dropped, as Vulkan drops a write through a null descriptor. Its uses are replaced by those values
 // here, after a select between it and a bound texture has been moved into the uses (see selectAtUses); any other use is
 // left, and is refused by the translation.
+//
+// A texture variable that is used without having been given a texture (on the path of a function constant that leaves
+// its argument out, say) is an undefined value after the normalization. What a use of it gives is undefined as well, so
+// it may be taken for the null texture.
 static void foldNullTextures(LLVMValueRef function) {
 	using namespace Iridium;
 	std::vector<LLVMValueRef> nullTextures;
+	std::vector<LLVMValueRef> undefinedTextureCalls;
+	// a write does nothing, a query of an undefined texture gives zero (is_null gives true); Example (#bybylang): fn fold(call) { if not call.is_write { call.uses = call.is_null ? true : zero(call.type) }; erase(call) }
+	auto foldCall = [](LLVMValueRef call) {
+		auto callee = DynamicLLVM::LLVMGetCalledValue(call);
+		size_t length = 0;
+		auto rawName = callee ? DynamicLLVM::LLVMGetValueName2(callee, &length) : nullptr;
+		std::string_view name(rawName ? rawName : "", rawName ? length : 0);
+		if (name.substr(0, 18) == "air.write_texture_") {
+			DynamicLLVM::LLVMInstructionEraseFromParent(call);
+			return;
+		}
+		if (!isReadOnlyTextureCall(call)) {
+			return;
+		}
+		auto type = DynamicLLVM::LLVMTypeOf(call);
+		auto value = name.substr(0, 12) == "air.is_null_"
+			? DynamicLLVM::LLVMConstInt(type, 1, 0)
+			: DynamicLLVM::LLVMConstNull(type);
+		DynamicLLVM::LLVMReplaceAllUsesWith(call, value);
+		DynamicLLVM::LLVMInstructionEraseFromParent(call);
+	};
 	for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
 		for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
 			if (DynamicLLVM::LLVMGetInstructionOpcode(inst) != LLVMCall) {
@@ -917,8 +980,14 @@ static void foldNullTextures(LLVMValueRef function) {
 			std::string_view name(rawName ? rawName : "", rawName ? length : 0);
 			if (name.substr(0, 21) == "air.get_null_texture_" || name.substr(0, 19) == "air.get_null_depth_") {
 				nullTextures.push_back(inst);
+			} else if (name.substr(0, 4) == "air." && DynamicLLVM::LLVMGetNumOperands(inst) >= 2
+				&& isUndefinedPointer(DynamicLLVM::LLVMGetOperand(inst, 0))) {
+				undefinedTextureCalls.push_back(inst);
 			}
 		}
+	}
+	for (auto call: undefinedTextureCalls) {
+		foldCall(call);
 	}
 	for (auto nullTexture: nullTextures) {
 		std::vector<LLVMValueRef> users;
@@ -934,23 +1003,7 @@ static void foldNullTextures(LLVMValueRef function) {
 				|| DynamicLLVM::LLVMGetNumOperands(user) < 2 || DynamicLLVM::LLVMGetOperand(user, 0) != nullTexture) {
 				continue;
 			}
-			auto callee = DynamicLLVM::LLVMGetCalledValue(user);
-			size_t length = 0;
-			auto rawName = callee ? DynamicLLVM::LLVMGetValueName2(callee, &length) : nullptr;
-			std::string_view name(rawName ? rawName : "", rawName ? length : 0);
-			if (name.substr(0, 18) == "air.write_texture_") {
-				DynamicLLVM::LLVMInstructionEraseFromParent(user);
-				continue;
-			}
-			if (!isReadOnlyTextureCall(user)) {
-				continue;
-			}
-			auto type = DynamicLLVM::LLVMTypeOf(user);
-			auto value = name.substr(0, 12) == "air.is_null_"
-				? DynamicLLVM::LLVMConstInt(type, 1, 0)
-				: DynamicLLVM::LLVMConstNull(type);
-			DynamicLLVM::LLVMReplaceAllUsesWith(user, value);
-			DynamicLLVM::LLVMInstructionEraseFromParent(user);
+			foldCall(user);
 		}
 		if (!DynamicLLVM::LLVMGetFirstUse(nullTexture)) {
 			DynamicLLVM::LLVMInstructionEraseFromParent(nullTexture);
@@ -2194,6 +2247,7 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 	forwardAggregateMembers(_function);
 	choosePointerPhis(_module.get(), _function);
 	selectAtUses(_module.get(), _function);
+	foldUndefinedAddresses(_function);
 	foldNullTextures(_function);
 };
 
