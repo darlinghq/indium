@@ -397,6 +397,40 @@ static LLVMValueRef aggregateMember(LLVMValueRef aggregate, std::vector<uint32_t
 	}
 }
 
+// A texture or sampler is a pointer in AIR, and a structure of them that is copied as integers leaves pairs of ptrtoint
+// and inttoptr behind. A texture has no number in SPIR-V, but it needs none for that: the pointer that comes out is the
+// one that went in. Any other use of the number is left, and is refused by the translation.
+static void foldPointerIntegers(LLVMValueRef function) {
+	using namespace Iridium;
+	std::vector<LLVMValueRef> integers;
+	for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+		for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+			if (DynamicLLVM::LLVMGetInstructionOpcode(inst) == LLVMPtrToInt
+				&& DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(inst)) == LLVMIntegerTypeKind
+				&& DynamicLLVM::LLVMGetIntTypeWidth(DynamicLLVM::LLVMTypeOf(inst)) == 64) {
+				integers.push_back(inst);
+			}
+		}
+	}
+	for (auto integer: integers) {
+		auto pointer = DynamicLLVM::LLVMGetOperand(integer, 0);
+		std::vector<LLVMValueRef> users;
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(integer); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			users.push_back(DynamicLLVM::LLVMGetUser(use));
+		}
+		for (auto user: users) {
+			if (DynamicLLVM::LLVMGetValueKind(user) == LLVMInstructionValueKind && DynamicLLVM::LLVMGetInstructionOpcode(user) == LLVMIntToPtr
+				&& DynamicLLVM::LLVMTypeOf(user) == DynamicLLVM::LLVMTypeOf(pointer)) {
+				DynamicLLVM::LLVMReplaceAllUsesWith(user, pointer);
+				DynamicLLVM::LLVMInstructionEraseFromParent(user);
+			}
+		}
+		if (!DynamicLLVM::LLVMGetFirstUse(integer)) {
+			DynamicLLVM::LLVMInstructionEraseFromParent(integer);
+		}
+	}
+}
+
 // Aggregates that hold a texture, sampler or buffer pointer, such as a structure pairing a texture with its sampler that
 // a helper builds and the caller takes apart, can't be translated as values. Where each member that is read can be
 // traced to the value inserted there, the read is replaced by that value, and instructions left without users are
@@ -2186,6 +2220,7 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 		throw std::runtime_error("Function not found in LLVM module: " + _name);
 	}
 	keepReinterpretedStorageAsWords(_module.get(), _function, _imageblock.global);
+	foldPointerIntegers(_function);
 
 	bindProgramScopeResources();
 	// once: it would take the elements its own stores extract for thread_elements()
