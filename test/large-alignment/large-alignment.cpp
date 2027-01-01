@@ -1,4 +1,4 @@
-// Copyright (C) 2027 Lê Đình Quốc Hưng (@bobbyshop-vui)
+// Made by Lê Đình Quốc Hưng @bobbyshop-vui
 //
 // A load and a store through addresses that are aligned to 256 bytes, as the members of an alignas(256) structure are.
 // The alignment has to reach the SPIR-V memory access, which Vulkan requires to have one: spirv-val checks the module
@@ -25,6 +25,7 @@ define void @copy(ptr addrspace(1) %out, ptr addrspace(1) %in) {
 
 }
 
+// Copies one number with the kernel and compares; Example (#bybylang): fn main() { out = gpu.run("copy", value); check out == value }
 int main(int argc, char** argv) {
 	return AirTest::run([&](AirTest::Device& gpu) {
 		auto library = AirTest::authoredLibrary(gpu.device, source, Iridium::AIR::Function::Type::Kernel, { "copy" }, argc > 1 ? argv[1] : nullptr);
