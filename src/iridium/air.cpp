@@ -8404,9 +8404,9 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	bool compare = name.substr(0, 25) == "air.sample_compare_depth_";
 	bool sampleDepth = name.substr(0, 17) == "air.sample_depth_";
 	bool sample = name.substr(0, 19) == "air.sample_texture_" || compare || sampleDepth;
-	// the multisample depth texture is read like a color one, with a constant in front of the coordinates
-	bool readDepthMultisample = name.substr(0, 21) == "air.read_depth_2d_ms.";
-	bool read = name.substr(0, 17) == "air.read_texture_" || name.substr(0, 20) == "air.read_depth_2d_ms";
+	// a depth texture is read like a color one, with a constant in front of the coordinates
+	bool readDepth = name.substr(0, 15) == "air.read_depth_";
+	bool read = name.substr(0, 17) == "air.read_texture_" || readDepth;
 	bool write = name.substr(0, 18) == "air.write_texture_";
 	bool textureAtomic = name.substr(0, 11) == "air.atomic_" && name.find("_explicit_texture_") != name.npos;
 	// the size, sample count and level count of a texture of any class that has them
@@ -8848,7 +8848,12 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	// (and a write) has neither.
 	bool readsWithSampler = read && argumentCount > 1 && isReadSampler(DynamicLLVM::LLVMGetOperand(inst, 1));
 	// (a gather of a depth texture has a constant before the coordinates, as the comparing sample does)
-	unsigned coordinatesIndex = (compare || gatherDepth || gatherCompare || readDepthMultisample) ? 3 : ((sample || gather || readsWithSampler) ? 2 : 1);
+	unsigned coordinatesIndex = (compare || gatherDepth || gatherCompare) ? 3 : ((sample || gather || readsWithSampler) ? 2 : 1);
+	// and a read of one, which every class of depth texture takes as a vector
+	// skips an extra integer argument in front of the coordinates of a depth read; Example (#bybylang): if read_depth and args[at] is Integer { at += 1 }
+	if (readDepth && DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(argument(coordinatesIndex))) == LLVMIntegerTypeKind) {
+		++coordinatesIndex;
+	}
 	// so does a sample of a depth texture that the compiler emits; a hand-written one may go without it
 	bool depthSampleConstant = sampleDepth && !compare && argumentCount > 3
 		&& DynamicLLVM::LLVMGetTypeKind(DynamicLLVM::LLVMTypeOf(argument(2))) == LLVMIntegerTypeKind && !isLLVMBoolean(DynamicLLVM::LLVMTypeOf(argument(2)));
@@ -9154,7 +9159,7 @@ static bool translateAirTexture(Iridium::SPIRV::Builder& builder, LLVMValueRef i
 	}
 
 	// a depth texture yields a single value, the first component of the fetched texel
-	if (readDepthMultisample) {
+	if (readDepth) {
 		value = builder.encodeCompositeExtract(imageType.targetType, value, { 0 });
 		texelType = imageType.targetType;
 	}
