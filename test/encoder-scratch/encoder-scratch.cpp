@@ -17,6 +17,7 @@
 
 #include <indium/indium.hpp>
 #include <indium/dynamic-vk.hpp>
+#include <indium/command-buffer.private.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -198,6 +199,100 @@ void testDescriptorSets(Indium::Device* device) {
 	report(allocations * 2 < (rounds - 1) * total, "later dispatches reuse the descriptor sets of completed ones");
 }
 
+// The other ways a command buffer can end, and the limit on what a pipeline keeps.
+void testDescriptorSetLifetimes(Indium::Device* device) {
+	constexpr size_t dispatches = 300, many = Indium::DescriptorSetRecycler::maxSets + 900;
+	auto library = device->newLibrary(air_ops_metallib, air_ops_metallib_len);
+	auto pipeline = device->newComputePipelineState(library->newFunction("control_flow"));
+	auto queue = device->newCommandQueue();
+	const size_t outputSize = threadCount * slots * sizeof(int32_t);
+	auto output = device->newBuffer(outputSize * many, Indium::ResourceOptions::StorageModeShared);
+	auto constants = [](size_t i, size_t salt) {
+		std::vector<int32_t> ns(threadCount);
+		for (size_t t = 0; t < threadCount; ++t) {
+			ns[t] = static_cast<int32_t>((i * 5 + t * 3 + salt) % 13);
+		}
+		return ns;
+	};
+	// dispatches `count` times into the outputs from `first` on
+	auto encode = [&](const std::shared_ptr<Indium::CommandBuffer>& commandBuffer, size_t first, size_t count, size_t salt) {
+		auto encoder = commandBuffer->computeCommandEncoder();
+		encoder->setComputePipelineState(pipeline);
+		for (size_t i = first; i < first + count; ++i) {
+			auto ns = constants(i, salt);
+			encoder->setBuffer(output, i * outputSize, 0);
+			encoder->setBytes(ns.data(), ns.size() * sizeof(int32_t), 1);
+			encoder->dispatchThreads(Indium::Size { threadCount, 1, 1 }, Indium::Size { threadCount, 1, 1 });
+		}
+		encoder->endEncoding();
+	};
+	auto right = [&](size_t first, size_t count, size_t salt) {
+		for (size_t i = first; i < first + count; ++i) {
+			auto want = controlFlow(constants(i, salt).data());
+			if (std::memcmp(static_cast<char*>(output->contents()) + i * outputSize, want.data(), outputSize) != 0) {
+				return false;
+			}
+		}
+		return true;
+	};
+	auto run = [&](size_t count, size_t salt) {
+		std::memset(output->contents(), 0xA5, outputSize * count);
+		auto commandBuffer = queue->commandBuffer();
+		encode(commandBuffer, 0, count, salt);
+		commandBuffer->commit();
+		commandBuffer->waitUntilCompleted();
+		return right(0, count, salt);
+	};
+
+	bool ok = run(dispatches, 1);
+	report(ok, "a first command buffer");
+
+	// never committed: its sets come back when it is destroyed
+	{
+		auto commandBuffer = queue->commandBuffer();
+		encode(commandBuffer, 0, dispatches, 2);
+	}
+	unsigned before = descriptorSetAllocations;
+	ok = run(dispatches, 3);
+	report(ok && descriptorSetAllocations - before == 0, "a command buffer that is never committed gives its sets back");
+
+	// cancelled: it ends with an error and the GPU never sees its work
+	std::memset(output->contents(), 0xA5, outputSize * dispatches);
+	{
+		auto commandBuffer = queue->commandBuffer();
+		encode(commandBuffer, 0, dispatches, 4);
+		auto privateCommandBuffer = std::dynamic_pointer_cast<Indium::PrivateCommandBuffer>(commandBuffer);
+		ok = privateCommandBuffer->cancel();
+		commandBuffer->waitUntilCompleted();
+		ok = ok && privateCommandBuffer->error().has_value() && static_cast<unsigned char*>(output->contents())[0] == 0xA5;
+	}
+	before = descriptorSetAllocations;
+	ok = run(dispatches, 5) && ok;
+	report(ok && descriptorSetAllocations - before == 0, "a command buffer that fails gives its sets back");
+
+	// released while in flight: nothing but the queue holds the command buffers
+	std::memset(output->contents(), 0xA5, outputSize * dispatches * 8);
+	std::shared_ptr<Indium::CommandBuffer> last;
+	for (size_t b = 0; b < 8; ++b) {
+		auto commandBuffer = queue->commandBuffer();
+		encode(commandBuffer, b * dispatches, dispatches, 6);
+		commandBuffer->commit();
+		if (b == 7) {
+			last = commandBuffer;
+		}
+	}
+	last->waitUntilCompleted();
+	last = nullptr;
+	report(right(0, dispatches * 8, 6), "command buffers released while in flight keep their sets until they complete");
+
+	// a pass with more dispatches than a pipeline keeps sets for: the rest are the encoder's own
+	ok = run(many, 7);
+	before = descriptorSetAllocations;
+	ok = run(many, 8) && ok;
+	std::printf("descriptor sets allocated for %zu dispatches a second time: %u\n", many, descriptorSetAllocations - before);
+	report(ok && descriptorSetAllocations - before == many - Indium::DescriptorSetRecycler::maxSets, "a pipeline keeps no more sets than its limit");
+}
+
 std::shared_ptr<Indium::Texture> newTarget(Indium::Device* device) {
 	auto descriptor = Indium::TextureDescriptor::texture2DDescriptor(Indium::PixelFormat::RGBA8Unorm, 4, 4, false);
 	descriptor.usage = Indium::TextureUsage::RenderTarget | Indium::TextureUsage::ShaderRead;
@@ -375,6 +470,7 @@ int main(int argc, char** argv) {
 
 		testSetBytes(device.get(), 500);
 		testDescriptorSets(device.get());
+		testDescriptorSetLifetimes(device.get());
 		testRenderPasses(device.get());
 
 		// benchmark: argument = draws per encoder (default 20000), three runs each
