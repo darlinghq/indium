@@ -2584,6 +2584,12 @@ std::shared_ptr<Indium::Library> Indium::PrivateDevice::newLibrary(const void* s
 
 std::shared_ptr<Indium::Texture> Indium::PrivateDevice::newTexture(const TextureDescriptor& descriptor) {
 	ensureLogicalDevice();
+	if (descriptor.textureType == TextureType::eTextureBuffer) {
+		// a texture buffer without a buffer of the caller's gets one of its own
+		size_t length = textureBufferLength(descriptor);
+		auto buffer = length != 0 ? newBuffer(length, descriptor.resourceOptions) : nullptr;
+		return buffer ? buffer->newTexture(descriptor, 0, length) : nullptr;
+	}
 	return std::make_shared<ConcreteTexture>(shared_from_this(), descriptor);
 };
 

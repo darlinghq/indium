@@ -149,6 +149,25 @@ void testSizeAndAlign(Device& device) {
 	auto withMips = device.heapTextureSizeAndAlign(mipmapped);
 	report(withMips.size > large.size, "mip levels add to a texture's size");
 
+	// a texture buffer has no image: its texels are the bytes of a buffer
+	auto texels = textureDescriptor(1000, 1, privateOptions);
+	texels.textureType = TextureType::eTextureBuffer;
+	texels.pixelFormat = PixelFormat::R32Uint;
+	texels.usage = TextureUsage::ShaderRead;
+	auto texelSize = device.heapTextureSizeAndAlign(texels);
+	auto sameBuffer = device.heapBufferSizeAndAlign(4000, privateOptions);
+	report(texelSize.size >= 4000 && texelSize.size == sameBuffer.size && texelSize.align == sameBuffer.align, "a texture buffer takes what a buffer of its texels takes");
+	auto texelHeap = device.newHeap(heapDescriptor(1 << 20, StorageMode::Private, HeapType::Automatic));
+	auto texelTexture = texelHeap ? texelHeap->newTexture(texels) : nullptr;
+	report(texelTexture && texelTexture->textureType() == TextureType::eTextureBuffer && texelTexture->width() == 1000 && texelTexture->heap() == texelHeap && texelHeap->usedSize() == texelSize.size, "a texture buffer in an automatic heap");
+	texelTexture = nullptr;
+	report(texelHeap && texelHeap->usedSize() == 0, "a destroyed texture buffer gives its range back");
+	auto texelPlacement = device.newHeap(heapDescriptor(1 << 20, StorageMode::Private, HeapType::Placement));
+	auto texelPlaced = texelPlacement ? texelPlacement->newTexture(texels, texelSize.align) : nullptr;
+	report(texelPlaced && texelPlaced->heap() == texelPlacement && texelPlaced->heapOffset() == texelSize.align, "a texture buffer in a placement heap");
+	auto texelAlone = device.newTexture(texels);
+	report(texelAlone && texelAlone->textureType() == TextureType::eTextureBuffer && texelAlone->width() == 1000 && !texelAlone->heap(), "a texture buffer made by the device has a buffer of its own");
+
 	auto invalid = textureDescriptor(8, 8, privateOptions);
 	// a usage flag no texture has
 	invalid.usage = static_cast<TextureUsage>(1u << 30);
