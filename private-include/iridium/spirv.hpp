@@ -886,7 +886,7 @@ namespace Iridium {
 			InstructionState beginInstruction(uint16_t opcode, DynamicByteWriter& writer);
 			InstructionState beginInstruction(Opcode opcode, DynamicByteWriter& writer);
 			void endInstruction(InstructionState&& state);
-			void encodeMemoryAccess(ResultID pointer, uint8_t alignment);
+			void encodeMemoryAccess(ResultID pointer, uint32_t alignment);
 
 			ResultID declareConstantScalarCommon(uintmax_t value, ResultID typeID, bool usesTwoWords, SpecializationID specializationID);
 
@@ -947,8 +947,8 @@ namespace Iridium {
 			ResultID encodeFunctionCall(ResultID resultTypeID, ResultID function, const std::vector<ResultID>& arguments = {});
 			ResultID encodeUConvert(ResultID typeID, ResultID operand);
 			ResultID encodeAccessChain(ResultID resultTypeID, ResultID base, std::vector<ResultID> indices, bool asPointer = false);
-			ResultID encodeLoad(ResultID resultTypeID, ResultID pointer, uint8_t alignment = 0);
-			void encodeStore(ResultID pointer, ResultID object, uint8_t alignment = 0);
+			ResultID encodeLoad(ResultID resultTypeID, ResultID pointer, uint32_t alignment = 0);
+			void encodeStore(ResultID pointer, ResultID object, uint32_t alignment = 0);
 			ResultID encodeConvertUToF(ResultID resultTypeID, ResultID operand);
 			ResultID encodeArithUnop(Opcode unop, ResultID resultTypeID, ResultID operand);
 			ResultID encodeArithBinop(Opcode binop, ResultID resultTypeID, ResultID operand1, ResultID operand2);
