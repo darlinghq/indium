@@ -1925,15 +1925,24 @@ static void lowerSimdgroupMatrixMemory(LLVMModuleRef module, LLVMValueRef functi
 	DynamicLLVM::LLVMDisposeBuilder(builder);
 }
 
+// What a texture intrinsic `name` does to its texture (operand 0), as far as the view of a texture it needs depends on
+// it: Sample also stands for a gather, a level-of-detail calculation and a size query.
+enum class TextureIntrinsicKind { None, Sample, Read, Write, Query };
+static TextureIntrinsicKind textureIntrinsicKind(std::string_view name, std::string_view& rest, bool& depth);
+
 // An array of textures or samplers that a function takes (array<texture2d<float>, N> [[texture(n)]]) is a pointer to memory
 // the function does not write. A helper function it was passed to by value, alone or as the member of a structure, reads a
 // local copy, which stays in memory when an element is chosen at run time, and a texture has no value that a variable
 // could hold. This makes what is loaded from such a copy a load from the argument and removes the copy, so that the passes
 // that run afterwards can turn the rest of the structure into values.
+//
+// A function can also make such an array itself, of textures it takes one by one (texture2d<float> layers[] = { a, b }), and
+// choose an element at run time. split() makes the array a variable for each element, so that mem2reg can remove them.
 class ArrayCopyForwarder {
 	LLVMValueRef _function;
 	LLVMTargetDataRef _layout;
 	LLVMTypeRef _int64;
+	LLVMTypeRef _int32;
 	LLVMBuilderRef _builder;
 
 	// An address inside a variable: a constant offset in bytes and indices that are only known at run time.
@@ -2170,11 +2179,151 @@ class ArrayCopyForwarder {
 		return false;
 	}
 
+	// Whether the pointer `value` is a texture or a sampler: an intrinsic takes it as one, directly or after a choice.
+	// follows selects and phis to an intrinsic that takes the value as a texture or sampler; Example (#bybylang): fn is_handle(v) { any(u is choice ? is_handle(u) : u is texture_call for u in v.uses) }
+	static bool isHandle(LLVMValueRef value, std::unordered_set<LLVMValueRef>& seen) {
+		if (!seen.insert(value).second) {
+			return false;
+		}
+		for (auto use = DynamicLLVM::LLVMGetFirstUse(value); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+			auto user = DynamicLLVM::LLVMGetUser(use);
+			if (DynamicLLVM::LLVMGetValueKind(user) != LLVMInstructionValueKind) {
+				continue;
+			}
+			auto opcode = DynamicLLVM::LLVMGetInstructionOpcode(user);
+			if (opcode == LLVMSelect || opcode == LLVMPHI) {
+				if (isHandle(user, seen)) {
+					return true;
+				}
+				continue;
+			}
+			std::string_view rest;
+			bool depth = false;
+			if (textureIntrinsicKind(calleeName(user), rest, depth) != TextureIntrinsicKind::None) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Removes what collect() goes through: the addresses made from `pointer`, which nothing accesses any more.
+	// erases the users before the address itself; Example (#bybylang): fn erase_all(p) { for u in p.uses { erase_all(u) }; erase(p) }
+	static void eraseAddresses(LLVMValueRef pointer) {
+		while (auto use = DynamicLLVM::LLVMGetFirstUse(pointer)) {
+			eraseAddresses(DynamicLLVM::LLVMGetUser(use));
+		}
+		DynamicLLVM::LLVMInstructionEraseFromParent(pointer);
+	}
+
+	// turns an array of handles into one variable per element; Example (#bybylang): fn split(array) { e = [var() for _ in array]; load a[i] => select(i == k, e[k], ...); store a[i] = v => e[k] = select(i == k, v, e[k]) }
+	void splitVariable(LLVMValueRef variable) {
+		Uses uses;
+		if (!collect(variable, Address {}, uses) || !uses.copiesIn.empty() || !uses.copiesOut.empty() || uses.loads.empty()) {
+			return;
+		}
+		constexpr int64_t pointerSize = 8;
+		const auto pointerType = DynamicLLVM::LLVMTypeOf(uses.loads[0].inst);
+		if (DynamicLLVM::LLVMGetTypeKind(pointerType) != LLVMPointerTypeKind) {
+			return;
+		}
+		// number of pointers in the array; Example (#bybylang): elements = size_of(array) / 8
+		const int64_t elements = DynamicLLVM::LLVMABISizeOfType(_layout, DynamicLLVM::LLVMGetAllocatedType(variable)) / pointerSize;
+		// only whole pointers of one type are in it
+		auto isElement = [&](const Access& access, LLVMTypeRef type) {
+			return type == pointerType && access.address.offset % pointerSize == 0
+				&& (!access.address.steps.empty() || (access.address.offset >= 0 && access.address.offset / pointerSize < elements))
+				&& std::all_of(access.address.steps.begin(), access.address.steps.end(), [&](const auto& step) { return step.second % pointerSize == 0; });
+		};
+		std::unordered_set<LLVMValueRef> seen;
+		bool handles = false;
+		for (const auto& load: uses.loads) {
+			if (!isElement(load, DynamicLLVM::LLVMTypeOf(load.inst))) {
+				return;
+			}
+			handles = handles || isHandle(load.inst, seen);
+		}
+		for (const auto& write: uses.writes) {
+			if (!isElement(write, DynamicLLVM::LLVMTypeOf(DynamicLLVM::LLVMGetOperand(write.inst, 0)))) {
+				return;
+			}
+		}
+		if (!handles) {
+			// addresses, which a variable can hold
+			return;
+		}
+
+		DynamicLLVM::LLVMPositionBuilderBefore(_builder, variable);
+		std::vector<LLVMValueRef> element;
+		for (int64_t i = 0; i < elements; ++i) {
+			element.push_back(DynamicLLVM::LLVMBuildAlloca(_builder, pointerType, ""));
+		}
+		// Calls `access` with each element that `address` can be and a function that makes the condition for it from the
+		// index, which gives nullptr when it can only be that one.
+		// visits the elements that a constant offset plus run-time steps can reach; Example (#bybylang): fn each(address, f) { index = offset + sum(step.value * step.stride); for i reachable by gcd(strides) { f(e[i], index == i) } }
+		auto forEachElement = [&](const Address& address, auto&& access) {
+			if (address.steps.empty()) {
+				access(element[address.offset / pointerSize], []() -> LLVMValueRef { return nullptr; });
+				return;
+			}
+			auto constant = [&](int64_t value) { return DynamicLLVM::LLVMConstInt(_int32, static_cast<uint32_t>(value), false); };
+			auto index = constant(address.offset / pointerSize);
+			uint64_t stride = 0;
+			for (const auto& step: address.steps) {
+				auto value = DynamicLLVM::LLVMBuildIntCast2(_builder, step.first, _int32, true, "");
+				index = DynamicLLVM::LLVMBuildAdd(_builder, index, DynamicLLVM::LLVMBuildMul(_builder, value, constant(step.second / pointerSize), ""), "");
+				// all reachable indexes differ by a multiple of this; Example (#bybylang): stride = gcd(stride, step / 8)
+				stride = std::gcd(stride, step.second / pointerSize);
+			}
+			for (int64_t i = 0; i < elements; ++i) {
+				if (stride == 0 || (i - address.offset / pointerSize) % static_cast<int64_t>(stride) == 0) {
+					access(element[i], [&]() { return DynamicLLVM::LLVMBuildICmp(_builder, LLVMIntEQ, index, constant(i), ""); });
+				}
+			}
+		};
+		for (const auto& load: uses.loads) {
+			DynamicLLVM::LLVMPositionBuilderBefore(_builder, load.inst);
+			LLVMValueRef loaded = nullptr;
+			forEachElement(load.address, [&](LLVMValueRef from, auto&& isChosen) {
+				auto value = DynamicLLVM::LLVMBuildLoad2(_builder, pointerType, from, "");
+				loaded = loaded ? DynamicLLVM::LLVMBuildSelect(_builder, isChosen(), value, loaded, "") : value;
+			});
+			DynamicLLVM::LLVMReplaceAllUsesWith(load.inst, loaded ? loaded : DynamicLLVM::LLVMGetUndef(pointerType));
+			DynamicLLVM::LLVMInstructionEraseFromParent(load.inst);
+		}
+		for (const auto& write: uses.writes) {
+			DynamicLLVM::LLVMPositionBuilderBefore(_builder, write.inst);
+			auto value = DynamicLLVM::LLVMGetOperand(write.inst, 0);
+			forEachElement(write.address, [&](LLVMValueRef to, auto&& isChosen) {
+				auto stored = value;
+				if (auto chosen = isChosen()) {
+					stored = DynamicLLVM::LLVMBuildSelect(_builder, chosen, value, DynamicLLVM::LLVMBuildLoad2(_builder, pointerType, to, ""), "");
+				}
+				DynamicLLVM::LLVMBuildStore(_builder, stored, to);
+			});
+			DynamicLLVM::LLVMInstructionEraseFromParent(write.inst);
+		}
+		eraseAddresses(variable);
+	}
+
+	// all allocas of the function; Example (#bybylang): fn variables() { [i for b in f for i in b if i is alloca] }
+	std::vector<LLVMValueRef> variables() {
+		std::vector<LLVMValueRef> found;
+		for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(_function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
+			for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
+				if (DynamicLLVM::LLVMGetInstructionOpcode(inst) == LLVMAlloca) {
+					found.push_back(inst);
+				}
+			}
+		}
+		return found;
+	}
+
 public:
 	ArrayCopyForwarder(LLVMModuleRef module, LLVMValueRef function):
 		_function(function),
 		_layout(DynamicLLVM::LLVMGetModuleDataLayout(module)),
 		_int64(DynamicLLVM::LLVMInt64TypeInContext(DynamicLLVM::LLVMGetModuleContext(module))),
+		_int32(DynamicLLVM::LLVMInt32TypeInContext(DynamicLLVM::LLVMGetModuleContext(module))),
 		_builder(DynamicLLVM::LLVMCreateBuilderInContext(DynamicLLVM::LLVMGetModuleContext(module)))
 		{}
 	ArrayCopyForwarder(const ArrayCopyForwarder&) = delete;
@@ -2184,22 +2333,22 @@ public:
 	}
 
 	void run() {
-		std::vector<LLVMValueRef> variables;
-		for (auto block = DynamicLLVM::LLVMGetFirstBasicBlock(_function); block; block = DynamicLLVM::LLVMGetNextBasicBlock(block)) {
-			for (auto inst = DynamicLLVM::LLVMGetFirstInstruction(block); inst; inst = DynamicLLVM::LLVMGetNextInstruction(inst)) {
-				if (DynamicLLVM::LLVMGetInstructionOpcode(inst) == LLVMAlloca) {
-					variables.push_back(inst);
-				}
-			}
-		}
+		const auto copies = variables();
 		// each step removes a copy; one that is copied again leaves a copy of the argument for the next
 		for (bool changed = true; changed;) {
 			changed = false;
-			for (auto variable: variables) {
+			for (auto variable: copies) {
 				while (forwardCopy(variable)) {
 					changed = true;
 				}
 			}
+		}
+	}
+
+	// splits every variable; Example (#bybylang): for v in variables() { split(v) }
+	void split() {
+		for (auto variable: variables()) {
+			splitVariable(variable);
 		}
 	}
 };
@@ -2274,7 +2423,14 @@ Iridium::AIR::Function::Function(Type type, const std::string& name, const void*
 			returnFromUnreachableBlocks(moduleRef, entry);
 			ArrayCopyForwarder(moduleRef, entry).run();
 		}
-		passError = DynamicLLVM::LLVMRunPasses(moduleRef, "function(sroa,mem2reg,loop-unroll,sroa,mem2reg,simplifycfg,lower-switch,structurizecfg)", nullptr, passOptions);
+		passError = DynamicLLVM::LLVMRunPasses(moduleRef, "function(sroa,mem2reg,loop-unroll,sroa,mem2reg)", nullptr, passOptions);
+	}
+	if (!passError) {
+		// what is still an array now has an index that is only known at run time
+		if (auto entry = DynamicLLVM::LLVMGetNamedFunction(moduleRef, _name.c_str())) {
+			ArrayCopyForwarder(moduleRef, entry).split();
+		}
+		passError = DynamicLLVM::LLVMRunPasses(moduleRef, "function(mem2reg,simplifycfg,lower-switch,structurizecfg)", nullptr, passOptions);
 	}
 	DynamicLLVM::LLVMDisposePassBuilderOptions(passOptions);
 	DynamicLLVM::LLVMSetTarget(moduleRef, triple.c_str());
@@ -8119,10 +8275,6 @@ static Iridium::SPIRV::ResultID textureImageType(Iridium::SPIRV::Builder& builde
 	}
 	return builder.declareType(Iridium::SPIRV::Type(Iridium::SPIRV::Type::ImageTag {}, fakeSampleType, realSampleType, dimensionality, isDepth ? 1 : 2, isArrayed, isMultisampled, isSampledImage ? 1 : 2, format));
 }
-
-// What a texture intrinsic `name` does to its texture (operand 0), as far as the view of a texture it needs depends on
-// it: Sample also stands for a gather, a level-of-detail calculation and a size query.
-enum class TextureIntrinsicKind { None, Sample, Read, Write, Query };
 
 // The kind of the texture intrinsic `name`, and in `rest` what follows its operation: the texture class with the
 // texel type (as in "2d_array.u.v4i16"), after "texture_" or "depth_", which `depth` tells.

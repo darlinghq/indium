@@ -377,6 +377,7 @@ add_subdirectory(argument-buffers)
 add_subdirectory(force-not-checked-load)
 add_subdirectory(srgb-shader-write)
 add_subdirectory(resource-arrays)
+add_subdirectory(local-texture-arrays)
 
 add_subdirectory(explicit-imageblock)
 
