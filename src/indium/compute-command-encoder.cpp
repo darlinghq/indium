@@ -163,6 +163,11 @@ void Indium::PrivateComputeCommandEncoder::dispatchThreadgroups(Size threadgroup
 };
 
 void Indium::PrivateComputeCommandEncoder::dispatchThreadgroups(Size threadgroupsPerGrid, Size threadsPerThreadgroup, const std::optional<Size>& gridSize) {
+	// as for a draw, there is nothing to run without a pipeline
+	if (!_pso) {
+		return;
+	}
+
 	auto buf = _privateCommandBuffer.lock();
 
 	bindPipeline(buf->commandBuffer(), threadsPerThreadgroup, gridSize);
