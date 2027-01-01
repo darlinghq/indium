@@ -365,6 +365,15 @@ namespace Indium {
 		 * empty or the event belongs to another device.
 		 */
 		virtual std::shared_ptr<SharedEvent> newSharedEvent(const std::shared_ptr<SharedEventHandle>& handle) = 0;
+
+		/**
+		 * The event that a descriptor from `SharedEventHandle::exportDescriptor()` names, possibly one of another
+		 * process. Raising the value in one process is seen in all of them; the value only goes up, so the processes
+		 * have to agree on who signals which value. Takes `descriptor` over, also when it fails.
+		 *
+		 * @returns `nullptr` if the device cannot import it.
+		 */
+		virtual std::shared_ptr<SharedEvent> newSharedEventWithDescriptor(int descriptor) = 0;
 		virtual std::shared_ptr<Fence> newFence() = 0;
 
 		// --- counters ---

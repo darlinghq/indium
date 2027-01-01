@@ -20,6 +20,11 @@
 #include <thread>
 #include <vector>
 
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 namespace {
 
 unsigned failures = 0;
@@ -132,9 +137,104 @@ std::shared_ptr<std::atomic<bool>> commitTracked(const std::shared_ptr<Indium::C
 	return done;
 }
 
+// Sends a byte over a socket, and a descriptor with it unless it is -1.
+bool sendDescriptor(int socket, int descriptor) {
+	char byte = descriptor < 0 ? 0 : 1;
+	iovec data { &byte, 1 };
+	alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] {};
+	msghdr message {};
+	message.msg_iov = &data;
+	message.msg_iovlen = 1;
+	if (descriptor >= 0) {
+		message.msg_control = control;
+		message.msg_controllen = sizeof(control);
+		auto header = CMSG_FIRSTHDR(&message);
+		header->cmsg_level = SOL_SOCKET;
+		header->cmsg_type = SCM_RIGHTS;
+		header->cmsg_len = CMSG_LEN(sizeof(int));
+		std::memcpy(CMSG_DATA(header), &descriptor, sizeof(int));
+	}
+	return sendmsg(socket, &message, 0) == 1;
+}
+
+// The descriptor of a message of sendDescriptor(), or -1.
+int receiveDescriptor(int socket) {
+	char byte = 0;
+	iovec data { &byte, 1 };
+	alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] {};
+	msghdr message {};
+	message.msg_iov = &data;
+	message.msg_iovlen = 1;
+	message.msg_control = control;
+	message.msg_controllen = sizeof(control);
+	int descriptor = -1;
+	if (recvmsg(socket, &message, 0) == 1 && byte == 1) {
+		if (auto header = CMSG_FIRSTHDR(&message); header && header->cmsg_type == SCM_RIGHTS) {
+			std::memcpy(&descriptor, CMSG_DATA(header), sizeof(int));
+		}
+	}
+	return descriptor;
+}
+
+// The other process of the test of events between processes. Opens the event it is sent, which has the value 5,
+// and commits a command buffer that waits for 6, which the first process signals, and signals 7. Returns its exit
+// status: 0, 77 when it was not sent an event, or the number of the step that failed.
+int otherProcess(int socket) {
+	int descriptor = receiveDescriptor(socket);
+	if (descriptor < 0) {
+		return 77;
+	}
+	Indium::init(nullptr, 0, false);
+	int result = 0;
+	{
+		auto device = Indium::createSystemDefaultDevice();
+		auto event = device ? device->newSharedEventWithDescriptor(descriptor) : nullptr;
+		if (!event) {
+			result = 1;
+		} else {
+			bool keepPollingDevice = true;
+			std::thread devicePollingThread([&]() {
+				while (keepPollingDevice) {
+					device->pollEvents(UINT64_MAX);
+				}
+			});
+			{
+				bool sawValue = event->signaledValue() == 5;
+				auto commandBuffer = device->newCommandQueue()->commandBuffer();
+				commandBuffer->encodeWaitForEvent(event, 6);
+				commandBuffer->encodeSignalEvent(event, 7);
+				auto done = commitTracked(commandBuffer);
+				settle();
+				bool waited = !done->load();
+				bool told = sendDescriptor(socket, -1);
+				bool completed = eventually([&]() { return done->load(); });
+				result = !sawValue ? 2 : !waited ? 3 : !told ? 4 : !completed ? 5 : 0;
+			}
+			keepPollingDevice = false;
+			device->wakeupEventLoop();
+			devicePollingThread.join();
+		}
+	}
+	Indium::finit();
+	return result;
+}
+
 }
 
 int main() {
+	// before this process uses Vulkan, which does not survive a fork
+	int sockets[2] = { -1, -1 };
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) {
+		std::perror("socketpair");
+		return 1;
+	}
+	pid_t other = fork();
+	if (other == 0) {
+		close(sockets[0]);
+		_exit(otherProcess(sockets[1]));
+	}
+	close(sockets[1]);
+
 	Indium::init(nullptr, 0, false);
 
 	{
@@ -425,6 +525,38 @@ int main() {
 			after->encodeSignalEvent(shared, 11);
 			auto afterDone = commitTracked(after);
 			report(eventually([&]() { return afterDone->load(); }) && shared->signaledValue() == 11, "the event still works after such signals");
+		}
+
+		// --- between processes -----------------------------------------------------------------------------
+		{
+			auto shared = device->newSharedEvent();
+			shared->setSignaledValue(5);
+			int descriptor = shared->newSharedEventHandle()->exportDescriptor();
+			report(device->newSharedEventWithDescriptor(-1) == nullptr, "no descriptor names no event");
+			sendDescriptor(sockets[0], descriptor);
+			if (descriptor < 0) {
+				std::printf("SKIP the device cannot share events between processes\n");
+			} else {
+				close(descriptor);
+				auto consumer = rig.queueA->commandBuffer();
+				consumer->encodeWaitForEvent(shared, 7);
+				auto consumed = commitTracked(consumer);
+				char byte = 0;
+				bool ready = read(sockets[0], &byte, 1) == 1;
+				report(ready && !consumed->load(), "the other process holds the event and both wait");
+				shared->setSignaledValue(6);
+				report(eventually([&]() { return consumed->load(); }) && shared->signaledValue() == 7, "a command buffer waits for a signal of another process");
+
+				int null = open("/dev/null", O_RDONLY);
+				report(device->newSharedEventWithDescriptor(null) == nullptr, "a descriptor of something else names no event");
+			}
+			int status = 0;
+			bool exited = other > 0 && waitpid(other, &status, 0) == other && WIFEXITED(status);
+			int expected = descriptor < 0 ? 77 : 0;
+			if (!exited || WEXITSTATUS(status) != expected) {
+				std::printf("the other process: status %#x\n", status);
+			}
+			report(exited && WEXITSTATUS(status) == expected, "the other process saw the value, waited and signaled");
 		}
 
 		// --- listeners -------------------------------------------------------------------------------------

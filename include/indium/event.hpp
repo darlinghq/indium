@@ -22,11 +22,19 @@ namespace Indium {
 
 	/**
 	 * Names a shared event so that another object can be made for it with `Device::newSharedEvent()`. A handle
-	 * only works inside the process that made it.
+	 * only works inside the process that made it; its descriptor also works in others.
 	 */
 	class SharedEventHandle {
 	public:
 		virtual ~SharedEventHandle() = 0;
+
+		/**
+		 * A file descriptor for `Device::newSharedEventWithDescriptor()`, which may be sent to another process that
+		 * uses the same GPU and driver. The caller closes it.
+		 *
+		 * @returns -1 if the device cannot share events between processes.
+		 */
+		virtual int exportDescriptor() = 0;
 	};
 
 	/**
