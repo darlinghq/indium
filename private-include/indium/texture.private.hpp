@@ -405,11 +405,25 @@ namespace Indium {
 		virtual size_t bufferOffset() const override;
 		virtual size_t bufferBytesPerRow() const override;
 
+		// The texture's memory is the buffer's, in the heap that the buffer is in, if any.
+		virtual std::shared_ptr<Heap> heap() override { return _buffer->heap(); }
+		virtual size_t heapOffset() override { return _buffer->heapOffset(); }
+		virtual size_t allocatedSize() override { return _buffer->allocatedSize(); }
+
 		virtual std::shared_ptr<Texture> newTextureView(PixelFormat pixelFormat, TextureType textureType, const Range<size_t>& levels, const Range<size_t>& layers) override;
 		virtual std::shared_ptr<Texture> newTextureView(PixelFormat pixelFormat, TextureType textureType, const Range<size_t>& levels, const Range<size_t>& layers, const TextureSwizzleChannels& swizzle) override;
 
 		virtual void replaceRegion(Indium::Region region, size_t mipmapLevel, const void* bytes, size_t bytesPerRow) override;
 		virtual void replaceRegion(Indium::Region region, size_t mipmapLevel, size_t slice, const void* bytes, size_t bytesPerRow, size_t bytesPerImage) override;
+	};
+
+	/** The bytes that the texels of a texture buffer take, or 0 if its format or width cannot be one's. */
+	inline size_t textureBufferLength(const TextureDescriptor& descriptor) {
+		size_t texelSize = pixelFormatToByteCount(descriptor.pixelFormat);
+		if (texelSize == 0 || descriptor.width > SIZE_MAX / texelSize) {
+			return 0;
+		}
+		return descriptor.width * texelSize;
 	};
 
 	class ConcreteTexture: public PrivateTexture {

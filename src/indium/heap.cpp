@@ -292,6 +292,11 @@ std::shared_ptr<Indium::Texture> Indium::PrivateHeap::newTexture(const TextureDe
 	if (_type != HeapType::Automatic || !textureOptionsMatch(descriptor, _storageMode, _cpuCacheMode)) {
 		return nullptr;
 	}
+	if (descriptor.textureType == TextureType::eTextureBuffer) {
+		// its texels are the bytes of a buffer, which takes the place in the heap
+		auto buffer = newBuffer(textureBufferLength(descriptor), descriptor.resourceOptions);
+		return buffer ? buffer->newTexture(descriptor, 0, buffer->length()) : nullptr;
+	}
 	try {
 		ConcreteTexture::HeapBacking backing { shared_from_this(), std::nullopt, nullptr };
 		return std::make_shared<ConcreteTexture>(_device, descriptor, nullptr, nullptr, &backing);
@@ -303,6 +308,10 @@ std::shared_ptr<Indium::Texture> Indium::PrivateHeap::newTexture(const TextureDe
 std::shared_ptr<Indium::Texture> Indium::PrivateHeap::newTexture(const TextureDescriptor& descriptor, size_t offset) {
 	if (_type != HeapType::Placement || !textureOptionsMatch(descriptor, _storageMode, _cpuCacheMode)) {
 		return nullptr;
+	}
+	if (descriptor.textureType == TextureType::eTextureBuffer) {
+		auto buffer = newBuffer(textureBufferLength(descriptor), descriptor.resourceOptions, offset);
+		return buffer ? buffer->newTexture(descriptor, 0, buffer->length()) : nullptr;
 	}
 	try {
 		ConcreteTexture::HeapBacking backing { shared_from_this(), offset, nullptr };
@@ -345,6 +354,11 @@ Indium::SizeAndAlign Indium::PrivateDevice::heapBufferSizeAndAlign(size_t length
 
 Indium::SizeAndAlign Indium::PrivateDevice::heapTextureSizeAndAlign(const TextureDescriptor& descriptor) {
 	ensureLogicalDevice();
+	if (descriptor.textureType == TextureType::eTextureBuffer) {
+		// there is no image to ask about: the texels lie in a buffer
+		size_t length = textureBufferLength(descriptor);
+		return length != 0 ? heapBufferSizeAndAlign(length, descriptor.resourceOptions) : SizeAndAlign {};
+	}
 	auto storageMode = static_cast<StorageMode>((static_cast<size_t>(descriptor.resourceOptions) >> 4) & 0xf);
 
 	VkMemoryRequirements requirements {};

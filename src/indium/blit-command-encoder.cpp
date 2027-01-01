@@ -57,6 +57,24 @@ Indium::PrivateBlitCommandEncoder::PrivateBlitCommandEncoder(std::shared_ptr<Pri
 	_privateDevice(commandBuffer->privateDevice())
 	{};
 
+namespace {
+	// A texture buffer has no image: its texels are bytes of its buffer, and a copy to or from it is one of those bytes.
+	struct TexelBytes {
+		std::shared_ptr<Indium::Buffer> buffer;
+		size_t offset;
+		size_t size;
+	};
+
+	TexelBytes texelBytes(const Indium::Texture& texture, size_t slice, size_t level, Indium::Origin origin, Indium::Size size) {
+		if (slice != 0 || level != 0 || origin.y != 0 || origin.z != 0 || size.height != 1 || size.depth != 1
+			|| origin.x > texture.width() || size.width > texture.width() - origin.x) {
+			throw std::runtime_error("A copy has a region that is not in its texture buffer");
+		}
+		size_t texelSize = Indium::pixelFormatToByteCount(texture.pixelFormat());
+		return { texture.buffer(), texture.bufferOffset() + origin.x * texelSize, size.width * texelSize };
+	}
+}
+
 Indium::PrivateBlitCommandEncoder::PrivateBlitCommandEncoder(std::shared_ptr<PrivateCommandBuffer> commandBuffer, const BlitPassDescriptor& descriptor):
 	_privateCommandBuffer(commandBuffer),
 	_privateDevice(commandBuffer->privateDevice()),
@@ -92,6 +110,14 @@ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Buffer>& sour
 };
 
 void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Buffer>& source, size_t sourceOffset, size_t sourceBytesPerRow, size_t sourceBytesPerImage, Size sourceSize, const std::shared_ptr<Texture>& destination, size_t destinationSlice, size_t destinationLevel, Origin destinationOrigin, BlitOption options) {
+	if (destination->textureType() == TextureType::eTextureBuffer) {
+		auto texels = texelBytes(*destination, destinationSlice, destinationLevel, destinationOrigin, sourceSize);
+		if (texels.size != 0) {
+			copy(source, sourceOffset, texels.buffer, texels.offset, texels.size);
+		}
+		return;
+	}
+
 	auto cmdbuf = _privateCommandBuffer.lock();
 	auto privateSource = std::dynamic_pointer_cast<PrivateBuffer>(source);
 	cmdbuf->retainResource(privateSource);
@@ -167,6 +193,14 @@ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Buffer>& sour
 };
 
 void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Texture>& source, size_t sourceSlice, size_t sourceLevel, Origin sourceOrigin, Size sourceSize, const std::shared_ptr<Buffer>& destination, size_t destinationOffset, size_t destinationBytesPerRow, size_t destinationBytesPerImage, BlitOption options) {
+	if (source->textureType() == TextureType::eTextureBuffer) {
+		auto texels = texelBytes(*source, sourceSlice, sourceLevel, sourceOrigin, sourceSize);
+		if (texels.size != 0) {
+			copy(texels.buffer, texels.offset, destination, destinationOffset, texels.size);
+		}
+		return;
+	}
+
 	auto cmdbuf = _privateCommandBuffer.lock();
 	auto privateSource = std::dynamic_pointer_cast<PrivateTexture>(source);
 	auto privateDest = std::dynamic_pointer_cast<PrivateBuffer>(destination);
@@ -241,6 +275,22 @@ void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Texture>& sou
 };
 
 void Indium::PrivateBlitCommandEncoder::copy(const std::shared_ptr<Texture>& source, size_t sourceSlice, size_t sourceLevel, Origin sourceOrigin, const std::shared_ptr<Texture>& destination, size_t destinationSlice, size_t destinationLevel, Origin destinationOrigin, size_t sliceCount, size_t levelCount, Size size) {
+	// A texture buffer on either side is the buffer of the copy, whose one row it holds.
+	if (source->textureType() == TextureType::eTextureBuffer) {
+		auto texels = texelBytes(*source, sourceSlice, sourceLevel, sourceOrigin, size);
+		if (texels.size != 0) {
+			copy(texels.buffer, texels.offset, texels.size, texels.size, size, destination, destinationSlice, destinationLevel, destinationOrigin, BlitOption::None);
+		}
+		return;
+	}
+	if (destination->textureType() == TextureType::eTextureBuffer) {
+		auto texels = texelBytes(*destination, destinationSlice, destinationLevel, destinationOrigin, size);
+		if (texels.size != 0) {
+			copy(source, sourceSlice, sourceLevel, sourceOrigin, size, texels.buffer, texels.offset, texels.size, texels.size, BlitOption::None);
+		}
+		return;
+	}
+
 	auto cmdbuf = _privateCommandBuffer.lock();
 	auto privateSource = std::dynamic_pointer_cast<PrivateTexture>(source);
 	auto privateDest = std::dynamic_pointer_cast<PrivateTexture>(destination);
