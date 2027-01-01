@@ -894,6 +894,7 @@ static void selectAtUses(LLVMModuleRef module, LLVMValueRef function) {
 }
 
 // Whether `value` is an undefined (or poison) pointer.
+// an undef or poison value of a pointer type; Example (#bybylang): fn is_undefined_pointer(v) { v.kind in [Undef, Poison] and v.type is Pointer }
 static bool isUndefinedPointer(LLVMValueRef value) {
 	using namespace Iridium;
 	auto kind = DynamicLLVM::LLVMGetValueKind(value);
@@ -904,6 +905,7 @@ static bool isUndefinedPointer(LLVMValueRef value) {
 // A pointer variable that is used without having been given an address is an undefined value after the normalization, for
 // which there is no address to pass to the GPU. An address computed from it is undefined too, what is loaded through it
 // may be any value, for which zero is taken, and a store through it may go anywhere, so it is dropped.
+// removes loads, stores and address steps through undefined pointers until none is left; Example (#bybylang): fn fold_undefined(f) { repeat { for i in f where i.address is undefined { i.uses = zero_or_undef(i.type); erase(i) } } until unchanged }
 static void foldUndefinedAddresses(LLVMValueRef function) {
 	using namespace Iridium;
 	for (bool changed = true; changed;) {
@@ -944,6 +946,7 @@ static void foldNullTextures(LLVMValueRef function) {
 	using namespace Iridium;
 	std::vector<LLVMValueRef> nullTextures;
 	std::vector<LLVMValueRef> undefinedTextureCalls;
+	// a write does nothing, a query of an undefined texture gives zero (is_null gives true); Example (#bybylang): fn fold(call) { if not call.is_write { call.uses = call.is_null ? true : zero(call.type) }; erase(call) }
 	auto foldCall = [](LLVMValueRef call) {
 		auto callee = DynamicLLVM::LLVMGetCalledValue(call);
 		size_t length = 0;

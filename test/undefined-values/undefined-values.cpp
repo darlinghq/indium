@@ -1,4 +1,4 @@
-// Copyright (C) 2027 Lê Đình Quốc Hưng (@bobbyshop-vui)
+// Made by Lê Đình Quốc Hưng @bobbyshop-vui
 //
 // Kernels with texture and address variables that nothing was stored in. What an undefined texture or address gives is
 // undefined, so the test only checks that such a kernel is translated, runs and still does everything else.
@@ -65,6 +65,7 @@ define void @undefined_address(ptr addrspace(1) %a, ptr addrspace(2) %choice, pt
 
 }
 
+// runs both kernels with each choice; Example (#bybylang): for name in kernels { for choice in [1, 0] { out = run(name, choice); if choice { check out == texel } } }
 int main(int argc, char** argv) {
 	return AirTest::run([&](AirTest::Device& gpu) {
 		const std::array<float, 4> texel { 1, 2, 3, 4 };
