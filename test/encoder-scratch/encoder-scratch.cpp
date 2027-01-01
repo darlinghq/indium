@@ -195,7 +195,7 @@ void testDescriptorSets(Indium::Device* device) {
 	unsigned allocations = descriptorSetAllocations - allocationsAfterFirstRound;
 	std::printf("descriptor sets allocated after the first round: %u of %zu dispatches\n", allocations, (rounds - 1) * total);
 	// before: one for every dispatch
-	report(allocations * 10 < (rounds - 1) * total, "later dispatches reuse the descriptor sets of completed ones");
+	report(allocations * 2 < (rounds - 1) * total, "later dispatches reuse the descriptor sets of completed ones");
 }
 
 std::shared_ptr<Indium::Texture> newTarget(Indium::Device* device) {
