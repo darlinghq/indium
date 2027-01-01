@@ -338,6 +338,12 @@ namespace Iridium {
 		std::optional<std::array<uint32_t, 3>> gridSizeSpecializationIDs;
 
 		/**
+		 * For a fragment function that calls get_num_samples(): the SpecId of the sample count of the render pipeline, a
+		 * 32-bit unsigned integer that defaults to 1.
+		 */
+		std::optional<uint32_t> numSamplesSpecializationID;
+
+		/**
 		 * The visible functions the function calls directly that its library does not have: a pipeline of the
 		 * function has to link functions of these names (translateLinked). The translation of the library alone
 		 * makes such a call do nothing.

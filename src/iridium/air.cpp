@@ -9693,6 +9693,8 @@ static constexpr uint32_t firstThreadgroupArgumentSpecializationID = firstConsta
 static constexpr uint32_t imageblockWidthSpecializationID = firstThreadgroupArgumentSpecializationID + maxThreadgroupArgumentIndex + 1;
 static constexpr uint32_t imageblockHeightSpecializationID = imageblockWidthSpecializationID + 1;
 static constexpr uint32_t imageblockWordCountSpecializationID = imageblockHeightSpecializationID + 1;
+// The sample count of the render pipeline (see FunctionInfo::numSamplesSpecializationID) follows the imageblock's constants.
+static constexpr uint32_t numSamplesSpecializationID = imageblockWordCountSpecializationID + 1;
 
 // Whether the function calls the threadgroup barrier, whose threads must all arrive and so cannot leave early.
 static bool hasWorkgroupBarrier(LLVMValueRef function) {
@@ -9833,6 +9835,8 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	}
 	funcInfo.externalFunctions = _externalFunctions;
 	funcInfo.callsThroughAddresses = _callsThroughAddresses;
+	// the specialization constant that get_num_samples() reads
+	auto numSamplesConstant = SPIRV::ResultIDInvalid;
 
 	auto namedMD = DynamicLLVM::LLVMGetFirstNamedMetadata(_module.get());
 
@@ -13488,6 +13492,16 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 						// handled
 					} else if (translateFunnelShift(builder, inst, name, type, resID)) {
 						// handled
+					} else if (name == "air.get_num_samples.i32") {
+						// get_num_samples(), a constant of the pipeline
+						if (funcInfo.type != FunctionType::Fragment) {
+							throw ImpossibleResultID("get_num_samples() outside of a fragment function");
+						}
+						funcInfo.numSamplesSpecializationID = numSamplesSpecializationID;
+						if (numSamplesConstant == SPIRV::ResultIDInvalid) {
+							numSamplesConstant = builder.declareConstantScalar<uint32_t>(1, numSamplesSpecializationID);
+						}
+						resID = builder.encodeBitcast(type, numSamplesConstant);
 					} else if (name == "air.discard_fragment") {
 						if (ordered) {
 							builder.requireCapability(SPIRV::Capability::DemoteToHelperInvocationEXT);

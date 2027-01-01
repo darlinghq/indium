@@ -140,6 +140,7 @@ Indium::TranslationCache::Entry handMade() {
 	vertex.stageInRegionSpecializationIDs = std::array<uint32_t, 6> { 1, 2, 3, 4, 5, 6 };
 	vertex.readsStageInRegion = true;
 	vertex.gridSizeSpecializationIDs = std::array<uint32_t, 3> { 7, 8, 9 };
+	vertex.numSamplesSpecializationID = 21;
 	vertex.textureFlags = FunctionInfo::TextureFlags { 32, 48, 36, 64 };
 	entry.outputInfo.functionInfos["vertex_main"] = vertex;
 
@@ -249,6 +250,7 @@ void testHandMade() {
 	report(vertex.textureFlags && vertex.textureFlags->pushConstantOffset == 32 && vertex.textureFlags->pushConstantSize == 48 && vertex.textureFlags->nullMaskOffset == 36 &&
 		vertex.textureFlags->srgbWriteMaskOffset == 64 && !decoded.outputInfo.functionInfos.at("a_kernel").textureFlags, "texture flags survive and absent ones stay absent");
 	report(vertex.gridSizeSpecializationIDs && (*vertex.gridSizeSpecializationIDs)[2] == 9 && !decoded.outputInfo.functionInfos.at("a_kernel").gridSizeSpecializationIDs, "grid size constants survive and absent ones stay absent");
+	report(vertex.numSamplesSpecializationID == 21u && !decoded.outputInfo.functionInfos.at("a_kernel").numSamplesSpecializationID, "the sample count constant survives and an absent one stays absent");
 }
 
 void testRefusals(const Indium::Sha256Digest& key, const std::vector<uint8_t>& bytes, const std::string& name) {

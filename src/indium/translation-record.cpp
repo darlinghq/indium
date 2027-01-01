@@ -407,7 +407,7 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 		functionConstants, bindings, embeddedSamplers, arguments, argumentBuffers,
 		stageInterface, threadgroupArguments, staticThreadgroupMemoryLength, maxTotalThreadsPerThreadgroup,
 		maxTotalThreadgroupsPerMeshGrid, payloadMemoryLength, payloadMemoryAlignment, meshSharedMemoryLength,
-		stageInRegionSpecializationIDs, gridSizeSpecializationIDs, externalFunctions,
+		stageInRegionSpecializationIDs, gridSizeSpecializationIDs, numSamplesSpecializationID, externalFunctions,
 		callsThroughAddresses, usesResourceHeap, textureFlags, readsStageInRegion] = value;
 	out.enumerator(type);
 	out.enumerator(patchTopology);
@@ -416,6 +416,8 @@ void write(Writer& out, const Iridium::FunctionInfo& value) {
 		out.boolean(location.has_value());
 		if (location) out.u32(*location);
 	}
+	out.boolean(numSamplesSpecializationID.has_value());
+	if (numSamplesSpecializationID) out.u32(*numSamplesSpecializationID);
 	out.boolean(implicitImageblock);
 	out.boolean(fragmentImageblock);
 	out.boolean(imageblock.has_value());
@@ -661,6 +663,7 @@ void read(Reader& in, Iridium::FunctionInfo& value) {
 	if (in.boolean()) value.patchIDPatchLocation = in.u32();
 	if (in.boolean()) value.instanceIDPatchLocation = in.u32();
 	if (in.boolean()) value.baseInstancePatchLocation = in.u32();
+	if (in.boolean()) value.numSamplesSpecializationID = in.u32();
 	value.implicitImageblock = in.boolean();
 	value.fragmentImageblock = in.boolean();
 	if (in.boolean()) {
