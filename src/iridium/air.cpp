@@ -492,6 +492,24 @@ static bool isReadOnlyTextureCall(LLVMValueRef call) {
 	return false;
 }
 
+// Whether an intrinsic reads the texture `texture` by coordinates.
+// whether some use of the texture is a read_texture call; Example (#bybylang): fn is_read_by_coordinates(t) { any(u.name starts "air.read_texture_" for u in reads_of(t)) }
+static bool isReadByCoordinates(LLVMValueRef texture) {
+	using namespace Iridium;
+	for (auto use = DynamicLLVM::LLVMGetFirstUse(texture); use; use = DynamicLLVM::LLVMGetNextUse(use)) {
+		auto user = DynamicLLVM::LLVMGetUser(use);
+		if (!isReadOnlyTextureCall(user) || DynamicLLVM::LLVMGetOperand(user, 0) != texture) {
+			continue;
+		}
+		size_t length = 0;
+		auto rawName = DynamicLLVM::LLVMGetValueName2(DynamicLLVM::LLVMGetCalledValue(user), &length);
+		if (std::string_view(rawName ? rawName : "", rawName ? length : 0).substr(0, 17) == "air.read_texture_") {
+			return true;
+		}
+	}
+	return false;
+}
+
 // The object a pointer into a local variable or a global (such as a program-scope constant array) points into,
 // looking through getelementptr and pointer casts; nullptr for any other pointer (device or constant memory, a
 // texture or sampler argument, or one that is chosen by a select or phi).
@@ -8219,8 +8237,8 @@ static constexpr uint32_t storageLevelArraySize = 16;
 
 // Translates the AIR texture intrinsics: sampling (with or without a depth comparison), gathers, reads, writes and size
 // queries. Returns false when `name` is not one of them. `samplerFor` resolves a sampler operand (a constant sampler has no value of its own).
-// `heapTextureFor` gives the pointer to a texture that comes from the resource heap, or ResultIDInvalid for one that is an
-// argument; `isNonUniform` says whether a pointer to a texture or sampler is an element of the heap chosen by a value that
+// `heapTextureFor` gives the pointer to a texture that comes from the resource heap, or to the faces of a cube texture that
+// is read by coordinates, or ResultIDInvalid for one that is an argument; `isNonUniform` says whether a pointer to a texture or sampler is an element of the heap chosen by a value that
 // may differ between invocations, so that what is loaded through it is decorated NonUniform. `isPixelSampler` says whether a
 // pointer to a sampler is a constant sampler that takes coordinates in texels (coord::pixel), and `notePixelSampled` is told
 // the pointer to each texture that is sampled through one. `writesSrgb` gives, for the pointer to a texture that is written,
@@ -9796,6 +9814,9 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 	TranslationBudget::currentFunction();
 	// the binding (an index into funcInfo.bindings) of each variable that is a texture argument
 	std::unordered_map<SPIRV::ResultID, size_t> textureBindingOfVariable;
+	// The faces of a cube texture argument that is declared for sampling and is also read by coordinates: an image fetch
+	// takes no cube image, so the argument is bound a second time, as the 2D array of its faces.
+	std::unordered_map<LLVMValueRef, SPIRV::ResultID> cubeFaceVariables;
 	//auto tmp = DynamicLLVM::LLVMPrintModuleToString(_module.get());
 	//std::cout << "    " << tmp << std::endl;
 	//DynamicLLVM::LLVMDisposeMessage(tmp);
@@ -11844,6 +11865,22 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 			builder.setResultType(var, imagePtrType);
 
 			++internalBindingIndex;
+
+			if (accessType == TextureAccessType::Sample && arrayLength == 1 && textureClassName.substr(0, 11) == "texturecube"
+				&& isReadByCoordinates(DynamicLLVM::LLVMGetParam(_function, i))) {
+				funcInfo.bindings.push_back(BindingInfo { BindingType::Texture, bindingIndex, internalBindingIndex, TextureAccessType::Fetch, 0, false, 1, false, 1 });
+				auto facesType = textureImageType(builder, textureClassName, sampleTypeName, TextureAccessType::Fetch, false);
+				auto facesPtrType = builder.declareType(SPIRV::Type(SPIRV::Type::PointerTag {}, SPIRV::StorageClass::UniformConstant, facesType, 8));
+				auto faces = builder.addGlobalVariable(facesPtrType, SPIRV::StorageClass::UniformConstant);
+				builder.addDecoration(faces, SPIRV::Decoration { SPIRV::DecorationType::DescriptorSet, { funcInfo.type == FunctionType::Fragment ? 1u : 0u } });
+				builder.addDecoration(faces, SPIRV::Decoration { SPIRV::DecorationType::Binding, { static_cast<uint32_t>(internalBindingIndex) } });
+				builder.referenceGlobalVariable(faces);
+				_parameterIDs.push_back(faces);
+				textureBindingOfVariable[faces] = funcInfo.bindings.size() - 1;
+				cubeFaceVariables[DynamicLLVM::LLVMGetParam(_function, i)] = faces;
+				builder.setResultType(faces, facesPtrType);
+				++internalBindingIndex;
+			}
 		}
 	}
 
@@ -13564,6 +13601,12 @@ void Iridium::AIR::Function::analyze(SPIRV::Builder& builder, OutputInfo& output
 					}, [&](LLVMValueRef sampler) {
 						return readSamplerCalls.count(sampler) != 0;
 					}, [&](LLVMValueRef texture) {
+						if (name.substr(0, 17) == "air.read_texture_") {
+							auto faces = cubeFaceVariables.find(texture);
+							if (faces != cubeFaceVariables.end()) {
+								return faces->second;
+							}
+						}
 						if (!heapTextureLoads.count(texture)) {
 							return SPIRV::ResultIDInvalid;
 						}
