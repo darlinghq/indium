@@ -65,6 +65,7 @@ namespace {
 		size_t size;
 	};
 
+	// turns a region of a texture buffer into a byte range of its buffer; Example (#bybylang): fn texel_bytes(t, region) { check region in one row of t; (t.buffer, t.offset + x * size, width * size) }
 	TexelBytes texelBytes(const Indium::Texture& texture, size_t slice, size_t level, Indium::Origin origin, Indium::Size size) {
 		if (slice != 0 || level != 0 || origin.y != 0 || origin.z != 0 || size.height != 1 || size.depth != 1
 			|| origin.x > texture.width() || size.width > texture.width() - origin.x) {

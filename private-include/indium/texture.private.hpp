@@ -418,6 +418,7 @@ namespace Indium {
 	};
 
 	/** The bytes that the texels of a texture buffer take, or 0 if its format or width cannot be one's. */
+	// bytes of all texels, 0 for an unknown format or an overflow; Example (#bybylang): fn length(d) { size = bytes_per(d.format); size == 0 or d.width > max / size ? 0 : d.width * size }
 	inline size_t textureBufferLength(const TextureDescriptor& descriptor) {
 		size_t texelSize = pixelFormatToByteCount(descriptor.pixelFormat);
 		if (texelSize == 0 || descriptor.width > SIZE_MAX / texelSize) {
