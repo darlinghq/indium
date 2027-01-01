@@ -1,4 +1,4 @@
-// Copyright (C) 2027 Lê Đình Quốc Hưng (@bobbyshop-vui)
+// Made by Lê Đình Quốc Hưng @bobbyshop-vui
 //
 // Arrays of textures and samplers that a function makes from its arguments and takes an element of at run time:
 //   texture2d<float> textures[] = { a, b }; textures[index].read(...)
@@ -120,6 +120,7 @@ using Texel = std::array<float, 4>;
 
 }
 
+// runs each kernel with index 0 and 1 and compares the texel; Example (#bybylang): for case in cases { for index in [0, 1] { check run(case.name, index) == case.expected[index] } }
 int main() {
 	return AirTest::run([](AirTest::Device& gpu) {
 		const Texel texels[2] = { { 1, 2, 3, 4 }, { 5, 6, 7, 8 } };
