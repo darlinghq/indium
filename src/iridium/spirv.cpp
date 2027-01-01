@@ -613,7 +613,7 @@ Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeAccessChain(ResultID res
 	return result;
 };
 
-void Iridium::SPIRV::Builder::encodeMemoryAccess(ResultID pointer, uint8_t alignment) {
+void Iridium::SPIRV::Builder::encodeMemoryAccess(ResultID pointer, uint32_t alignment) {
 	uint32_t access = alignment ? 0x02 : 0; // Aligned
 	if (_memoryModel == MemoryModel::Vulkan) {
 		const auto type = reverseLookupType(lookupResultType(pointer));
@@ -630,7 +630,7 @@ void Iridium::SPIRV::Builder::encodeMemoryAccess(ResultID pointer, uint8_t align
 	if (alignment) _currentFunctionWriter->writeIntegerLE<uint32_t>(alignment);
 };
 
-Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeLoad(ResultID resultTypeID, ResultID pointer, uint8_t alignment) {
+Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeLoad(ResultID resultTypeID, ResultID pointer, uint32_t alignment) {
 	auto result = reserveResultID();
 	auto tmp = beginInstruction(Opcode::Load, *_currentFunctionWriter);
 	_currentFunctionWriter->writeIntegerLE<uint32_t>(resultTypeID);
@@ -642,7 +642,7 @@ Iridium::SPIRV::ResultID Iridium::SPIRV::Builder::encodeLoad(ResultID resultType
 	return result;
 };
 
-void Iridium::SPIRV::Builder::encodeStore(ResultID pointer, ResultID object, uint8_t alignment) {
+void Iridium::SPIRV::Builder::encodeStore(ResultID pointer, ResultID object, uint32_t alignment) {
 	auto tmp = beginInstruction(Opcode::Store, *_currentFunctionWriter);
 	_currentFunctionWriter->writeIntegerLE<uint32_t>(pointer);
 	_currentFunctionWriter->writeIntegerLE<uint32_t>(object);
