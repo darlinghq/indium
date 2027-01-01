@@ -1,4 +1,4 @@
-// Copyright (C) 2027 Lê Đình Quốc Hưng (@bobbyshop-vui)
+// Made by Lê Đình Quốc Hưng @bobbyshop-vui
 //
 // get_num_samples() in a fragment function gives the sample count of the render pipeline: one function, drawn with 1 and
 // with 4 samples.
@@ -44,6 +44,7 @@ define <4 x float> @count() {
 
 }
 
+// draws with 1 and 4 samples and reads the count back from the pixels; Example (#bybylang): for samples in [1, 4] { for pixel in draw(samples) { check pixel.r == samples } }
 int main() {
 	return AirTest::run([](AirTest::Device& gpu) {
 		auto vertex = AirTest::authoredLibrary(gpu.device, vertexSource, Iridium::AIR::Function::Type::Vertex, { "cover" })->newFunction("cover");
