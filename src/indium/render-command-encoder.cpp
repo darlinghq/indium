@@ -436,10 +436,24 @@ void Indium::PrivateRenderCommandEncoder::beginRenderPass(bool withInputAttachme
 		}
 	}
 
-	size_t rtWidth = firstTexture ? firstTexture->width() : descriptor.renderTargetWidth;
-	size_t rtHeight = firstTexture ? firstTexture->height() : descriptor.renderTargetHeight;
+	// Attachments may differ in size. Metal renders to the area all of them cover, which renderTargetWidth and
+	// renderTargetHeight may limit further, and a Vulkan framebuffer must not be larger than any of its attachments.
+	size_t rtWidth = descriptor.renderTargetWidth;
+	size_t rtHeight = descriptor.renderTargetHeight;
 	size_t rtLayers = firstTexture ? std::dynamic_pointer_cast<PrivateTexture>(firstTexture)->vulkanArrayLength()
 		: std::max<size_t>(descriptor.renderTargetArrayLength, 1);
+	auto fitAttachment = [&](const std::shared_ptr<Texture>& texture) {
+		if (!texture) {
+			return;
+		}
+		rtWidth = rtWidth ? std::min<size_t>(rtWidth, texture->width()) : texture->width();
+		rtHeight = rtHeight ? std::min<size_t>(rtHeight, texture->height()) : texture->height();
+		rtLayers = std::min<size_t>(rtLayers, std::dynamic_pointer_cast<PrivateTexture>(texture)->vulkanArrayLength());
+	};
+	for (const auto& color: descriptor.colorAttachments) {
+		fitAttachment(color.texture);
+	}
+	fitAttachment(depthStencilTexture);
 
 	if (_framebuffer) {
 		// the pass this one replaces may still be recorded against it
@@ -716,10 +730,13 @@ void Indium::PrivateRenderCommandEncoder::setScissorRects(const ScissorRect* sci
 	for (size_t i = 0; i < count; ++i) {
 		const auto& scissorRect = scissorRects[i];
 		VkRect2D vkRect {};
-		vkRect.offset.x = scissorRect.x;
-		vkRect.offset.y = scissorRect.y;
-		vkRect.extent.width = scissorRect.width;
-		vkRect.extent.height = scissorRect.height;
+		// Vulkan requires all rendering to stay inside the pass's render area.
+		const size_t x = std::min<size_t>(scissorRect.x, _defaultWidth);
+		const size_t y = std::min<size_t>(scissorRect.y, _defaultHeight);
+		vkRect.offset.x = x;
+		vkRect.offset.y = y;
+		vkRect.extent.width = std::min<size_t>(scissorRect.width, _defaultWidth - x);
+		vkRect.extent.height = std::min<size_t>(scissorRect.height, _defaultHeight - y);
 		tmp.push_back(vkRect);
 	}
 	DynamicVK::vkCmdSetScissorWithCount(buf->commandBuffer(), tmp.size(), tmp.data());
